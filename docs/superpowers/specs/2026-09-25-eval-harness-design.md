@@ -23,28 +23,28 @@ Out of scope: the Rust pipeline, the desktop app, LLM notes, live streaming simu
 
 - Sources: FLEURS from Hugging Face `google/fleurs`. AMI full-meeting SDM audio (`Array1-01`) from the official AMI corpus download, with reference RTTMs from `pyannote/AMI-diarization-setup` and word transcripts from the AMI manual annotations (the per-utterance HF `edinburghcstr/ami` set cannot be used for DER/cpWER).
 - Datasets are downloaded by script into `eval/data/` (git-ignored). Subset selection is deterministic and recorded in the report.
-- **Reference format** (one directory per recording): `audio.wav` (16 kHz mono) or `mic.wav` + `system.wav` for dual-track; `reference.json` = list of `{speaker, start, end, text, lang}` segments where `lang ∈ {id, en, mix}`; `reference.rttm` derived from it.
+- **Reference format** (one directory per recording): `audio.wav` (16 kHz mono), or `mic.wav` + `system.wav` for dual-track (mixed into `audio.wav` for evaluation); `reference.json` = `{id, lang, segments: [{speaker, start, end, text, lang}]}` where `lang ∈ {id, en, mix}`; optional `reference.rttm` (used for DER when present, otherwise derived from the segments). A set-level `glossary.txt` (one term per line) enables the glossary variants.
 - **Known gap:** no public Indonesian–English code-switching set. The report must state this; recording 1–2 consented internal mock meetings early is strongly recommended.
 
 ## 4. Candidates
 
 **ASR**
-- Qwen3-ASR 0.6B and 1.7B via sherpa-onnx — the official int8 export, plus per-group int4 only where a published export exists (producing our own quantizations is out of scope).
-- Whisper large-v3-turbo and large-v3 via whisper.cpp (prebuilt `whisper-cli` binary: Homebrew on macOS, release binaries on Windows) — q5_0 and q8_0.
+- Qwen3-ASR 0.6B (official sherpa-onnx int8 export) and 1.7B (community int8 export `solavr/sherpa-onnx-qwen3-asr-1.7B-int8`, pinned revision) via sherpa-onnx. No int4 exports are published; producing our own quantizations is out of scope. Verified constraints of the sherpa-onnx Qwen3-ASR path: no language-forcing parameter (auto-detect only; hotwords supported), inputs must stay under ~30 s (`max_total_len` 512) so audio is split by Silero VAD with a 20 s maximum, and only the `cpu`/`cuda` providers exist (no CoreML/Metal acceleration on Macs).
+- Whisper large-v3-turbo (q5_0, q8_0) and large-v3 (q5_0; no upstream q8_0) via whisper.cpp (prebuilt `whisper-cli` binary: Homebrew on macOS, release binaries on Windows), with whisper.cpp's built-in Silero VAD.
 - Variants per engine: language forced to the recording's `lang` from `reference.json` (auto-detect is compared against forced `id` only on `mix`/internal recordings); VAD on (Silero); Whisper with and without a glossary `--prompt`; Whisper context carry-over disabled (`--max-context 0`).
 
 **Diarization (sherpa-onnx offline)**
-- Segmentation: pyannote segmentation-3.0 vs community-1 ONNX.
-- Embedding: 3D-Speaker CAM++ vs WeSpeaker ResNet34.
+- Segmentation: pyannote segmentation-3.0 (sherpa-onnx export). community-1 has no sherpa-onnx-compatible export and is deferred.
+- Embedding: 3D-Speaker CAM++ (zh/en, advanced) vs WeSpeaker ResNet34 (VoxCeleb).
 - Speaker count: auto (threshold) vs given count.
 
-Model files are downloaded into `eval/models/` (git-ignored) with pinned URLs and SHA-256 checksums.
+Model files are downloaded into `eval/models/` (git-ignored) from pinned URLs (release tags / Hugging Face commit revisions). The SHA-256 of each file is recorded in the committed `eval/models.lock.json` on first download and verified on every later use.
 
 ## 5. Metrics
 
 - **Text normalization (shared):** lowercase, strip punctuation, collapse whitespace, keep digits as written; Indonesian-specific rules (e.g., hyphenated reduplication `anak-anak` kept as one token) are unit-tested.
-- **WER, CER:** per utterance and aggregated (total edits / total reference tokens), split by `lang` where available.
-- **DER:** collar 0.25 s, overlap scored; **cpWER** via MeetEval.
+- **WER, CER:** aggregated per dataset (total edits / total reference tokens); the raw per-recording hypotheses are stored, so a per-language breakdown of internal recordings can be added once that data exists.
+- **DER:** collar 0.25 s, overlap scored, optimal one-to-one speaker mapping; implemented in the harness (numpy/scipy) because MeetEval's md-eval wrapper needs Perl, which Windows machines lack. **cpWER** via MeetEval; ASR segments get the diarization speaker with the largest temporal overlap.
 - **Performance:** RTF (processing time / audio duration), peak RSS memory, model load time. Measured per machine; machine profile (CPU, RAM, OS, accelerator) captured automatically.
 
 ## 6. Decision rule (agreed in advance)
@@ -57,17 +57,21 @@ Model files are downloaded into `eval/models/` (git-ignored) with pinned URLs an
 ## 7. Structure
 
 ```
-eval/
-  datasets.py   # download + normalize FLEURS/AMI/internal into the reference format
-  engines.py    # thin wrappers: sherpa-onnx (Python package), whisper.cpp (CLI binary)
-  metrics.py    # normalization, WER/CER, DER/cpWER via MeetEval
-  run.py        # CLI: run candidates × datasets → results/<machine>.jsonl
-  report.py     # aggregate results → results/REPORT.md
-  tests/        # unit + smoke tests
+eval/                     # its own uv project (no legacy torch dependencies)
+  pyproject.toml
+  models.lock.json
+  meeting_eval/
+    datasets.py   # download + normalize FLEURS/AMI/internal into the reference format
+    engines.py    # thin wrappers: sherpa-onnx (Python package), whisper.cpp (CLI binary)
+    metrics.py    # normalization, WER/CER, cpWER via MeetEval
+    der.py        # DER
+    run.py        # CLI: run candidates × datasets → results/<machine>.jsonl
+    report.py     # aggregate results → results/REPORT.md
+  tests/          # unit + smoke tests
 ```
 
-- Runs through `uv` from the repo root (`uv run python -m eval.run ...`).
-- New dependencies (require approval at plan time): `sherpa-onnx`, `meeteval`, `datasets`, `soundfile`, `soxr`.
+- Runs through `uv` inside `eval/` (`uv run python -m meeting_eval.run ...`), so test laptops install only the harness dependencies.
+- Dependencies: `sherpa-onnx`, `meeteval`, `huggingface-hub`, `soundfile`, `soxr`, `numpy`, `scipy`, `psutil`; dev: `pytest`. (`datasets` is not needed: FLEURS TSV/TAR files are fetched directly.)
 - `tests/metrics.py` logic is reused and moved into `eval/metrics.py`; the legacy sine-wave benchmark is not carried over.
 
 ## 8. Error handling
