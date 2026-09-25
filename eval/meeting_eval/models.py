@@ -52,18 +52,24 @@ MODELS: dict[str, list[ModelFile]] = {
 }
 
 
+DOWNLOAD_ATTEMPTS = 5
+
+
 def download_file(url: str, dest: Path) -> None:
     """Download via curl (bundled with macOS and Windows 10+): large CDN downloads stall, so retry and resume."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
-    subprocess.run(
-        ["curl", "--location", "--fail", "--silent", "--show-error",
-         "--retry", "10", "--retry-delay", "5",
-         "--speed-limit", "10240", "--speed-time", "60",  # treat < 10 KB/s for 60 s as a stall
-         "--continue-at", "-", "--output", str(part), url],
-        check=True,
-    )
-    part.replace(dest)
+    cmd = ["curl", "--location", "--fail", "--silent", "--show-error", "--http1.1",
+           "--retry", "10", "--retry-delay", "5",
+           "--speed-limit", "10240", "--speed-time", "60",  # treat < 10 KB/s for 60 s as a stall
+           "--continue-at", "-", "--output", str(part), url]
+    for attempt in range(DOWNLOAD_ATTEMPTS):
+        # curl's own --retry skips some errors (e.g. dropped streams); each rerun resumes the .part file
+        if subprocess.run(cmd).returncode == 0:
+            part.replace(dest)
+            return
+        print(f"download interrupted (attempt {attempt + 1}/{DOWNLOAD_ATTEMPTS}), resuming", flush=True)
+    raise RuntimeError(f"download failed after {DOWNLOAD_ATTEMPTS} attempts: {url}")
 
 
 def sha256_file(path: Path) -> str:
