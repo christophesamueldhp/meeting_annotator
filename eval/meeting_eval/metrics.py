@@ -50,3 +50,27 @@ def word_errors(ref: str, hyp: str) -> ErrorCount:
 def char_errors(ref: str, hyp: str) -> ErrorCount:
     r, h = list(normalize_text(ref)), list(normalize_text(hyp))
     return ErrorCount(edit_distance(r, h), len(r))
+
+
+def _seglst(segments) -> list[dict]:
+    out = []
+    for s in segments:
+        words = normalize_text(s.text)
+        if words:
+            out.append({"session_id": "s", "speaker": s.speaker, "words": words,
+                        "start_time": s.start, "end_time": s.end})
+    return out
+
+
+def cpwer(reference, hypothesis) -> ErrorCount:
+    """Concatenated minimum-permutation WER. Inputs are sequences of objects with speaker/start/end/text."""
+    ref, hyp = _seglst(reference), _seglst(hypothesis)
+    ref_words = sum(len(s["words"].split()) for s in ref)
+    if not hyp:
+        return ErrorCount(ref_words, ref_words)
+    if not ref:
+        return ErrorCount(sum(len(s["words"].split()) for s in hyp), 0)
+    import meeteval  # optional "report" extra; not installed on benchmark-only machines
+
+    result = meeteval.wer.cpwer(ref, hyp)["s"]
+    return ErrorCount(result.errors, result.length)

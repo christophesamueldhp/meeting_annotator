@@ -37,3 +37,27 @@ def test_error_count_addition_and_empty_reference():
     assert (ErrorCount(1, 4) + ErrorCount(1, 6)).rate == pytest.approx(0.2)
     assert ErrorCount(0, 0).rate == 0.0
     assert ErrorCount(2, 0).rate == 1.0
+
+
+from meeting_eval.reference import Segment
+
+
+def _segs(pairs):
+    return [Segment(spk, float(i), float(i) + 1.0, text, "") for i, (spk, text) in enumerate(pairs)]
+
+
+def test_cpwer_is_label_permutation_invariant():
+    pytest.importorskip("meeteval")
+    from meeting_eval.metrics import cpwer
+
+    ref = _segs([("A", "halo apa kabar"), ("B", "baik terima kasih")])
+    hyp = _segs([("y", "halo apa kabar"), ("x", "baik terima")])
+    e = cpwer(ref, hyp)
+    assert (e.errors, e.length) == (1, 6)
+
+
+def test_cpwer_empty_hypothesis_counts_all_deletions():
+    from meeting_eval.metrics import cpwer
+
+    e = cpwer(_segs([("A", "halo apa kabar")]), [])
+    assert (e.errors, e.length) == (3, 3)
