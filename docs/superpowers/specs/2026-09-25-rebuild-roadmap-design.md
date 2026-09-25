@@ -55,3 +55,23 @@ An on-device meeting annotator installed on each employee's laptop: audio → pe
 | 3 | Notes & release | LLM notes (llama.cpp or OpenAI-compatible endpoint, map-reduce), retention/consent settings, model download, signing/notarization, auto-update. |
 
 The legacy backend, frontend and tests are removed when sub-project 1/2 replaces them (with user confirmation at that time).
+
+## 6. Model decisions from sub-project 0 (provisional)
+
+Source: `eval/results/REPORT.md` (Apple Silicon M4 only). Provisional until internal Indonesian–English recordings are evaluated.
+
+| Tier | Final-pass ASR | Live ASR | Diarization |
+|---|---|---|---|
+| Apple Silicon | Whisper large-v3 q5_0 via whisper.cpp + Metal (FLEURS-id WER 6.1 %, RTF 0.14 on AMI) | Whisper large-v3-turbo q8_0 (WER 6.8 %, RTF 0.18) | pyannote segmentation-3.0 + CAM++ via sherpa-onnx, **speaker count supplied by the user** (AMI DER 29.1 %, RTF 0.05) |
+| Windows / x86 CPU-only | Deferred (user decision 2026-09-26); the Mac numbers rely on the Metal GPU and do not transfer. | Deferred | Deferred |
+
+Findings that shape sub-project 1:
+- Whisper clearly beats the available Qwen3-ASR sherpa-onnx int8 exports on Indonesian (CER 2.0 % vs 6.5–7.1 %). The community 1.7B export also leaks prompt markers and mis-detects Malay/Spanish.
+- Automatic speaker counting with threshold clustering over-splits meetings (best AMI DER 34 %). The app should ask for the number of participants, and sub-project 1 must evaluate a stronger offline clustering (e.g., pyannote community-1 or small-cluster merging).
+
+## 7. Cloud option: OpenRouter with open-weight models only (user decision 2026-09-26)
+
+- OpenRouter is the approved Model-as-a-Service option alongside fully local processing, through its OpenAI-compatible API.
+- Only open-weight models may be used (e.g., Qwen, Llama, Gemma, Mistral open releases, SEA-LION), so any workload can later be moved to self-hosted serving. The app enforces this with an allowlist of model IDs rather than free-text model names.
+- Primary use: meeting notes/summaries (sub-project 3). Cloud ASR through OpenRouter is only adopted if an open-weight audio model with Indonesian support is available there and beats local Whisper on the internal test set.
+- Sending transcripts to OpenRouter moves personal data off the device (UU PDP cross-border transfer rules). It is opt-in per organisation, requires a configured API key, and must be disclosed in the consent notice.
