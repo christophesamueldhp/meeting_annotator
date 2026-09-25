@@ -3,7 +3,7 @@ import json
 from meeting_eval.candidates import AsrCandidate
 from meeting_eval.datasets import RecordingSet
 from meeting_eval.reference import Recording
-from meeting_eval.run import lang_for, run_all
+from meeting_eval.run import completed, lang_for, run_all
 
 PROFILE = {"machine_id": "box", "tier": "x86-cpu", "os": "t", "arch": "x", "cpu": "c",
            "physical_cores": 2, "ram_gb": 8.0}
@@ -43,6 +43,16 @@ def test_run_all_records_failures_and_resumes(tmp_path):
     calls.clear()
     run_all(["fleurs-id"], {"asr"}, only, 2, PROFILE, tmp_path, asr_runner=asr_runner, loader=loader)
     assert calls == ["whisper-turbo-q5"]
+
+
+def test_completed_skips_truncated_line(tmp_path, capsys):
+    path = tmp_path / "box.jsonl"
+    path.write_text('{"kind": "asr", "candidate": "a", "set": "s", "status": "ok"}\n{"kind": "asr", "cand')
+
+    done = completed(path)
+
+    assert done == {("asr", "a", "s")}
+    assert "box.jsonl" in capsys.readouterr().err
 
 
 def test_glossary_variants_need_a_glossary(tmp_path):

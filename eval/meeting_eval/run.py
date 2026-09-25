@@ -1,5 +1,6 @@
 import argparse
 import json
+import sys
 import time
 import traceback
 from dataclasses import asdict
@@ -87,7 +88,11 @@ def completed(path: Path) -> set[tuple[str, str, str]]:
         return set()
     done = set()
     for line in path.read_text(encoding="utf-8").splitlines():
-        r = json.loads(line)
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            print(f"warning: skipping malformed line in {path.name}", file=sys.stderr)
+            continue
         if r.get("status") == "ok":
             done.add((r["kind"], r["candidate"], r["set"]))
     return done

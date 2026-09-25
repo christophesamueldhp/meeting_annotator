@@ -1,4 +1,5 @@
 import json
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,7 +42,11 @@ def load_results(results_dir: Path):
     profiles, records = {}, {}
     for path in sorted(results_dir.glob("*.jsonl")):
         for line in path.read_text(encoding="utf-8").splitlines():
-            r = json.loads(line)
+            try:
+                r = json.loads(line)
+            except json.JSONDecodeError:
+                print(f"warning: skipping malformed line in {path.name}", file=sys.stderr)
+                continue
             if r["kind"] == "profile":
                 profiles[r["machine_id"]] = r
             elif r.get("status") == "ok":
@@ -53,6 +58,8 @@ def score_asr_record(record: dict, rset: RecordingSet) -> tuple[ErrorCount, Erro
     recs = {r.id: r for r in rset.recordings}
     wer = cer = ErrorCount(0, 0)
     for item in record["recordings"]:
+        if item["id"] not in recs:
+            continue
         ref = recs[item["id"]].reference_text()
         hyp = " ".join(s["text"] for s in sorted(item["segments"], key=lambda s: s["start"]))
         wer += word_errors(ref, hyp)
@@ -64,6 +71,8 @@ def score_diar_record(record: dict, rset: RecordingSet) -> DerResult:
     recs = {r.id: r for r in rset.recordings}
     total = DerResult(0, 0, 0, 0)
     for item in record["recordings"]:
+        if item["id"] not in recs:
+            continue
         total += diarization_error(recs[item["id"]].reference_turns(), [Turn(**t) for t in item["turns"]])
     return total
 
@@ -73,6 +82,8 @@ def score_cpwer(asr_record: dict, diar_record: dict, rset: RecordingSet) -> Erro
     turns = {i["id"]: [Turn(**t) for t in i["turns"]] for i in diar_record["recordings"]}
     total = ErrorCount(0, 0)
     for item in asr_record["recordings"]:
+        if item["id"] not in recs:
+            continue
         asr = [AsrSegment(**s) for s in item["segments"]]
         total += cpwer(recs[item["id"]].segments, assign_speakers(asr, turns.get(item["id"], [])))
     return total
@@ -111,7 +122,10 @@ def _table(header: list[str], rows: list[list[str]]) -> list[str]:
 def build_report(results_dir: Path = RESULTS_DIR, data_dir: Path = DATA_DIR) -> str:
     profiles, records = load_results(results_dir)
     machines = sorted(profiles)
-    sets = sorted({k[3] for k in records})
+    sets_seen = sorted({k[3] for k in records})
+    sets = [s for s in sets_seen if (data_dir / s).exists()]
+    skipped_sets = [s for s in sets_seen if s not in sets]
+    records = {k: r for k, r in records.items() if k[3] in sets}
     rsets = {s: load_set(s, data_dir) for s in sets}
     asr_ids = [c.id for c in C.ASR_CANDIDATES]
     diar_ids = [c.id for c in C.DIAR_CANDIDATES]
@@ -184,10 +198,17 @@ def build_report(results_dir: Path = RESULTS_DIR, data_dir: Path = DATA_DIR) -> 
                 for cid in asr_ids if any((cid, s) in cp for s in diar_sets)]
         out += _table(["candidate"] + diar_sets, rows)
 
-    accuracy_set = "internal" if any(k[1] == "internal" for k in acc) else "fleurs-id"
     long_sets = [s for s in LONG_SETS if s in sets] or list(SHORT_SETS)
     base = [c for c in C.ASR_CANDIDATES if not c.internal_only]
+    has_fleurs = {c.id for c in base if (c.id, "fleurs-id") in acc}
+    has_internal = {c.id for c in base if (c.id, "internal") in acc}
+    missing_internal = sorted(has_fleurs - has_internal)
+    accuracy_set = "internal" if has_internal and not missing_internal else "fleurs-id"
     out += ["", "## Decisions", ""]
+    if missing_internal:
+        out.append(f"- ranking stays on `{accuracy_set}` because internal results are still missing for: "
+                   f"{', '.join(missing_internal)}")
+        out.append("")
     for tier in sorted({p["tier"] for p in profiles.values()}):
         ms = [m for m, p in profiles.items() if p["tier"] == tier]
 
@@ -200,7 +221,8 @@ def build_report(results_dir: Path = RESULTS_DIR, data_dir: Path = DATA_DIR) -> 
                     opts.append(Option(c.id, wer.rate, cer.rate, rtf))
             return opts
 
-        final = choose(options(long_sets), FINAL_BUDGET)
+        final_options = options(long_sets)
+        final = choose(final_options, FINAL_BUDGET)
         live = choose(options(list(SHORT_SETS)), LIVE_BUDGET)
         out.append(f"### Tier `{tier}` (machines: {', '.join(ms)})")
         out.append(f"- Final-pass ASR (RTF ≤ {FINAL_BUDGET} on {', '.join(long_sets)}; ranked by {accuracy_set} WER): "
@@ -216,7 +238,7 @@ def build_report(results_dir: Path = RESULTS_DIR, data_dir: Path = DATA_DIR) -> 
             if scored and rtf is not None:
                 diar_opts.append(Option(c.id, sum(scored, DerResult(0, 0, 0, 0)).der, 0.0, rtf))
         if diar_opts:
-            asr_rtf = final.rtf if final else 0.0
+            asr_rtf = final.rtf if final else min((o.rtf for o in final_options), default=0.0)
             d, within = choose_diarization(diar_opts, asr_rtf)
             note = "" if within else (f" — nothing fits the {FINAL_BUDGET} budget; fastest chosen, post-meeting "
                                       f"processing ≈ {(d.rtf + asr_rtf) * 60:.0f} min per hour of audio")
@@ -224,6 +246,8 @@ def build_report(results_dir: Path = RESULTS_DIR, data_dir: Path = DATA_DIR) -> 
         out.append("")
 
     out += ["## Limitations", "",
+            *([f"- results for sets not present in data/ were skipped: {', '.join(skipped_sets)}"]
+              if skipped_sets else []),
             "- FLEURS is read speech; spontaneous meeting speech typically scores about 1.5× worse.",
             "- AMI is English only; no public Indonesian–English code-switching set exists."
             + ("" if "internal" in sets else " **No internal recordings were evaluated, so these decisions are "
