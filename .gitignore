@@ -1,0 +1,10 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+.DS_Store
+.superpowers/
+node_modules/
+frontend/dist/
+eval/data/
+eval/models/
