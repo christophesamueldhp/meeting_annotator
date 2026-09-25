@@ -56,7 +56,7 @@ MODELS: dict[str, list[ModelFile]] = {
 def download_file(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
-    with urllib.request.urlopen(url) as resp, open(part, "wb") as out:
+    with urllib.request.urlopen(url, timeout=60) as resp, open(part, "wb") as out:
         shutil.copyfileobj(resp, out, 1 << 20)
     part.replace(dest)
 

@@ -14,3 +14,8 @@ def test_no_overlap_uses_nearest_turn():
 
 def test_no_turns_gives_default_speaker():
     assert assign_speakers([AsrSegment(0.0, 1.0, "ya")], [])[0].speaker == "spk0"
+
+
+def test_overlap_is_summed_per_speaker_across_turns():
+    turns = [Turn("spk0", 0.0, 1.0), Turn("spk0", 1.0, 2.0), Turn("spk1", 1.5, 3.0)]
+    assert assign_speakers([AsrSegment(0.0, 3.0, "panjang")], turns)[0].speaker == "spk0"

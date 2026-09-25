@@ -75,9 +75,9 @@ class PeakRss:
         return self
 
     def __exit__(self, *exc) -> None:
-        self._sample()
         self._stop.set()
         self._thread.join()
+        self._sample()
 
     @property
     def peak_mb(self) -> float:

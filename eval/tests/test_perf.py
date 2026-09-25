@@ -1,5 +1,7 @@
 import time
 
+import psutil
+
 from meeting_eval.perf import PeakRss, machine_profile
 
 
@@ -13,8 +15,9 @@ def test_machine_profile_fields(monkeypatch):
 
 
 def test_peak_rss_sees_allocation():
+    baseline_mb = psutil.Process().memory_info().rss / 2**20
     with PeakRss(interval=0.05) as mem:
         block = b"x" * (64 * 2**20)
         time.sleep(0.3)
     assert len(block) == 64 * 2**20
-    assert mem.peak_mb > 64
+    assert mem.peak_mb - baseline_mb > 50
