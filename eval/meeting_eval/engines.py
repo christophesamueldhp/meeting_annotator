@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -62,6 +63,14 @@ def split_long_chunks(chunks: list[tuple[float, np.ndarray]], max_seconds: float
     return out
 
 
+_QWEN_MARKER = re.compile(r"(?:language\s+\w+\s*)?<asr_text>\s*")
+
+
+def clean_qwen_text(text: str) -> str:
+    """Some Qwen3-ASR exports leak their `language X<asr_text>` prompt markers into the transcript."""
+    return re.sub(r"\s+", " ", _QWEN_MARKER.sub(" ", text)).strip()
+
+
 class QwenSherpaEngine:
     """Qwen3-ASR via sherpa-onnx. This path has no language parameter: language is always auto-detected."""
 
@@ -92,7 +101,7 @@ class QwenSherpaEngine:
                 stream = self.recognizer.create_stream()
                 stream.accept_waveform(SR, chunk)
                 self.recognizer.decode_stream(stream)
-                text = stream.result.text.strip()
+                text = clean_qwen_text(stream.result.text)
                 if text:
                     segments.append(AsrSegment(round(start, 3), round(start + len(chunk) / SR, 3), text))
             results.append(segments)

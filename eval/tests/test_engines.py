@@ -96,3 +96,12 @@ def test_split_long_chunks_caps_duration_and_keeps_start_times():
     assert [round(len(c) / SR, 3) for _, c in out] == [10.333, 10.333, 10.333, 5.0]
     assert [round(s, 3) for s, _ in out] == [1.0, 11.333, 21.667, 40.0]
     assert sum(len(c) for _, c in out[:3]) == 31 * SR
+
+
+def test_clean_qwen_text_strips_leaked_prompt_markers():
+    from meeting_eval.engines import clean_qwen_text
+
+    assert clean_qwen_text("language Malay<asr_text>lak hasing juga language Indonesian<asr_text>nyanyi") == \
+        "lak hasing juga nyanyi"
+    assert clean_qwen_text("<asr_text>wisatawan yang bepergian") == "wisatawan yang bepergian"
+    assert clean_qwen_text("Halo semua.") == "Halo semua."
