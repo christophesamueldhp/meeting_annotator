@@ -1,8 +1,7 @@
 import hashlib
 import json
-import shutil
+import subprocess
 import tarfile
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -54,10 +53,16 @@ MODELS: dict[str, list[ModelFile]] = {
 
 
 def download_file(url: str, dest: Path) -> None:
+    """Download via curl (bundled with macOS and Windows 10+): large CDN downloads stall, so retry and resume."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
-    with urllib.request.urlopen(url, timeout=60) as resp, open(part, "wb") as out:
-        shutil.copyfileobj(resp, out, 1 << 20)
+    subprocess.run(
+        ["curl", "--location", "--fail", "--silent", "--show-error",
+         "--retry", "10", "--retry-delay", "5",
+         "--speed-limit", "10240", "--speed-time", "60",  # treat < 10 KB/s for 60 s as a stall
+         "--continue-at", "-", "--output", str(part), url],
+        check=True,
+    )
     part.replace(dest)
 
 
