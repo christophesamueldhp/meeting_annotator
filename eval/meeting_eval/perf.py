@@ -34,6 +34,11 @@ def machine_id() -> str:
 
 
 def default_threads() -> int:
+    """Physical cores; on Apple Silicon only the performance cores (efficiency cores slow onnxruntime down)."""
+    if tier() == "apple-silicon":
+        out = subprocess.run(["sysctl", "-n", "hw.perflevel0.physicalcpu"], capture_output=True, text=True)
+        if out.stdout.strip().isdigit():
+            return int(out.stdout)
     return psutil.cpu_count(logical=False) or 1
 
 

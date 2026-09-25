@@ -22,3 +22,16 @@ def test_peak_rss_sees_allocation():
         time.sleep(0.3)
     assert len(block) == 64 * 2**20
     assert mem.peak_mb - baseline_mb > 50
+
+
+def test_default_threads_uses_performance_cores_on_apple_silicon():
+    import psutil
+
+    from meeting_eval.perf import default_threads, tier
+
+    n = default_threads()
+    assert 1 <= n <= (psutil.cpu_count(logical=False) or 1)
+    if tier() == "apple-silicon":
+        import subprocess
+        perf = int(subprocess.run(["sysctl", "-n", "hw.perflevel0.physicalcpu"], capture_output=True, text=True).stdout)
+        assert n == perf

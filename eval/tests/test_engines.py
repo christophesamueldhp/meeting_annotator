@@ -83,3 +83,16 @@ def test_parse_whisper_json_uses_ms_offsets_and_skips_empty_text():
         {"offsets": {"from": 3000, "to": 4200}, "text": " Oke."},
     ]})
     assert parse_whisper_json(text) == [AsrSegment(0.0, 2.5, "Halo semua."), AsrSegment(3.0, 4.2, "Oke.")]
+
+
+def test_split_long_chunks_caps_duration_and_keeps_start_times():
+    import numpy as np
+
+    from meeting_eval.audio import SR
+    from meeting_eval.engines import split_long_chunks
+
+    chunks = [(1.0, np.zeros(31 * SR, dtype=np.float32)), (40.0, np.zeros(5 * SR, dtype=np.float32))]
+    out = split_long_chunks(chunks, 15.0)
+    assert [round(len(c) / SR, 3) for _, c in out] == [10.333, 10.333, 10.333, 5.0]
+    assert [round(s, 3) for s, _ in out] == [1.0, 11.333, 21.667, 40.0]
+    assert sum(len(c) for _, c in out[:3]) == 31 * SR

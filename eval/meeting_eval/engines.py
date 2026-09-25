@@ -47,7 +47,19 @@ def vad_segments(samples: np.ndarray, vad_model: Path, max_speech: float = QWEN_
         drain()
     vad.flush()
     drain()
-    return chunks
+    return split_long_chunks(chunks, max_speech)
+
+
+def split_long_chunks(chunks: list[tuple[float, np.ndarray]], max_seconds: float):
+    """Silero only splits long speech at pauses, so enforce the cap by cutting into equal parts."""
+    out = []
+    limit = int(max_seconds * SR)
+    for start, samples in chunks:
+        parts = max(1, -(-len(samples) // limit))
+        for piece in np.array_split(samples, parts):
+            out.append((start, piece))
+            start += len(piece) / SR
+    return out
 
 
 class QwenSherpaEngine:
