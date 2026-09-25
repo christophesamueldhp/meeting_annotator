@@ -2,16 +2,21 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+_APOSTROPHES = re.compile(r"['’ʼ`]")
 _PUNCT = re.compile(r"[^\w\s-]")
 _LOOSE_DASH = re.compile(r"(?<!\w)-|-(?!\w)")
 _SPACES = re.compile(r"\s+")
 
 
 def normalize_text(text: str) -> str:
-    """Lowercase and drop punctuation, keeping word-internal hyphens (Indonesian reduplication)."""
+    """Lowercase and drop punctuation, keeping word-internal hyphens (Indonesian reduplication).
+
+    Apostrophes are deleted rather than turned into spaces, so "don't"/"dont" and "Ma'ruf"/"Maruf" match.
+    """
     if not text:
         return ""
     text = unicodedata.normalize("NFKC", text).lower()
+    text = _APOSTROPHES.sub("", text)
     text = _PUNCT.sub(" ", text)
     text = _LOOSE_DASH.sub(" ", text)
     return _SPACES.sub(" ", text).strip()

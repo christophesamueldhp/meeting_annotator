@@ -61,3 +61,8 @@ def test_cpwer_empty_hypothesis_counts_all_deletions():
 
     e = cpwer(_segs([("A", "halo apa kabar")]), [])
     assert (e.errors, e.length) == (3, 3)
+
+
+def test_normalize_drops_apostrophes_without_splitting_words():
+    assert normalize_text("Ma'ruf bilang don’t stop") == "maruf bilang dont stop"
+    assert word_errors("don't stop", "dont stop").errors == 0
