@@ -18,7 +18,7 @@
   Claude-Session: https://claude.ai/code/session_01N9GjmYHwrqGzBNhdUDYorY
   ```
 - Verified facts this plan relies on (checked 2026-09-25):
-  - `sherpa_onnx.OfflineRecognizer.from_qwen3_asr(conv_frontend, encoder, decoder, tokenizer, num_threads, hotwords=...)` has **no language parameter**, and inputs longer than ~30 s get truncated (`max_total_len` 512), so audio is VAD-split with a 20 s maximum.
+  - `sherpa_onnx.OfflineRecognizer.from_qwen3_asr(conv_frontend, encoder, decoder, tokenizer, num_threads, max_new_tokens=..., hotwords=...)` has **no language parameter**. Inputs longer than ~30 s get truncated (`max_total_len` 512), and the default `max_new_tokens=128` truncates the output of a 20 s chunk (checked). So audio is VAD-split into chunks of at most 15 s and decoded with `max_new_tokens=256`.
   - `whisper-cli` accepts repeated `-f <wav> -of <prefix>` pairs and writes `<prefix>.json` (with `-oj`). Each item under `transcription` has `offsets.from`/`offsets.to` in ms plus `text`.
   - `meeteval.wer.cpwer(ref, hyp)` takes seglst dicts (`session_id`, `speaker`, `words`, `start_time`, `end_time`) and raises if the hypothesis is empty.
   - meeteval ships as an sdist only (it needs a C compiler), so it lives in the optional `report` extra. The Windows test laptop never installs it.
@@ -1208,8 +1208,9 @@ from meeting_eval.align import AsrSegment
 from meeting_eval.audio import SR, audio_duration, load_audio, write_wav16k
 from meeting_eval.reference import Turn
 
-WHISPER_BATCH = 50      # keeps the command line under Windows' 32k-character limit
-QWEN_MAX_SPEECH = 20.0  # sherpa-onnx Qwen3-ASR truncates inputs beyond ~30 s (max_total_len 512)
+WHISPER_BATCH = 50         # keeps the command line under Windows' 32k-character limit
+QWEN_MAX_SPEECH = 15.0     # audio tokens + prompt + generated tokens must fit max_total_len 512
+QWEN_MAX_NEW_TOKENS = 256  # the default 128 truncates fast speech in 20 s chunks
 
 
 def _one(directory: Path, pattern: str) -> Path:
@@ -1259,6 +1260,7 @@ class QwenSherpaEngine:
             decoder=str(_one(self.model_dir, "decoder*.onnx")),
             tokenizer=str(self.model_dir / "tokenizer"),
             num_threads=self.num_threads,
+            max_new_tokens=QWEN_MAX_NEW_TOKENS,
             hotwords=",".join(glossary),
         )
         self.load_seconds = time.perf_counter() - t
@@ -1359,6 +1361,7 @@ class SherpaDiarizer:
         self.seg_model, self.emb_model = seg_model, emb_model
         self.num_threads, self.threshold = num_threads, threshold
         self.load_seconds = 0.0
+        self._instances: dict[int, object] = {}  # built once per speaker count, so RTF excludes model load
 
     def _build(self, num_speakers: int):
         cfg = sherpa_onnx.OfflineSpeakerDiarizationConfig(
@@ -1376,13 +1379,18 @@ class SherpaDiarizer:
             raise RuntimeError("invalid diarization config (missing model files?)")
         return sherpa_onnx.OfflineSpeakerDiarization(cfg)
 
+    def instance(self, num_speakers: int = -1):
+        if num_speakers not in self._instances:
+            self._instances[num_speakers] = self._build(num_speakers)
+        return self._instances[num_speakers]
+
     def load(self) -> None:
         t = time.perf_counter()
-        self._build(-1)
+        self.instance(-1)
         self.load_seconds = time.perf_counter() - t
 
     def diarize(self, samples: np.ndarray, num_speakers: int = -1) -> list[Turn]:
-        result = self._build(num_speakers).process(samples).sort_by_start_time()
+        result = self.instance(num_speakers).process(samples).sort_by_start_time()
         return [Turn(f"spk{r.speaker}", round(r.start, 3), round(r.end, 3)) for r in result]
 ```
 
@@ -1947,6 +1955,7 @@ def run_diar(cand: C.DiarCandidate, rset: RecordingSet, threads: int, factory=ma
         for rec in rset.recordings:
             samples = load_audio(rec.audio)
             n = rec.num_speakers if cand.speaker_count == "oracle" else -1
+            diarizer.instance(n)  # model construction stays outside the timed region
             t = time.perf_counter()
             turns = diarizer.diarize(samples, n)
             process += time.perf_counter() - t
@@ -2470,7 +2479,21 @@ def test_whisper_cli_transcribes_sample():
 - [ ] **Step 3: Run the smoke tests**
 
 Run: `uv run pytest tests/test_smoke.py -v`
-Expected: `3 passed`. If `test_whisper_cli_transcribes_sample` fails inside `load()` because whisper-cli exits non-zero on silence with VAD, change the `WhisperCliEngine.load` silence file to 1 s of low-level noise (`np.random.default_rng(0).normal(0, 1e-3, SR)`), re-run, and include that change in the commit.
+Expected: `3 passed`.
+
+Then check that Qwen output is not truncated on long chunks: decode the 15 s window starting at 30 s of `test_wavs/noise1-en.wav` with the engine settings and confirm stderr shows no `Result is truncated` warning:
+```bash
+uv run python -c "
+from meeting_eval.audio import load_audio, SR
+from meeting_eval.engines import QwenSherpaEngine
+from meeting_eval.models import model_root
+e = QwenSherpaEngine(model_root('qwen3-asr-0.6b-int8'), model_root('silero-vad'), 4); e.load([])
+a = load_audio(model_root('qwen3-asr-0.6b-int8') / 'test_wavs' / 'noise1-en.wav')[30*SR:45*SR]
+s = e.recognizer.create_stream(); s.accept_waveform(SR, a); e.recognizer.decode_stream(s); print(len(s.result.text.split()), 'words')"
+```
+Expected: about 50 words, and no `truncated` line on stderr. If it is truncated, lower `QWEN_MAX_SPEECH` to 12.0 and re-run.
+
+If `test_whisper_cli_transcribes_sample` fails inside `load()` because whisper-cli exits non-zero on silence with VAD, change the `WhisperCliEngine.load` silence file to 1 s of low-level noise (`np.random.default_rng(0).normal(0, 1e-3, SR)`), re-run, and include that change in the commit.
 
 - [ ] **Step 4: Commit**
 
@@ -2488,7 +2511,7 @@ Disk needed: about 7 GB (models about 5.5 GB, FLEURS id/en test archives about 1
 - [ ] **Step 1: Prepare datasets**
 
 Run: `uv run python -m meeting_eval.run prepare fleurs-id fleurs-en ami`
-Expected: prints three set directories. `ls data/fleurs-id | wc -l` gives `202` (200 recordings plus `subset.json` and `.complete`). `ls data/ami` shows `ES2004a EN2002a IS1009a TS3003a _downloads`.
+Expected: prints three set directories. `ls data/fleurs-id | wc -l` gives `201` (200 recordings plus `subset.json`; `.complete` is hidden). `ls data/ami` shows `ES2004a EN2002a IS1009a TS3003a _downloads`.
 
 - [ ] **Step 2: Run all candidates**
 
@@ -2524,6 +2547,10 @@ git commit -m "feat(eval): add Apple Silicon benchmark results and report"
 ### Task 16: Windows CPU-only run and final decision (needs the user's laptop)
 
 This task runs on the user's Windows laptop. The steps below go to the user as instructions.
+
+**Wall time:** Whisper large-v3 on a CPU-only laptop may run at RTF 2–3. That means about 3–4 h for the ~80 min of AMI audio alone, and 6–10 h for the full run. For a first pass, run the cheaper candidates:
+`--only qwen3-0.6b-int8 qwen3-1.7b-int8 whisper-turbo-q5 seg30-campplus-zh-en-auto seg30-wespeaker-resnet34-auto`
+The rest can run later (results are resumable).
 
 - [ ] **Step 1: Windows setup**
 
