@@ -1,0 +1,57 @@
+# Meeting Annotator Rebuild — Roadmap & Decisions
+
+**Date:** 2026-09-25
+**Status:** Approved (architecture and sub-project split)
+**Supersedes:** all `2026-08-10-*` specs and the legacy Python/React implementation (snapshot commit `ac7daff`).
+
+## 1. Goal
+
+An on-device meeting annotator installed on each employee's laptop: audio → per-speaker transcript → meeting notes. Must be accurate for Indonesian, English and Indonesian–English code-switching, lightweight, fast, and easy to install for non-technical staff.
+
+## 2. Requirements (confirmed with the user)
+
+| Topic | Decision |
+|---|---|
+| Hardware | Mixed fleet: Apple Silicon Macs and Windows laptops, many CPU-only. No GPU requirement. |
+| Meeting types | Both online (Zoom/Meet/Teams) and in-room (several people, one laptop mic). |
+| Live vs. batch | Hybrid: fast live draft during the meeting; high-accuracy final pass after the meeting is the transcript of record. |
+| Models | Open-weight models only. Local by default; an optional OpenAI-compatible endpoint (self-hosted or MaaS serving open models) may be configured. |
+| Speaker naming | Manual rename per meeting. No stored voiceprints / cross-meeting enrollment (avoids biometric data under UU PDP). |
+| Maintainers | Stack chosen on merit; code is largely AI-assisted. |
+
+## 3. Key research findings (2026-09)
+
+- **ASR accuracy (Indonesian):** Qwen3-ASR-1.7B (Apache-2.0) FLEURS-id WER 5.16 ≈ Whisper large-v3 5.24; Qwen3-ASR-0.6B 7.92. Whisper large-v3-turbo is faster but reportedly weaker on lower-resource languages. Parakeet, Canary, Voxtral, SenseVoice, Moonshine and Kyutai do **not** support Indonesian. No public Indonesian–English code-switching benchmark exists → an internal test set is mandatory.
+- **Hardware:** Apple Silicon runs large models well above real time. CPU-only x86: Qwen3-ASR-1.7B int4 RTF ≈ 0.3, 0.6B ≈ 0.17 (Ryzen AI laptop); full Whisper large-v3 can be slower than real time. A GPU is optional.
+- **Quantization:** Whisper int8/q5 ≈ lossless, q4 costs ~2–5% relative WER. Qwen3-ASR: per-group int4 is fine; per-tensor int8 breaks the 1.7B model. Indonesian must be re-measured after quantizing.
+- **Diarization:** pyannote community-1 (CC-BY-4.0, redistributable) DER ≈ 11–17% on meeting audio. Chunked clustering during live capture is poor (38–56% DER) → provisional live labels, full re-diarization after the meeting. Assign ASR words to speakers by largest temporal overlap (WhisperX approach) using an exclusive (non-overlapping) diarization output.
+- **Online meetings:** capture mic ("me") and system audio ("others") as separate tracks; diarize only the system track. Needs echo handling when no headphones are used. macOS 14.4+: Core Audio process taps. Windows: WASAPI loopback.
+- **Python:** not an inference-speed bottleneck (engines are C++), but a distribution problem (PyTorch 0.5–4 GB, macOS notarization issues, poor installers). Successful OSS apps (Meetily, Vibe, Handy, Hyprnote) use Tauri + Rust + whisper.cpp/ONNX.
+- **Other pitfalls:** Whisper hallucinates on silence (VAD + phrase filter, `condition_on_previous_text=False`); language auto-detect flips or confuses Malay (force `id`); Bluetooth headset mics drop to narrowband HFP; denoisers often hurt ASR accuracy; recordings must be crash-safe; `initial_prompt` biasing is limited to ~224 tokens.
+- **Legal:** UU PDP No. 27/2022 in force; GR 33/2026 sanctions from 2027-01-16. Requires consent/notice, visible recording indicator, retention limits and deletion covering derived data. Keeping data on-device avoids cross-border transfer rules.
+
+## 4. Target architecture
+
+- **App:** Tauri 2 (Rust core) + React UI in the webview.
+- **Inference (in-process, no PyTorch):** sherpa-onnx (Silero VAD, Qwen3-ASR, pyannote segmentation + speaker embeddings) and whisper.cpp as an alternative ASR engine behind one ASR interface; llama.cpp for local notes.
+- **Pipeline:**
+  ```
+  [mic track] ─┐                          ┌─ live: VAD → small ASR → draft text
+               ├─ per-track WAV on disk ───┤
+  [system track]┘  (crash-safe)            └─ final: VAD → best ASR → diarization
+                                              → word↔speaker alignment → transcript
+                                              → LLM notes → export
+  ```
+- **Storage:** local SQLite (metadata, transcripts) + audio files; configurable auto-delete of raw audio.
+- **Python:** retained only for the offline evaluation harness (run via `uv`); never shipped to employees.
+
+## 5. Sub-projects (each gets its own spec → plan → implementation)
+
+| # | Sub-project | Output |
+|---|---|---|
+| 0 | Evaluation & model selection | Harness, datasets, benchmark report choosing default live/final models and diarization settings per hardware tier. Spec: `2026-09-25-eval-harness-design.md`. |
+| 1 | Core pipeline (Rust library + CLI) | `annotator transcribe meeting.wav` → per-speaker transcript (JSON/Markdown). |
+| 2 | Desktop app (Tauri + React) | Dual-track capture (mic + system), crash-safe recording, live draft, final pass, speaker rename, export (Markdown/DOCX/JSON). |
+| 3 | Notes & release | LLM notes (llama.cpp or OpenAI-compatible endpoint, map-reduce), retention/consent settings, model download, signing/notarization, auto-update. |
+
+The legacy backend, frontend and tests are removed when sub-project 1/2 replaces them (with user confirmation at that time).
