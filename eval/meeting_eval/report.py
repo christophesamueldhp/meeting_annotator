@@ -211,7 +211,7 @@ def build_report(results_dir: Path = RESULTS_DIR, data_dir: Path = DATA_DIR) -> 
     missing_internal = sorted(has_fleurs - has_internal)
     accuracy_set = "internal" if has_internal and not missing_internal else "fleurs-id"
     out += ["", "## Decisions", ""]
-    if missing_internal:
+    if has_internal and missing_internal:
         out.append(f"- ranking stays on `{accuracy_set}` because internal results are still missing for: "
                    f"{', '.join(missing_internal)}")
         out.append("")
@@ -258,6 +258,7 @@ def build_report(results_dir: Path = RESULTS_DIR, data_dir: Path = DATA_DIR) -> 
             "- AMI is English only; no public Indonesian–English code-switching set exists."
             + ("" if "internal" in sets else " **No internal recordings were evaluated, so these decisions are "
                                              "provisional.**"),
+            "- Auto speaker counting (threshold clustering) over-splits AMI into dozens of clusters; `-oracle` configs need the true speaker count as input. Oracle DER is roughly 2× published pyannote results on AMI.",
             "- AMI WER is speaker-agnostic (time-ordered concatenation); cpWER is the speaker-attributed metric.",
             "- Qwen3-ASR (sherpa-onnx) always auto-detects the language; Whisper candidates force the recording "
             "language (mix → id).",

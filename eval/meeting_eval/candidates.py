@@ -41,7 +41,7 @@ DIAR_CANDIDATES = [
 ] + [
     # threshold 0.5 (sherpa-onnx's example default) over-splits AMI into 60-230 speakers
     DiarCandidate(f"seg30-campplus-zh-en-auto-t{t}", "campplus-zh-en", "auto", threshold=t)
-    for t in (0.7, 0.8, 0.9)
+    for t in (0.7, 0.8, 0.9, 0.93, 0.95, 0.97)
 ]
 
 DIAR_SETS = ("ami", "internal")
