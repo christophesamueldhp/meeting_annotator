@@ -47,6 +47,26 @@ def _asr(cand, set_name, process, segments_by_rec):
             "recordings": [{"id": rid, "segments": segs} for rid, segs in segments_by_rec.items()]}
 
 
+def test_machines_table_has_accelerator_column(tmp_path):
+    data, results = tmp_path / "data", tmp_path / "results"
+    results.mkdir()
+    lines = [
+        {"kind": "profile", "machine_id": "box", "tier": "x86-cpu", "os": "t", "arch": "x", "cpu": "c",
+         "physical_cores": 4, "ram_gb": 16.0, "accelerator": "cpu"},
+        {"kind": "profile", "machine_id": "old-box", "tier": "x86-cpu", "os": "t", "arch": "x", "cpu": "c",
+         "physical_cores": 4, "ram_gb": 16.0},  # older profile, no accelerator field
+    ]
+    (results / "box.jsonl").write_text("\n".join(json.dumps(l) for l in lines) + "\n")
+
+    report = build_report(results, data)
+    machines_table = report.split("## Machines", 1)[1].split("##", 1)[0]
+
+    assert "accelerator" in machines_table
+    header, _sep, box_row, old_box_row = [l for l in machines_table.splitlines() if l.startswith("|")][0:4]
+    assert box_row.rstrip("|").split("|")[-1].strip() == "cpu"
+    assert old_box_row.rstrip("|").split("|")[-1].strip() == "–"
+
+
 def test_build_report_skips_sets_missing_from_data_dir(tmp_path):
     data, results = tmp_path / "data", tmp_path / "results"
     results.mkdir()
@@ -60,6 +80,31 @@ def test_build_report_skips_sets_missing_from_data_dir(tmp_path):
     report = build_report(results, data)
 
     assert "results for sets not present in data/ were skipped: internal" in report
+
+
+def test_build_report_flags_records_scored_on_a_different_recording_subset(tmp_path):
+    data, results = tmp_path / "data", tmp_path / "results"
+    fleurs = Recording("u1", data / "fleurs-id" / "u1", "id", [Segment("S", 0.0, 1.0, "halo apa kabar", "id")])
+    save_recording(fleurs)
+    write_wav16k(fleurs.audio, np.zeros(SR, dtype=np.float32))
+    seg = lambda s, e, t: {"start": s, "end": e, "text": t}
+    record = _asr("qwen3-0.6b-int8", "fleurs-id", 1.0, {"u1": [seg(0.0, 1.0, "halo apa kabar")]})
+    record["recording_ids"] = ["u1", "u2"]  # current set only has u1
+    lines = [
+        {"kind": "profile", "machine_id": "box", "tier": "x86-cpu", "os": "t", "arch": "x", "cpu": "c",
+         "physical_cores": 4, "ram_gb": 16.0},
+        record,
+    ]
+    results.mkdir()
+    (results / "box.jsonl").write_text("\n".join(json.dumps(l) for l in lines) + "\n")
+
+    report = build_report(results, data)
+
+    assert ("scored on a different recording subset than the current data: "
+           "qwen3-0.6b-int8/fleurs-id@box") in report
+    assert "Live RTF is measured on FLEURS" in report
+    assert "inflates Qwen cpWER" in report
+    assert "--carry-initial-prompt with a prompt-sized -mc" in report
 
 
 def test_diar_note_uses_fastest_asr_rtf_when_none_qualifies(tmp_path):

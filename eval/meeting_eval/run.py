@@ -58,7 +58,8 @@ def run_asr(cand: C.AsrCandidate, rset: RecordingSet, threads: int, engine_facto
     audio = sum(audio_duration(r.audio) for r in rset.recordings)
     return {"kind": "asr", "candidate": cand.id, "set": rset.name, "status": "ok",
             **_timing(engine.load_seconds, process, audio, mem.peak_mb),
-            "recordings": [{"id": r.id, "segments": [asdict(s) for s in hyps[r.id]]} for r in rset.recordings]}
+            "recordings": [{"id": r.id, "segments": [asdict(s) for s in hyps[r.id]]} for r in rset.recordings],
+            "recording_ids": sorted(r.id for r in rset.recordings)}
 
 
 def run_diar(cand: C.DiarCandidate, rset: RecordingSet, threads: int, factory=make_diarizer) -> dict:
@@ -76,17 +77,18 @@ def run_diar(cand: C.DiarCandidate, rset: RecordingSet, threads: int, factory=ma
             out.append({"id": rec.id, "turns": [asdict(x) for x in turns]})
     audio = sum(audio_duration(r.audio) for r in rset.recordings)
     return {"kind": "diar", "candidate": cand.id, "set": rset.name, "status": "ok",
-            **_timing(diarizer.load_seconds, process, audio, mem.peak_mb), "recordings": out}
+            **_timing(diarizer.load_seconds, process, audio, mem.peak_mb), "recordings": out,
+            "recording_ids": sorted(r.id for r in rset.recordings)}
 
 
 def results_file(machine: str, results_dir: Path = RESULTS_DIR) -> Path:
     return results_dir / f"{machine}.jsonl"
 
 
-def completed(path: Path) -> set[tuple[str, str, str]]:
+def completed(path: Path) -> dict[tuple[str, str, str], list[str] | None]:
     if not path.exists():
-        return set()
-    done = set()
+        return {}
+    done: dict[tuple[str, str, str], list[str] | None] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         try:
             r = json.loads(line)
@@ -94,7 +96,7 @@ def completed(path: Path) -> set[tuple[str, str, str]]:
             print(f"warning: skipping malformed line in {path.name}", file=sys.stderr)
             continue
         if r.get("status") == "ok":
-            done.add((r["kind"], r["candidate"], r["set"]))
+            done[(r["kind"], r["candidate"], r["set"])] = r.get("recording_ids")
     return done
 
 
@@ -117,10 +119,12 @@ def run_all(set_names, kinds, only_ids, threads, profile, results_dir: Path = RE
                      if C.applies(c, set_name) and (not c.use_glossary or rset.glossary)]
         if "diar" in kinds and set_name in C.DIAR_SETS:
             jobs += [("diar", c) for c in C.DIAR_CANDIDATES]
+        current_ids = sorted(r.id for r in rset.recordings)
         for kind, cand in jobs:
             if only_ids and cand.id not in only_ids:
                 continue
-            if (kind, cand.id, set_name) in done:
+            key = (kind, cand.id, set_name)
+            if key in done and (done[key] is None or done[key] == current_ids):
                 print(f"skip [{kind}] {cand.id} on {set_name} (done)", flush=True)
                 continue
             print(f"[{kind}] {cand.id} on {set_name}", flush=True)

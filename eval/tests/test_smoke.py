@@ -1,3 +1,4 @@
+import os
 import shutil
 
 import pytest
@@ -9,6 +10,7 @@ from meeting_eval.models import model_root
 QWEN = model_root("qwen3-asr-0.6b-int8")
 SAMPLE = QWEN / "test_wavs" / "codeswitch.wav"  # ships inside the sherpa-onnx Qwen3-ASR archive
 VAD = model_root("silero-vad")
+WHISPER_CLI = os.environ.get("WHISPER_CLI") or shutil.which("whisper-cli")
 needs_qwen = pytest.mark.skipif(not (SAMPLE.exists() and VAD.exists()), reason="models not downloaded")
 
 
@@ -32,11 +34,11 @@ def test_diarizer_returns_turns():
 
 
 @needs_qwen
-@pytest.mark.skipif(shutil.which("whisper-cli") is None
+@pytest.mark.skipif(WHISPER_CLI is None
                     or not model_root("whisper-large-v3-turbo-q5_0").exists()
                     or not model_root("whisper-silero-vad").exists(), reason="whisper.cpp not available")
 def test_whisper_cli_transcribes_sample():
-    engine = WhisperCliEngine(shutil.which("whisper-cli"), model_root("whisper-large-v3-turbo-q5_0"),
+    engine = WhisperCliEngine(WHISPER_CLI, model_root("whisper-large-v3-turbo-q5_0"),
                               model_root("whisper-silero-vad"), 4)
     engine.load([])
     (segments,), _ = engine.transcribe_many([SAMPLE], "en")

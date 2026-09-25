@@ -16,6 +16,7 @@ from meeting_eval.reference import Turn
 WHISPER_BATCH = 50         # keeps the command line under Windows' 32k-character limit
 QWEN_MAX_SPEECH = 15.0     # audio tokens + prompt + generated tokens must fit max_total_len 512
 QWEN_MAX_NEW_TOKENS = 256  # the default 128 truncates fast speech in 20 s chunks
+WHISPER_TIMEOUT_FACTOR = 10.0  # seconds of timeout per second of audio; CPU laptops need headroom
 
 
 def _one(directory: Path, pattern: str) -> Path:
@@ -88,10 +89,13 @@ class QwenSherpaEngine:
 
 def build_whisper_command(cli: str, model: Path, vad_model: Path, threads: int, lang: str | None,
                           prompt: str | None, inputs: list[tuple[Path, Path]]) -> list[str]:
-    cmd = [cli, "-m", str(model), "-l", lang or "auto", "-t", str(threads), "-mc", "0",
+    # whisper.cpp only feeds --prompt to the decoder when max-context > 0. The token estimate below
+    # is a conservative over-estimate of the prompt length, so almost no rolling context carries over.
+    max_context = min(224, len(prompt) // 2 + 2) if prompt else 0
+    cmd = [cli, "-m", str(model), "-l", lang or "auto", "-t", str(threads), "-mc", str(max_context),
            "--vad", "-vm", str(vad_model), "-oj", "-np"]
     if prompt:
-        cmd += ["--prompt", prompt]
+        cmd += ["--prompt", prompt, "--carry-initial-prompt"]
     for wav, out_prefix in inputs:
         cmd += ["-f", str(wav), "-of", str(out_prefix)]
     return cmd
@@ -115,7 +119,8 @@ def whisper_cli() -> str:
 
 
 class WhisperCliEngine:
-    """Whisper via the whisper.cpp CLI with its built-in Silero VAD and context carry-over disabled."""
+    """Whisper via the whisper.cpp CLI with its built-in Silero VAD; context carry-over is disabled
+    except for a prompt-sized rolling window on glossary runs."""
 
     def __init__(self, cli: str, model: Path, vad_model: Path, num_threads: int):
         self.cli, self.model, self.vad_model, self.num_threads = cli, model, vad_model, num_threads
@@ -129,16 +134,20 @@ class WhisperCliEngine:
             raise RuntimeError(f"whisper-cli exited {proc.returncode}: {proc.stderr[-2000:]}")
 
     def load(self, glossary: list[str]) -> None:
-        """Every CLI call reloads the model, so load time is measured on 1 s of silence and subtracted later."""
+        """Every CLI call reloads the model, so load time is measured on 1 s of silence and subtracted later.
+
+        Runs twice; the second, warm timing is kept.
+        """
         self.prompt = ", ".join(glossary) or None
         with tempfile.TemporaryDirectory() as tmp:
             silence = Path(tmp) / "silence.wav"
             write_wav16k(silence, np.zeros(SR, dtype=np.float32))
             cmd = build_whisper_command(self.cli, self.model, self.vad_model, self.num_threads, "en", None,
                                         [(silence, Path(tmp) / "silence")])
-            t = time.perf_counter()
-            self._run(cmd, timeout=600)
-            self.load_seconds = time.perf_counter() - t
+            for _ in range(2):
+                t = time.perf_counter()
+                self._run(cmd, timeout=600)
+                self.load_seconds = time.perf_counter() - t
 
     def transcribe_many(self, paths: list[Path], lang: str | None) -> tuple[list[list[AsrSegment]], float]:
         results: list[list[AsrSegment]] = []
@@ -150,8 +159,9 @@ class WhisperCliEngine:
                 audio_sec = sum(audio_duration(p) for p in batch)
                 cmd = build_whisper_command(self.cli, self.model, self.vad_model, self.num_threads, lang,
                                             self.prompt, inputs)
+                factor = float(os.environ.get("EVAL_WHISPER_TIMEOUT_FACTOR") or WHISPER_TIMEOUT_FACTOR)
                 t = time.perf_counter()
-                self._run(cmd, timeout=max(600.0, 3 * audio_sec))
+                self._run(cmd, timeout=max(600.0, factor * audio_sec))
                 process += max(0.0, time.perf_counter() - t - self.load_seconds)
                 for _, prefix in inputs:
                     out = prefix.with_name(prefix.name + ".json")

@@ -51,8 +51,44 @@ def test_completed_skips_truncated_line(tmp_path, capsys):
 
     done = completed(path)
 
-    assert done == {("asr", "a", "s")}
+    assert done == {("asr", "a", "s"): None}
     assert "box.jsonl" in capsys.readouterr().err
+
+
+def test_run_all_reruns_job_when_set_gained_a_recording(tmp_path):
+    calls = []
+
+    def asr_runner(cand, rset, threads):
+        calls.append(cand.id)
+        return {"kind": "asr", "candidate": cand.id, "set": rset.name, "status": "ok",
+                "recording_ids": sorted(r.id for r in rset.recordings)}
+
+    only = {"qwen3-0.6b-int8"}
+    small = RecordingSet("fleurs-id", [Recording("r1", None, "id", [])], [])
+    run_all(["fleurs-id"], {"asr"}, only, 2, PROFILE, tmp_path, asr_runner=asr_runner, loader=lambda name: small)
+    assert calls == ["qwen3-0.6b-int8"]
+
+    calls.clear()
+    grown = RecordingSet("fleurs-id", [Recording("r1", None, "id", []), Recording("r2", None, "id", [])], [])
+    run_all(["fleurs-id"], {"asr"}, only, 2, PROFILE, tmp_path, asr_runner=asr_runner, loader=lambda name: grown)
+    assert calls == ["qwen3-0.6b-int8"]  # reran because the recording ids changed
+
+
+def test_run_all_skips_record_without_recording_ids(tmp_path):
+    calls = []
+
+    def asr_runner(cand, rset, threads):
+        calls.append(cand.id)
+        return {"kind": "asr", "candidate": cand.id, "set": rset.name, "status": "ok"}  # no recording_ids
+
+    only = {"qwen3-0.6b-int8"}
+    rset = RecordingSet("fleurs-id", [Recording("r1", None, "id", [])], [])
+    run_all(["fleurs-id"], {"asr"}, only, 2, PROFILE, tmp_path, asr_runner=asr_runner, loader=lambda name: rset)
+    assert calls == ["qwen3-0.6b-int8"]
+
+    calls.clear()
+    run_all(["fleurs-id"], {"asr"}, only, 2, PROFILE, tmp_path, asr_runner=asr_runner, loader=lambda name: rset)
+    assert calls == []  # still considered done: older records without the field are never rerun
 
 
 def test_glossary_variants_need_a_glossary(tmp_path):

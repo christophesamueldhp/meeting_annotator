@@ -16,6 +16,14 @@ def cpu_name() -> str:
     if sys.platform == "darwin":
         out = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True)
         return out.stdout.strip() or "unknown"
+    if sys.platform == "win32":
+        try:
+            import winreg
+            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+            name, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+            return name.strip() or "unknown"
+        except OSError:
+            return platform.processor() or "unknown"
     return platform.processor() or "unknown"
 
 
@@ -30,14 +38,16 @@ def default_threads() -> int:
 
 
 def machine_profile() -> dict:
+    t = tier()
     return {
         "machine_id": machine_id(),
-        "tier": tier(),
+        "tier": t,
         "os": platform.platform(),
         "arch": platform.machine(),
         "cpu": cpu_name(),
         "physical_cores": default_threads(),
         "ram_gb": round(psutil.virtual_memory().total / 2**30, 1),
+        "accelerator": "metal (whisper.cpp); cpu (sherpa-onnx)" if t == "apple-silicon" else "cpu",
     }
 
 

@@ -12,6 +12,7 @@ def test_machine_profile_fields(monkeypatch):
     assert p["tier"] in ("apple-silicon", "x86-cpu")
     assert p["physical_cores"] >= 1
     assert p["ram_gb"] > 0
+    assert p["accelerator"] == ("metal (whisper.cpp); cpu (sherpa-onnx)" if p["tier"] == "apple-silicon" else "cpu")
 
 
 def test_peak_rss_sees_allocation():
