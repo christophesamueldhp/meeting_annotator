@@ -38,6 +38,10 @@ DIAR_CANDIDATES = [
     DiarCandidate(f"seg30-{emb}-{count}", emb, count)
     for emb in ("campplus-zh-en", "wespeaker-resnet34")
     for count in ("auto", "oracle")
+] + [
+    # threshold 0.5 (sherpa-onnx's example default) over-splits AMI into 60-230 speakers
+    DiarCandidate(f"seg30-campplus-zh-en-auto-t{t}", "campplus-zh-en", "auto", threshold=t)
+    for t in (0.7, 0.8, 0.9)
 ]
 
 DIAR_SETS = ("ami", "internal")
