@@ -1,5 +1,5 @@
 [workspace]
-members = ["annotator-core"]
+members = ["annotator-core", "annotator-cli"]
 resolver = "3"
 
 [workspace.package]
