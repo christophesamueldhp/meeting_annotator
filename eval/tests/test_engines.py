@@ -188,3 +188,50 @@ def test_openrouter_engine_honours_retry_after_over_the_default_backoff(tmp_path
                              backoff=100)
     assert engine.request_text(b"wav", "id") == "ok"
     assert sleeps == [1.0]
+
+
+def test_openrouter_engine_retries_408(tmp_path):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(408, json={"error": {"message": "request timed out"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "halo"}}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    engine = OpenRouterEngine("mistralai/voxtral-small-24b-2507", tmp_path / "vad.onnx", "key", client=client, backoff=0)
+    assert engine.request_text(b"wav", "id") == "halo"
+    assert len(calls) == 2
+
+
+def test_openrouter_engine_raises_on_null_content(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": None}}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    engine = OpenRouterEngine("mistralai/voxtral-small-24b-2507", tmp_path / "vad.onnx", "key", client=client, backoff=0)
+    with pytest.raises(RuntimeError):
+        engine.request_text(b"wav", "id")
+
+
+def test_transcribe_many_sends_a_short_recording_as_one_whole_request(tmp_path):
+    import numpy as np
+
+    from meeting_eval.audio import SR, write_wav16k
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "halo"}}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    engine = OpenRouterEngine("mistralai/voxtral-small-24b-2507", tmp_path / "vad.onnx", "key", client=client, backoff=0)
+    wav = tmp_path / "rec.wav"
+    write_wav16k(wav, np.zeros(3 * SR, dtype=np.float32))  # 3 s, well under the 29.6 s whole-utterance cap
+
+    (segments,), _ = engine.transcribe_many([wav], "id")
+
+    assert len(calls) == 1
+    assert segments == [AsrSegment(0.0, 3.0, "halo")]

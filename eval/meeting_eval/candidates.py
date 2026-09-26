@@ -22,7 +22,7 @@ class DiarCandidate:
     threshold: float = 0.5
 
 
-CLOUD_SETS = ("fleurs-id", "fleurs-en", "internal")  # keeps the long AMI meetings out of paid cloud runs
+CLOUD_SETS = ("fleurs-id", "fleurs-en")  # public sets only: private meeting recordings must not leave the device
 
 ASR_CANDIDATES = [
     AsrCandidate("qwen3-0.6b-int8", "qwen", "qwen3-asr-0.6b-int8", lang_mode="auto"),

@@ -25,10 +25,14 @@ def lang_for(cand: C.AsrCandidate, rec: Recording) -> str | None:
     return "id" if rec.lang == "mix" else rec.lang
 
 
+def openrouter_api_key() -> str:
+    return (os.environ.get("OPENROUTER_API_KEY") or "").strip()
+
+
 def make_asr_engine(cand: C.AsrCandidate, threads: int):
     if cand.engine == "openrouter":
         ensure_model("silero-vad")
-        return OpenRouterEngine(cand.model, model_root("silero-vad"), os.environ["OPENROUTER_API_KEY"])
+        return OpenRouterEngine(cand.model, model_root("silero-vad"), openrouter_api_key())
     ensure_model(cand.model)
     if cand.engine == "qwen":
         ensure_model("silero-vad")
@@ -117,13 +121,23 @@ def run_all(set_names, kinds, only_ids, threads, profile, results_dir: Path = RE
     path = results_file(profile["machine_id"], results_dir)
     append_record(path, {"kind": "profile", **profile, "time": time.strftime("%Y-%m-%dT%H:%M:%S")})
     done = completed(path)
+    api_key = openrouter_api_key()
     for set_name in set_names:
         rset = loader(set_name)
         jobs = []
         if "asr" in kinds:
-            jobs += [("asr", c) for c in C.ASR_CANDIDATES
-                     if C.applies(c, set_name) and (not c.use_glossary or rset.glossary)
-                     and (not c.cloud or os.environ.get("OPENROUTER_API_KEY"))]
+            for c in C.ASR_CANDIDATES:
+                if not (C.applies(c, set_name) and (not c.use_glossary or rset.glossary)):
+                    continue
+                if c.cloud and c.id not in only_ids:
+                    print(f"skip [asr] {c.id} on {set_name} (cloud candidate: must be named with --only)",
+                          file=sys.stderr)
+                    continue
+                if c.cloud and not api_key:
+                    print(f"skip [asr] {c.id} on {set_name} (OPENROUTER_API_KEY missing or blank)",
+                          file=sys.stderr)
+                    continue
+                jobs.append(("asr", c))
         if "diar" in kinds and set_name in C.DIAR_SETS:
             jobs += [("diar", c) for c in C.DIAR_CANDIDATES]
         current_ids = sorted(r.id for r in rset.recordings)

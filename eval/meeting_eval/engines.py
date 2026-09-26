@@ -236,6 +236,7 @@ class SherpaDiarizer:
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_MAX_CHUNK = 30.0
+OPENROUTER_WHOLE_MAX = 29.6  # Rust caps padded clips at 30 s; below this, send the whole recording as one request
 OPENROUTER_ATTEMPTS = 4
 OPENROUTER_MAX_RETRY_AFTER = 30.0
 # Open-weight, audio-capable models on OpenRouter (checked 2026-09-26), matching the Rust
@@ -282,9 +283,10 @@ def _openrouter_retry_after(response: httpx.Response) -> float | None:
     if response.status_code not in (429, 503):
         return None
     try:
-        return min(float(int(response.headers["retry-after"])), OPENROUTER_MAX_RETRY_AFTER)
+        secs = int(response.headers["retry-after"])
     except (KeyError, ValueError):
         return None
+    return min(float(secs), OPENROUTER_MAX_RETRY_AFTER) if secs >= 0 else None
 
 
 def _wav_bytes(samples: np.ndarray) -> bytes:
@@ -294,7 +296,8 @@ def _wav_bytes(samples: np.ndarray) -> bytes:
 
 
 class OpenRouterEngine:
-    """Open-weight audio models on OpenRouter; audio is VAD-split into chunks of at most 30 s.
+    """Open-weight audio models on OpenRouter; recordings up to 29.6 s are sent whole, longer audio
+    is VAD-split into chunks of at most 30 s.
 
     Mirrors the Rust core's retry behavior: retries on 429/408/5xx/transport errors and on a 2xx
     whose JSON has an `error` object or fails to decode; no retry on other 4xx.
@@ -335,7 +338,9 @@ class OpenRouterEngine:
                     last = f"undecodable response: {e}"
                     continue
                 if isinstance(data, dict) and "error" in data:
-                    last = f"200 with error body: {data['error'].get('message', 'unknown error')}"
+                    err = data["error"]
+                    message = err.get("message", "unknown error") if isinstance(err, dict) else str(err)
+                    last = f"200 with error body: {message}"
                     continue
                 content = data["choices"][0]["message"]["content"]
                 if not isinstance(content, str):
@@ -351,10 +356,17 @@ class OpenRouterEngine:
         t = time.perf_counter()
         results = []
         for path in paths:
+            samples = load_audio(path)
+            duration = len(samples) / SR
             segments = []
-            for start, chunk in vad_segments(load_audio(path), self.vad_model, max_speech=OPENROUTER_MAX_CHUNK):
-                text = self.request_text(_wav_bytes(chunk), lang)
+            if duration <= OPENROUTER_WHOLE_MAX:
+                text = self.request_text(_wav_bytes(samples), lang)
                 if text:
-                    segments.append(AsrSegment(round(start, 3), round(start + len(chunk) / SR, 3), text))
+                    segments.append(AsrSegment(0.0, round(duration, 3), text))
+            else:
+                for start, chunk in vad_segments(samples, self.vad_model, max_speech=OPENROUTER_MAX_CHUNK):
+                    text = self.request_text(_wav_bytes(chunk), lang)
+                    if text:
+                        segments.append(AsrSegment(round(start, 3), round(start + len(chunk) / SR, 3), text))
             results.append(segments)
         return results, time.perf_counter() - t
