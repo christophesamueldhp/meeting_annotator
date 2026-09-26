@@ -164,6 +164,8 @@ pub fn request_body(model: &str, prompt: &str, wav: &[u8]) -> Value {
     json!({
         "model": model,
         "temperature": 0,
+        // Reasoning models (e.g. MiMo) otherwise return the transcript in `reasoning` with null `content`.
+        "reasoning": {"enabled": false},
         "messages": [{
             "role": "user",
             "content": [
@@ -370,6 +372,7 @@ mod tests {
         let body = request_body(MODEL, "Transcribe", b"abc");
         assert_eq!(body["messages"][0]["content"][1]["input_audio"]["data"], "YWJj");
         assert_eq!(body["messages"][0]["content"][1]["input_audio"]["format"], "wav");
+        assert_eq!(body["reasoning"]["enabled"], false);
         let opts = AsrOptions { glossary: vec!["Tauri".into()], ..AsrOptions::default() };
         assert!(instruction(&opts).contains("Tauri"));
         assert!(instruction(&opts).contains("Do not translate"));

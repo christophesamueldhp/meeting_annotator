@@ -259,7 +259,8 @@ def openrouter_instruction(lang: str | None, glossary: list[str]) -> str:
 
 
 def openrouter_request(model: str, prompt: str, wav: bytes) -> dict:
-    return {"model": model, "temperature": 0, "messages": [{"role": "user", "content": [
+    # Reasoning models (e.g. MiMo) otherwise return the transcript in `reasoning` with null `content`.
+    return {"model": model, "temperature": 0, "reasoning": {"enabled": False}, "messages": [{"role": "user", "content": [
         {"type": "text", "text": prompt},
         {"type": "input_audio", "input_audio": {"data": base64.b64encode(wav).decode(), "format": "wav"}},
     ]}]}

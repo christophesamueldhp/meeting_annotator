@@ -116,6 +116,7 @@ def test_openrouter_request_shape_and_instruction():
     body = openrouter_request("mistralai/voxtral-small-24b-2507", "Transcribe", b"abc")
     part = body["messages"][0]["content"][1]
     assert part == {"type": "input_audio", "input_audio": {"data": "YWJj", "format": "wav"}}
+    assert body["reasoning"] == {"enabled": False}
     assert "Do not translate" in openrouter_instruction("id", ["Tauri"])
     assert "Tauri" in openrouter_instruction("id", ["Tauri"])
     assert clean_openrouter_text('Transcript: "halo semua"') == "halo semua"
