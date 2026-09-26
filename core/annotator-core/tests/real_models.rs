@@ -79,3 +79,36 @@ fn live_session_emits_both_utterances() {
     assert!((0.5..2.5).contains(&events[0].start), "{events:?}");
     assert!(events.iter().any(|e| (8.5..11.0).contains(&e.start)), "{events:?}");
 }
+
+use annotator_core::pipeline::{self, CancelToken, Engines, Inputs, Options};
+
+fn run_fixture(main: &str, system: Option<&str>, speakers: Option<usize>) -> annotator_core::transcript::Transcript {
+    let s = store();
+    let asr = tiny_whisper();
+    let vad = SileroVad::new(&s.path("silero-vad").unwrap()).unwrap();
+    let diarizer = diarizer();
+    let engines = Engines { asr: &asr, diarizer: &diarizer, vad: &vad };
+    let inputs = Inputs { main: fixture(main), system: system.map(fixture) };
+    let opts = Options { num_speakers: speakers, ..Options::default() };
+    pipeline::run(&inputs, &engines, &opts, &CancelToken::default(), &|_| {}).unwrap()
+}
+
+#[test]
+#[ignore]
+fn pipeline_separates_two_speakers() {
+    let t = run_fixture("two_speakers.wav", None, Some(2));
+    let speakers: std::collections::HashSet<&str> = t.segments.iter().map(|s| s.speaker.as_str()).collect();
+    assert_eq!(speakers.len(), 2, "{:?}", t.segments);
+    assert!(t.segments[0].start < 2.5);
+}
+
+#[test]
+#[ignore]
+fn pipeline_labels_owner_in_dual_track() {
+    let t = run_fixture("dual_mic.wav", Some("dual_system.wav"), None);
+    let owner: Vec<_> = t.segments.iter().filter(|s| s.speaker == "Saya").collect();
+    let others: Vec<_> = t.segments.iter().filter(|s| s.speaker.starts_with("spk")).collect();
+    assert!(!owner.is_empty() && !others.is_empty(), "{:?}", t.segments);
+    let first_other = others.iter().map(|s| s.start).fold(f64::INFINITY, f64::min);
+    assert!(owner.iter().all(|s| s.end <= first_other + 1.0), "owner speaks first in the fixture");
+}
