@@ -44,7 +44,11 @@ impl Transcript {
                 if current.is_some() {
                     out.push_str("\n\n");
                 }
-                out.push_str(&format!("**{}** [{}]\n\n", seg.speaker, format_timestamp(seg.start)));
+                out.push_str(&format!(
+                    "**{}** [{}]\n\n",
+                    seg.speaker,
+                    format_timestamp(seg.start)
+                ));
                 current = Some(seg.speaker.as_str());
             } else {
                 out.push(' ');
@@ -61,7 +65,11 @@ impl Transcript {
 pub fn format_timestamp(seconds: f64) -> String {
     let total = seconds.max(0.0) as u64;
     let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
-    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m:02}:{s:02}") }
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
 }
 
 #[cfg(test)]
@@ -69,14 +77,25 @@ mod tests {
     use super::*;
 
     fn seg(speaker: &str, start: f64, end: f64, text: &str) -> Segment {
-        Segment { speaker: speaker.into(), start, end, text: text.into() }
+        Segment {
+            speaker: speaker.into(),
+            start,
+            end,
+            text: text.into(),
+        }
     }
 
     fn transcript(segments: Vec<Segment>) -> Transcript {
         Transcript {
             version: SCHEMA_VERSION,
-            audio: AudioInfo { inputs: vec!["m.wav".into()], duration_s: 10.0 },
-            engine: EngineInfo { asr: "local:x".into(), diarizer: "sherpa:y".into() },
+            audio: AudioInfo {
+                inputs: vec!["m.wav".into()],
+                duration_s: 10.0,
+            },
+            engine: EngineInfo {
+                asr: "local:x".into(),
+                diarizer: "sherpa:y".into(),
+            },
             segments,
         }
     }
@@ -95,7 +114,10 @@ mod tests {
             seg("Saya", 1.0, 2.0, " Apa kabar?"),
             seg("spk0", 2.5, 4.0, "Baik."),
         ]);
-        assert_eq!(t.to_markdown(), "**Saya** [00:00]\n\nHalo. Apa kabar?\n\n**spk0** [00:02]\n\nBaik.\n");
+        assert_eq!(
+            t.to_markdown(),
+            "**Saya** [00:00]\n\nHalo. Apa kabar?\n\n**spk0** [00:02]\n\nBaik.\n"
+        );
     }
 
     #[test]

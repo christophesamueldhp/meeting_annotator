@@ -9,7 +9,9 @@ use annotator_core::models::ModelStore;
 use annotator_core::vad::{SileroVad, VoiceDetector};
 
 fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
 }
 
 fn store() -> ModelStore {
@@ -24,14 +26,23 @@ fn vad_finds_both_utterances() {
     let regions = vad.regions(&pcm).unwrap();
     let speech: f64 = regions.iter().map(|r| r.end - r.start).sum();
     assert!(speech > 8.0, "only {speech:.1} s of speech in {regions:?}");
-    assert!(regions[0].start > 0.5 && regions[0].start < 2.0, "{regions:?}");
+    assert!(
+        regions[0].start > 0.5 && regions[0].start < 2.0,
+        "{regions:?}"
+    );
 }
 
 use annotator_core::diarize::{Diarizer, SherpaDiarizer};
 
 fn diarizer() -> SherpaDiarizer {
     let s = store();
-    SherpaDiarizer::new(&s.path("pyannote-seg-3.0").unwrap(), &s.path("campplus-zh-en").unwrap(), 4, 0.9, 5.0)
+    SherpaDiarizer::new(
+        &s.path("pyannote-seg-3.0").unwrap(),
+        &s.path("campplus-zh-en").unwrap(),
+        4,
+        0.9,
+        5.0,
+    )
 }
 
 #[test]
@@ -57,14 +68,21 @@ use annotator_core::asr::whisper::WhisperEngine;
 use annotator_core::asr::{AsrEngine, AsrOptions};
 
 fn tiny_whisper() -> WhisperEngine {
-    WhisperEngine::load(&store().path("whisper-tiny-q5_1").unwrap(), "whisper-tiny-q5_1", 4).unwrap()
+    WhisperEngine::load(
+        &store().path("whisper-tiny-q5_1").unwrap(),
+        "whisper-tiny-q5_1",
+        4,
+    )
+    .unwrap()
 }
 
 #[test]
 #[ignore]
 fn whisper_transcribes_a_clip() {
     let pcm = audio::load_16k(&fixture("two_speakers.wav")).unwrap();
-    let text = tiny_whisper().transcribe(audio::slice(&pcm, 0.8, 9.0), &AsrOptions::default()).unwrap();
+    let text = tiny_whisper()
+        .transcribe(audio::slice(&pcm, 0.8, 9.0), &AsrOptions::default())
+        .unwrap();
     assert!(!text.trim().is_empty());
 }
 
@@ -86,19 +104,36 @@ fn live_session_emits_both_utterances() {
     assert!(events.len() >= 2, "{events:?}");
     assert!(events.windows(2).all(|w| w[0].start <= w[1].start));
     assert!((0.5..2.5).contains(&events[0].start), "{events:?}");
-    assert!(events.iter().any(|e| (8.5..11.0).contains(&e.start)), "{events:?}");
+    assert!(
+        events.iter().any(|e| (8.5..11.0).contains(&e.start)),
+        "{events:?}"
+    );
 }
 
 use annotator_core::pipeline::{self, CancelToken, Engines, Inputs, Options};
 
-fn run_fixture(main: &str, system: Option<&str>, speakers: Option<usize>) -> annotator_core::transcript::Transcript {
+fn run_fixture(
+    main: &str,
+    system: Option<&str>,
+    speakers: Option<usize>,
+) -> annotator_core::transcript::Transcript {
     let s = store();
     let asr = tiny_whisper();
     let vad = SileroVad::new(&s.path("silero-vad").unwrap()).unwrap();
     let diarizer = diarizer();
-    let engines = Engines { asr: &asr, diarizer: &diarizer, vad: &vad };
-    let inputs = Inputs { main: fixture(main), system: system.map(fixture) };
-    let opts = Options { num_speakers: speakers, ..Options::default() };
+    let engines = Engines {
+        asr: &asr,
+        diarizer: &diarizer,
+        vad: &vad,
+    };
+    let inputs = Inputs {
+        main: fixture(main),
+        system: system.map(fixture),
+    };
+    let opts = Options {
+        num_speakers: speakers,
+        ..Options::default()
+    };
     pipeline::run(&inputs, &engines, &opts, &CancelToken::default(), &|_| {}).unwrap()
 }
 
@@ -106,7 +141,8 @@ fn run_fixture(main: &str, system: Option<&str>, speakers: Option<usize>) -> ann
 #[ignore]
 fn pipeline_separates_two_speakers() {
     let t = run_fixture("two_speakers.wav", None, Some(2));
-    let speakers: std::collections::HashSet<&str> = t.segments.iter().map(|s| s.speaker.as_str()).collect();
+    let speakers: std::collections::HashSet<&str> =
+        t.segments.iter().map(|s| s.speaker.as_str()).collect();
     assert_eq!(speakers.len(), 2, "{:?}", t.segments);
     assert!(t.segments[0].start < 2.5);
 }
@@ -116,8 +152,15 @@ fn pipeline_separates_two_speakers() {
 fn pipeline_labels_owner_in_dual_track() {
     let t = run_fixture("dual_mic.wav", Some("dual_system.wav"), None);
     let owner: Vec<_> = t.segments.iter().filter(|s| s.speaker == "Saya").collect();
-    let others: Vec<_> = t.segments.iter().filter(|s| s.speaker.starts_with("spk")).collect();
+    let others: Vec<_> = t
+        .segments
+        .iter()
+        .filter(|s| s.speaker.starts_with("spk"))
+        .collect();
     assert!(!owner.is_empty() && !others.is_empty(), "{:?}", t.segments);
     let first_other = others.iter().map(|s| s.start).fold(f64::INFINITY, f64::min);
-    assert!(owner.iter().all(|s| s.end <= first_other + 1.0), "owner speaks first in the fixture");
+    assert!(
+        owner.iter().all(|s| s.end <= first_other + 1.0),
+        "owner speaks first in the fixture"
+    );
 }

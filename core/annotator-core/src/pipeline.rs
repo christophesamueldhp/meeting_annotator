@@ -28,7 +28,11 @@ impl CancelToken {
     }
 
     fn check(&self) -> Result<()> {
-        if self.is_cancelled() { Err(Error::Cancelled) } else { Ok(()) }
+        if self.is_cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -57,7 +61,12 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { asr: AsrOptions::default(), num_speakers: None, concurrency: 1, clips: ClipConfig::default() }
+        Self {
+            asr: AsrOptions::default(),
+            num_speakers: None,
+            concurrency: 1,
+            clips: ClipConfig::default(),
+        }
     }
 }
 
@@ -74,12 +83,20 @@ const LONG_AUDIO_WARNING_S: f64 = 2.0 * 3600.0;
 
 fn warn_if_too_long(duration_s: f64, on_event: OnEvent) {
     if duration_s > LONG_AUDIO_WARNING_S {
-        on_event(Event::Warning(format!("{duration_s:.0} s of decoded audio (over 2 h); memory use may be high")));
+        on_event(Event::Warning(format!(
+            "{duration_s:.0} s of decoded audio (over 2 h); memory use may be high"
+        )));
     }
 }
 
 /// Final pass: decode, diarize, transcribe per-speaker clips and export-ready segments.
-pub fn run(inputs: &Inputs, engines: &Engines, opts: &Options, cancel: &CancelToken, on_event: OnEvent) -> Result<Transcript> {
+pub fn run(
+    inputs: &Inputs,
+    engines: &Engines,
+    opts: &Options,
+    cancel: &CancelToken,
+    on_event: OnEvent,
+) -> Result<Transcript> {
     cancel.check()?;
     on_event(Event::Stage("decode"));
     let main = audio::load_16k(&inputs.main)?;
@@ -88,7 +105,10 @@ pub fn run(inputs: &Inputs, engines: &Engines, opts: &Options, cancel: &CancelTo
         None => {
             let duration = audio::seconds(main.len());
             warn_if_too_long(duration, on_event);
-            (diarized_segments(&main, engines, opts, cancel, on_event)?, duration)
+            (
+                diarized_segments(&main, engines, opts, cancel, on_event)?,
+                duration,
+            )
         }
         Some(system_path) => {
             names.push(system_path.display().to_string());
@@ -96,7 +116,9 @@ pub fn run(inputs: &Inputs, engines: &Engines, opts: &Options, cancel: &CancelTo
             let mut mic = main;
             let diff = (audio::seconds(mic.len()) - audio::seconds(system.len())).abs();
             if diff > 2.0 {
-                on_event(Event::Warning(format!("mic and system tracks differ by {diff:.1} s; padding the shorter one")));
+                on_event(Event::Warning(format!(
+                    "mic and system tracks differ by {diff:.1} s; padding the shorter one"
+                )));
             }
             let len = mic.len().max(system.len());
             mic.resize(len, 0.0);
@@ -104,18 +126,33 @@ pub fn run(inputs: &Inputs, engines: &Engines, opts: &Options, cancel: &CancelTo
             warn_if_too_long(audio::seconds(len), on_event);
             let from_system = diarized_segments(&system, engines, opts, cancel, on_event)?;
             let from_mic = owner_segments(&mic, engines, opts, cancel, on_event)?;
-            (dual::merge(dual::remove_echo(from_mic, &from_system), from_system), audio::seconds(len))
+            (
+                dual::merge(dual::remove_echo(from_mic, &from_system), from_system),
+                audio::seconds(len),
+            )
         }
     };
     Ok(Transcript {
         version: SCHEMA_VERSION,
-        audio: AudioInfo { inputs: names, duration_s },
-        engine: EngineInfo { asr: engines.asr.name(), diarizer: engines.diarizer.name() },
+        audio: AudioInfo {
+            inputs: names,
+            duration_s,
+        },
+        engine: EngineInfo {
+            asr: engines.asr.name(),
+            diarizer: engines.diarizer.name(),
+        },
         segments,
     })
 }
 
-fn diarized_segments(pcm: &[f32], engines: &Engines, opts: &Options, cancel: &CancelToken, on_event: OnEvent) -> Result<Vec<Segment>> {
+fn diarized_segments(
+    pcm: &[f32],
+    engines: &Engines,
+    opts: &Options,
+    cancel: &CancelToken,
+    on_event: OnEvent,
+) -> Result<Vec<Segment>> {
     on_event(Event::Stage("vad"));
     let speech = engines.vad.regions(pcm)?;
     cancel.check()?;
@@ -123,20 +160,56 @@ fn diarized_segments(pcm: &[f32], engines: &Engines, opts: &Options, cancel: &Ca
     let mut turns = engines.diarizer.diarize(pcm, opts.num_speakers)?;
     if turns.is_empty() {
         // very short recordings can yield no turns; treat all speech as one speaker
-        turns = speech.iter().map(|s| Turn { speaker: 0, start: s.start, end: s.end }).collect();
+        turns = speech
+            .iter()
+            .map(|s| Turn {
+                speaker: 0,
+                start: s.start,
+                end: s.end,
+            })
+            .collect();
     }
     cancel.check()?;
     let clips = build_clips(&turns, &speech, audio::seconds(pcm.len()), &opts.clips);
-    transcribe(pcm, &clips, |c| format!("spk{}", c.speaker), engines.asr, opts, cancel, on_event)
+    transcribe(
+        pcm,
+        &clips,
+        |c| format!("spk{}", c.speaker),
+        engines.asr,
+        opts,
+        cancel,
+        on_event,
+    )
 }
 
-fn owner_segments(pcm: &[f32], engines: &Engines, opts: &Options, cancel: &CancelToken, on_event: OnEvent) -> Result<Vec<Segment>> {
+fn owner_segments(
+    pcm: &[f32],
+    engines: &Engines,
+    opts: &Options,
+    cancel: &CancelToken,
+    on_event: OnEvent,
+) -> Result<Vec<Segment>> {
     on_event(Event::Stage("vad"));
     let speech = engines.vad.regions(pcm)?;
     cancel.check()?;
-    let turns: Vec<Turn> = speech.iter().map(|s| Turn { speaker: 0, start: s.start, end: s.end }).collect();
+    let turns: Vec<Turn> = speech
+        .iter()
+        .map(|s| Turn {
+            speaker: 0,
+            start: s.start,
+            end: s.end,
+        })
+        .collect();
     let clips = build_clips(&turns, &speech, audio::seconds(pcm.len()), &opts.clips);
-    transcribe(pcm, &clips, |_| OWNER_LABEL.to_owned(), engines.asr, opts, cancel, on_event)
+    transcribe(
+        pcm,
+        &clips,
+        |_| OWNER_LABEL.to_owned(),
+        engines.asr,
+        opts,
+        cancel,
+        on_event,
+    )
 }
 
 /// Transcribe clips with up to `opts.concurrency` workers; empty and hallucinated text is dropped.
@@ -157,23 +230,28 @@ fn transcribe(
     let workers = opts.concurrency.clamp(1, clips.len().max(1));
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| loop {
-                if cancel.is_cancelled() || failure.lock().unwrap().is_some() {
-                    return;
-                }
-                let i = next.fetch_add(1, Ordering::SeqCst);
-                let Some(clip) = clips.get(i) else { return };
-                match asr.transcribe(audio::slice(pcm, clip.start, clip.end), &opts.asr) {
-                    Ok(text) => {
-                        // Hold the lock while emitting so `done` values reach on_event in order.
-                        let mut slots = texts.lock().unwrap();
-                        slots[i] = Some(text);
-                        let finished = done.fetch_add(1, Ordering::SeqCst) + 1;
-                        on_event(Event::Clips { done: finished, total: clips.len() });
-                    }
-                    Err(e) => {
-                        failure.lock().unwrap().get_or_insert(e);
+            scope.spawn(|| {
+                loop {
+                    if cancel.is_cancelled() || failure.lock().unwrap().is_some() {
                         return;
+                    }
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(clip) = clips.get(i) else { return };
+                    match asr.transcribe(audio::slice(pcm, clip.start, clip.end), &opts.asr) {
+                        Ok(text) => {
+                            // Hold the lock while emitting so `done` values reach on_event in order.
+                            let mut slots = texts.lock().unwrap();
+                            slots[i] = Some(text);
+                            let finished = done.fetch_add(1, Ordering::SeqCst) + 1;
+                            on_event(Event::Clips {
+                                done: finished,
+                                total: clips.len(),
+                            });
+                        }
+                        Err(e) => {
+                            failure.lock().unwrap().get_or_insert(e);
+                            return;
+                        }
                     }
                 }
             });
@@ -188,7 +266,12 @@ fn transcribe(
         .zip(texts.into_inner().unwrap())
         .filter_map(|(clip, text)| {
             let text = text?.trim().to_owned();
-            (!is_hallucination(&text)).then(|| Segment { speaker: label(clip), start: clip.start, end: clip.end, text })
+            (!is_hallucination(&text)).then(|| Segment {
+                speaker: label(clip),
+                start: clip.start,
+                end: clip.end,
+                text,
+            })
         })
         .collect())
 }
@@ -233,7 +316,11 @@ mod tests {
 
     fn by_amplitude(clip: &[f32]) -> Result<String> {
         let mean = clip.iter().sum::<f32>() / clip.len().max(1) as f32;
-        Ok(if mean > 0.2 { "sistem bicara".into() } else { "saya bicara".into() })
+        Ok(if mean > 0.2 {
+            "sistem bicara".into()
+        } else {
+            "saya bicara".into()
+        })
     }
 
     fn wav(dir: &std::path::Path, name: &str, value: f32, seconds: usize) -> PathBuf {
@@ -246,29 +333,64 @@ mod tests {
         Speech { start, end }
     }
     fn turn(speaker: usize, start: f64, end: f64) -> Turn {
-        Turn { speaker, start, end }
+        Turn {
+            speaker,
+            start,
+            end,
+        }
     }
 
-    fn run_with(inputs: &Inputs, asr: &FakeAsr, turns: Vec<Turn>, opts: &Options) -> Result<Transcript> {
+    fn run_with(
+        inputs: &Inputs,
+        asr: &FakeAsr,
+        turns: Vec<Turn>,
+        opts: &Options,
+    ) -> Result<Transcript> {
         let vad = FakeVad(vec![sp(1.0, 3.0), sp(5.0, 8.0)]);
         let diarizer = FakeDiarizer(turns);
-        let engines = Engines { asr, diarizer: &diarizer, vad: &vad };
+        let engines = Engines {
+            asr,
+            diarizer: &diarizer,
+            vad: &vad,
+        };
         run(inputs, &engines, opts, &CancelToken::default(), &|_| {})
     }
 
     fn spans(t: &Transcript) -> Vec<(String, f64, f64, String)> {
-        t.segments.iter().map(|s| (s.speaker.clone(), (s.start * 10.0).round() / 10.0, (s.end * 10.0).round() / 10.0, s.text.clone())).collect()
+        t.segments
+            .iter()
+            .map(|s| {
+                (
+                    s.speaker.clone(),
+                    (s.start * 10.0).round() / 10.0,
+                    (s.end * 10.0).round() / 10.0,
+                    s.text.clone(),
+                )
+            })
+            .collect()
     }
 
     #[test]
     fn single_track_labels_speakers_and_pads_clips() {
         let dir = tempfile::tempdir().unwrap();
-        let inputs = Inputs { main: wav(dir.path(), "m.wav", 0.1, 10), system: None };
-        let t = run_with(&inputs, &FakeAsr(duration_text), vec![turn(0, 1.0, 3.0), turn(1, 5.0, 8.0)], &Options::default()).unwrap();
-        assert_eq!(spans(&t), vec![
-            ("spk0".into(), 0.8, 3.2, "2.4 detik".into()),
-            ("spk1".into(), 4.8, 8.2, "3.4 detik".into()),
-        ]);
+        let inputs = Inputs {
+            main: wav(dir.path(), "m.wav", 0.1, 10),
+            system: None,
+        };
+        let t = run_with(
+            &inputs,
+            &FakeAsr(duration_text),
+            vec![turn(0, 1.0, 3.0), turn(1, 5.0, 8.0)],
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            spans(&t),
+            vec![
+                ("spk0".into(), 0.8, 3.2, "2.4 detik".into()),
+                ("spk1".into(), 4.8, 8.2, "3.4 detik".into()),
+            ]
+        );
         assert_eq!(t.engine.asr, "fake-asr");
         assert_eq!(t.audio.duration_s, 10.0);
     }
@@ -276,8 +398,17 @@ mod tests {
     #[test]
     fn empty_diarization_falls_back_to_one_speaker() {
         let dir = tempfile::tempdir().unwrap();
-        let inputs = Inputs { main: wav(dir.path(), "m.wav", 0.1, 10), system: None };
-        let t = run_with(&inputs, &FakeAsr(duration_text), vec![], &Options::default()).unwrap();
+        let inputs = Inputs {
+            main: wav(dir.path(), "m.wav", 0.1, 10),
+            system: None,
+        };
+        let t = run_with(
+            &inputs,
+            &FakeAsr(duration_text),
+            vec![],
+            &Options::default(),
+        )
+        .unwrap();
         assert_eq!(t.segments.len(), 2);
         assert!(t.segments.iter().all(|s| s.speaker == "spk0"));
     }
@@ -285,8 +416,17 @@ mod tests {
     #[test]
     fn dual_track_labels_owner_and_keeps_distinct_speech() {
         let dir = tempfile::tempdir().unwrap();
-        let inputs = Inputs { main: wav(dir.path(), "mic.wav", 0.1, 10), system: Some(wav(dir.path(), "sys.wav", 0.3, 10)) };
-        let t = run_with(&inputs, &FakeAsr(by_amplitude), vec![turn(0, 1.0, 3.0)], &Options::default()).unwrap();
+        let inputs = Inputs {
+            main: wav(dir.path(), "mic.wav", 0.1, 10),
+            system: Some(wav(dir.path(), "sys.wav", 0.3, 10)),
+        };
+        let t = run_with(
+            &inputs,
+            &FakeAsr(by_amplitude),
+            vec![turn(0, 1.0, 3.0)],
+            &Options::default(),
+        )
+        .unwrap();
         let labels: Vec<&str> = t.segments.iter().map(|s| s.speaker.as_str()).collect();
         assert_eq!(labels, vec!["Saya", "spk0", "Saya"]);
         assert_eq!(t.audio.inputs.len(), 2);
@@ -295,34 +435,76 @@ mod tests {
     #[test]
     fn dual_track_drops_echoed_mic_speech() {
         let dir = tempfile::tempdir().unwrap();
-        let inputs = Inputs { main: wav(dir.path(), "mic.wav", 0.1, 10), system: Some(wav(dir.path(), "sys.wav", 0.3, 10)) };
+        let inputs = Inputs {
+            main: wav(dir.path(), "mic.wav", 0.1, 10),
+            system: Some(wav(dir.path(), "sys.wav", 0.3, 10)),
+        };
         let same = FakeAsr(|_| Ok("kita mulai rapat".into()));
-        let t = run_with(&inputs, &same, vec![turn(0, 1.0, 3.0), turn(0, 5.0, 8.0)], &Options::default()).unwrap();
-        assert!(t.segments.iter().all(|s| s.speaker == "spk0"), "{:?}", spans(&t));
+        let t = run_with(
+            &inputs,
+            &same,
+            vec![turn(0, 1.0, 3.0), turn(0, 5.0, 8.0)],
+            &Options::default(),
+        )
+        .unwrap();
+        assert!(
+            t.segments.iter().all(|s| s.speaker == "spk0"),
+            "{:?}",
+            spans(&t)
+        );
     }
 
     #[test]
     fn hallucinations_are_dropped() {
         let dir = tempfile::tempdir().unwrap();
-        let inputs = Inputs { main: wav(dir.path(), "m.wav", 0.1, 10), system: None };
-        let t = run_with(&inputs, &FakeAsr(|_| Ok("Terima kasih telah menonton.".into())), vec![turn(0, 1.0, 3.0)], &Options::default()).unwrap();
+        let inputs = Inputs {
+            main: wav(dir.path(), "m.wav", 0.1, 10),
+            system: None,
+        };
+        let t = run_with(
+            &inputs,
+            &FakeAsr(|_| Ok("Terima kasih telah menonton.".into())),
+            vec![turn(0, 1.0, 3.0)],
+            &Options::default(),
+        )
+        .unwrap();
         assert!(t.segments.is_empty());
     }
 
     #[test]
     fn engine_errors_propagate() {
         let dir = tempfile::tempdir().unwrap();
-        let inputs = Inputs { main: wav(dir.path(), "m.wav", 0.1, 10), system: None };
-        let err = run_with(&inputs, &FakeAsr(|_| Err(Error::Asr("boom".into()))), vec![turn(0, 1.0, 3.0)], &Options::default()).unwrap_err();
+        let inputs = Inputs {
+            main: wav(dir.path(), "m.wav", 0.1, 10),
+            system: None,
+        };
+        let err = run_with(
+            &inputs,
+            &FakeAsr(|_| Err(Error::Asr("boom".into()))),
+            vec![turn(0, 1.0, 3.0)],
+            &Options::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::Asr(_)));
     }
 
     #[test]
     fn cancelled_runs_stop_with_cancelled() {
         let dir = tempfile::tempdir().unwrap();
-        let inputs = Inputs { main: wav(dir.path(), "m.wav", 0.1, 10), system: None };
-        let (vad, diarizer, asr) = (FakeVad(vec![sp(1.0, 3.0)]), FakeDiarizer(vec![turn(0, 1.0, 3.0)]), FakeAsr(duration_text));
-        let engines = Engines { asr: &asr, diarizer: &diarizer, vad: &vad };
+        let inputs = Inputs {
+            main: wav(dir.path(), "m.wav", 0.1, 10),
+            system: None,
+        };
+        let (vad, diarizer, asr) = (
+            FakeVad(vec![sp(1.0, 3.0)]),
+            FakeDiarizer(vec![turn(0, 1.0, 3.0)]),
+            FakeAsr(duration_text),
+        );
+        let engines = Engines {
+            asr: &asr,
+            diarizer: &diarizer,
+            vad: &vad,
+        };
         let cancel = CancelToken::default();
         cancel.cancel();
         let err = run(&inputs, &engines, &Options::default(), &cancel, &|_| {}).unwrap_err();
@@ -331,9 +513,20 @@ mod tests {
 
     #[test]
     fn cancelled_runs_stop_before_decoding() {
-        let inputs = Inputs { main: PathBuf::from("/nonexistent.wav"), system: None };
-        let (vad, diarizer, asr) = (FakeVad(vec![]), FakeDiarizer(vec![]), FakeAsr(duration_text));
-        let engines = Engines { asr: &asr, diarizer: &diarizer, vad: &vad };
+        let inputs = Inputs {
+            main: PathBuf::from("/nonexistent.wav"),
+            system: None,
+        };
+        let (vad, diarizer, asr) = (
+            FakeVad(vec![]),
+            FakeDiarizer(vec![]),
+            FakeAsr(duration_text),
+        );
+        let engines = Engines {
+            asr: &asr,
+            diarizer: &diarizer,
+            vad: &vad,
+        };
         let cancel = CancelToken::default();
         cancel.cancel();
         let err = run(&inputs, &engines, &Options::default(), &cancel, &|_| {}).unwrap_err();
@@ -343,10 +536,14 @@ mod tests {
     #[test]
     fn warns_when_decoded_audio_exceeds_two_hours() {
         let events: Mutex<Vec<Event>> = Mutex::new(Vec::new());
-        warn_if_too_long(LONG_AUDIO_WARNING_S + 1.0, &|e| events.lock().unwrap().push(e));
+        warn_if_too_long(LONG_AUDIO_WARNING_S + 1.0, &|e| {
+            events.lock().unwrap().push(e)
+        });
         assert_eq!(
             events.into_inner().unwrap(),
-            vec![Event::Warning("7201 s of decoded audio (over 2 h); memory use may be high".into())]
+            vec![Event::Warning(
+                "7201 s of decoded audio (over 2 h); memory use may be high".into()
+            )]
         );
     }
 
@@ -360,13 +557,47 @@ mod tests {
     #[test]
     fn parallel_transcription_keeps_clip_order() {
         let dir = tempfile::tempdir().unwrap();
-        let inputs = Inputs { main: wav(dir.path(), "m.wav", 0.1, 60), system: None };
-        let regions: Vec<Speech> = (0..10).map(|i| sp(i as f64 * 5.0 + 1.0, i as f64 * 5.0 + 2.0 + i as f64 * 0.1)).collect();
-        let turns: Vec<Turn> = regions.iter().enumerate().map(|(i, r)| turn(i % 2, r.start, r.end)).collect();
-        let (vad, diarizer, asr) = (FakeVad(regions), FakeDiarizer(turns), FakeAsr(duration_text));
-        let engines = Engines { asr: &asr, diarizer: &diarizer, vad: &vad };
-        let serial = run(&inputs, &engines, &Options::default(), &CancelToken::default(), &|_| {}).unwrap();
-        let parallel = run(&inputs, &engines, &Options { concurrency: 4, ..Options::default() }, &CancelToken::default(), &|_| {}).unwrap();
+        let inputs = Inputs {
+            main: wav(dir.path(), "m.wav", 0.1, 60),
+            system: None,
+        };
+        let regions: Vec<Speech> = (0..10)
+            .map(|i| sp(i as f64 * 5.0 + 1.0, i as f64 * 5.0 + 2.0 + i as f64 * 0.1))
+            .collect();
+        let turns: Vec<Turn> = regions
+            .iter()
+            .enumerate()
+            .map(|(i, r)| turn(i % 2, r.start, r.end))
+            .collect();
+        let (vad, diarizer, asr) = (
+            FakeVad(regions),
+            FakeDiarizer(turns),
+            FakeAsr(duration_text),
+        );
+        let engines = Engines {
+            asr: &asr,
+            diarizer: &diarizer,
+            vad: &vad,
+        };
+        let serial = run(
+            &inputs,
+            &engines,
+            &Options::default(),
+            &CancelToken::default(),
+            &|_| {},
+        )
+        .unwrap();
+        let parallel = run(
+            &inputs,
+            &engines,
+            &Options {
+                concurrency: 4,
+                ..Options::default()
+            },
+            &CancelToken::default(),
+            &|_| {},
+        )
+        .unwrap();
         assert_eq!(serial.segments, parallel.segments);
         assert_eq!(serial.segments.len(), 10);
     }

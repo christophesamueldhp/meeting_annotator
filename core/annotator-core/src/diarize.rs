@@ -31,7 +31,11 @@ pub fn remap_speakers(raw: &[(i32, f64, f64)]) -> Vec<Turn> {
         .iter()
         .map(|&(raw_id, start, end)| {
             let next = ids.len();
-            Turn { speaker: *ids.entry(raw_id).or_insert(next), start, end }
+            Turn {
+                speaker: *ids.entry(raw_id).or_insert(next),
+                start,
+                end,
+            }
         })
         .collect()
 }
@@ -56,7 +60,11 @@ pub fn merge_small_speakers(turns: &[Turn], min_total_s: f64) -> Vec<Turn> {
             let speaker = if is_large(t) {
                 t.speaker
             } else {
-                large.iter().min_by(|a, b| gap(t, a).total_cmp(&gap(t, b))).map(|l| l.speaker).unwrap_or(t.speaker)
+                large
+                    .iter()
+                    .min_by(|a, b| gap(t, a).total_cmp(&gap(t, b)))
+                    .map(|l| l.speaker)
+                    .unwrap_or(t.speaker)
             };
             (speaker as i32, t.start, t.end)
         })
@@ -74,7 +82,13 @@ pub struct SherpaDiarizer {
 }
 
 impl SherpaDiarizer {
-    pub fn new(segmentation: &Path, embedding: &Path, threads: usize, threshold: f32, min_cluster_s: f64) -> Self {
+    pub fn new(
+        segmentation: &Path,
+        embedding: &Path,
+        threads: usize,
+        threshold: f32,
+        min_cluster_s: f64,
+    ) -> Self {
         Self {
             segmentation: segmentation.to_path_buf(),
             embedding: embedding.to_path_buf(),
@@ -99,7 +113,11 @@ impl SherpaDiarizer {
                 num_threads: self.threads,
                 ..Default::default()
             },
-            clustering: FastClusteringConfig { num_clusters, threshold: self.threshold, ..Default::default() },
+            clustering: FastClusteringConfig {
+                num_clusters,
+                threshold: self.threshold,
+                ..Default::default()
+            },
             min_duration_on: 0.3,
             min_duration_off: 0.5,
         };
@@ -127,11 +145,18 @@ impl Diarizer for SherpaDiarizer {
             .map(|s| (s.speaker, s.start as f64, s.end as f64))
             .collect();
         let turns = remap_speakers(&raw);
-        Ok(if num_speakers.is_some() { turns } else { merge_small_speakers(&turns, self.min_cluster_s) })
+        Ok(if num_speakers.is_some() {
+            turns
+        } else {
+            merge_small_speakers(&turns, self.min_cluster_s)
+        })
     }
 
     fn name(&self) -> String {
-        format!("sherpa:pyannote-seg-3.0+campplus(threshold={})", self.threshold)
+        format!(
+            "sherpa:pyannote-seg-3.0+campplus(threshold={})",
+            self.threshold
+        )
     }
 }
 
@@ -140,7 +165,11 @@ mod tests {
     use super::*;
 
     fn t(speaker: usize, start: f64, end: f64) -> Turn {
-        Turn { speaker, start, end }
+        Turn {
+            speaker,
+            start,
+            end,
+        }
     }
 
     #[test]
@@ -152,7 +181,10 @@ mod tests {
     #[test]
     fn small_speakers_merge_into_nearest_large_speaker() {
         let turns = vec![t(0, 0.0, 10.0), t(1, 10.5, 11.0), t(2, 20.0, 30.0)];
-        assert_eq!(merge_small_speakers(&turns, 5.0), vec![t(0, 0.0, 10.0), t(0, 10.5, 11.0), t(1, 20.0, 30.0)]);
+        assert_eq!(
+            merge_small_speakers(&turns, 5.0),
+            vec![t(0, 0.0, 10.0), t(0, 10.5, 11.0), t(1, 20.0, 30.0)]
+        );
     }
 
     #[test]

@@ -52,13 +52,19 @@ impl SileroStream {
         };
         let vad = VoiceActivityDetector::create(&cfg, max_speech_s + 30.0)
             .ok_or_else(|| Error::Vad(format!("cannot load {}", model.display())))?;
-        Ok(Self { vad, pending: Vec::new() })
+        Ok(Self {
+            vad,
+            pending: Vec::new(),
+        })
     }
 
     fn drain(&mut self) -> Vec<Utterance> {
         let mut out = Vec::new();
         while let Some(seg) = self.vad.front() {
-            out.push((seg.start() as f64 / SAMPLE_RATE as f64, seg.samples().to_vec()));
+            out.push((
+                seg.start() as f64 / SAMPLE_RATE as f64,
+                seg.samples().to_vec(),
+            ));
             self.vad.pop();
         }
         out
@@ -98,7 +104,9 @@ impl SileroVad {
         if !model.exists() {
             return Err(Error::Vad(format!("model not found: {}", model.display())));
         }
-        Ok(Self { model: model.to_path_buf() })
+        Ok(Self {
+            model: model.to_path_buf(),
+        })
     }
 }
 
@@ -112,7 +120,10 @@ impl VoiceDetector for SileroVad {
         utterances.extend(stream.flush());
         Ok(utterances
             .into_iter()
-            .map(|(start, s)| Speech { start, end: start + s.len() as f64 / SAMPLE_RATE as f64 })
+            .map(|(start, s)| Speech {
+                start,
+                end: start + s.len() as f64 / SAMPLE_RATE as f64,
+            })
             .collect())
     }
 }

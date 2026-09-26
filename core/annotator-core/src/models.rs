@@ -75,7 +75,11 @@ impl ModelStore {
             .timeout(Duration::from_secs(60)) // per-read stall timeout; stalls are retried and resumed
             .build()
             .map_err(|e| Error::Model(e.to_string()))?;
-        Ok(Self { dir: dir.into(), client, attempts: 5 })
+        Ok(Self {
+            dir: dir.into(),
+            client,
+            attempts: 5,
+        })
     }
 
     pub fn with_attempts(mut self, attempts: u32) -> Self {
@@ -85,15 +89,24 @@ impl ModelStore {
 
     /// `ANNOTATOR_MODELS_DIR`, else `<user data dir>/meeting-annotator/models`.
     pub fn default_dir() -> PathBuf {
-        std::env::var_os("ANNOTATOR_MODELS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
-            dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("meeting-annotator").join("models")
-        })
+        std::env::var_os("ANNOTATOR_MODELS_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                dirs::data_dir()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("meeting-annotator")
+                    .join("models")
+            })
     }
 
     pub fn find(key: &str) -> Result<&'static ModelFile> {
         MODELS.iter().find(|m| m.key == key).ok_or_else(|| {
             let known: Vec<&str> = MODELS.iter().map(|m| m.key).collect();
-            Error::Model(format!("unknown model '{key}' (known: {})", known.join(", ")))
+            Error::Model(format!(
+                "unknown model '{key}' (known: {})",
+                known.join(", ")
+            ))
         })
     }
 
@@ -120,14 +133,20 @@ impl ModelStore {
         let digest = sha256_file(&dest)?;
         if digest != m.sha256 {
             fs::remove_file(&dest)?;
-            return Err(Error::Model(format!("{}: sha256 {digest} does not match pinned {}", m.file, m.sha256)));
+            return Err(Error::Model(format!(
+                "{}: sha256 {digest} does not match pinned {}",
+                m.file, m.sha256
+            )));
         }
         fs::write(&marker, m.sha256)?;
         Ok(dest)
     }
 
     fn download(&self, url: &str, dest: &Path) -> Result<()> {
-        let part = dest.with_file_name(format!("{}.part", dest.file_name().and_then(|n| n.to_str()).unwrap_or("model")));
+        let part = dest.with_file_name(format!(
+            "{}.part",
+            dest.file_name().and_then(|n| n.to_str()).unwrap_or("model")
+        ));
         let mut last = String::new();
         for attempt in 1..=self.attempts {
             match self.download_once(url, &part) {
@@ -137,11 +156,17 @@ impl ModelStore {
                 }
                 Err(e) => {
                     last = e.to_string();
-                    eprintln!("download attempt {attempt}/{} failed: {last}", self.attempts);
+                    eprintln!(
+                        "download attempt {attempt}/{} failed: {last}",
+                        self.attempts
+                    );
                 }
             }
         }
-        Err(Error::Model(format!("download failed after {} attempts: {url}: {last}", self.attempts)))
+        Err(Error::Model(format!(
+            "download failed after {} attempts: {url}: {last}",
+            self.attempts
+        )))
     }
 
     /// Resumes from an existing `.part` file with an HTTP Range request.
@@ -198,7 +223,12 @@ mod tests {
     }
 
     fn file(server: &MockServer, sha256: String) -> ModelFile {
-        ModelFile { key: "test", file: "m.bin", url: leak(server.url("/m.bin")), sha256: leak(sha256) }
+        ModelFile {
+            key: "test",
+            file: "m.bin",
+            url: leak(server.url("/m.bin")),
+            sha256: leak(sha256),
+        }
     }
 
     #[test]
@@ -227,7 +257,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ModelStore::new(dir.path()).unwrap().with_attempts(1);
         let err = store.ensure(&file(&server, "0".repeat(64))).unwrap_err();
-        assert!(matches!(err, Error::Model(ref m) if m.contains("does not match")), "{err}");
+        assert!(
+            matches!(err, Error::Model(ref m) if m.contains("does not match")),
+            "{err}"
+        );
         assert!(!dir.path().join("m.bin").exists());
     }
 

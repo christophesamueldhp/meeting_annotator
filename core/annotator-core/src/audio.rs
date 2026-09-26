@@ -27,9 +27,16 @@ pub fn decode_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
         hint.with_extension(ext);
     }
     let mut format = symphonia::default::get_probe()
-        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
         .map_err(|e| audio_err(path, e))?;
-    let track = format.default_track(TrackType::Audio).ok_or_else(|| audio_err(path, "no audio track"))?;
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or_else(|| audio_err(path, "no audio track"))?;
     let track_id = track.id;
     let params = track
         .codec_params
@@ -56,7 +63,11 @@ pub fn decode_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
         rate = buf.spec().rate();
         let channels = buf.spec().channels().count();
         buf.copy_to_vec_interleaved(&mut interleaved); // resizes and overwrites
-        mono.extend(interleaved.chunks_exact(channels).map(|f| f.iter().sum::<f32>() / channels as f32));
+        mono.extend(
+            interleaved
+                .chunks_exact(channels)
+                .map(|f| f.iter().sum::<f32>() / channels as f32),
+        );
     }
     if rate == 0 {
         return Err(audio_err(path, "no audio decoded"));
@@ -69,7 +80,8 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
         return Ok(input.to_vec());
     }
     let err = |e: &dyn std::fmt::Display| Error::Audio(format!("resample {from}->{to} Hz: {e}"));
-    let mut resampler = Fft::<f32>::new(from as usize, to as usize, 1024, 1, FixedSync::Input).map_err(|e| err(&e))?;
+    let mut resampler = Fft::<f32>::new(from as usize, to as usize, 1024, 1, FixedSync::Input)
+        .map_err(|e| err(&e))?;
     let adapter = InterleavedSlice::new(input, 1, input.len()).map_err(|e| err(&e))?;
     // rubato 5.0.0's process_all trims the startup delay incorrectly (it moves only `delay`
     // frames), so drive the chunks here and drop the delay ourselves.
@@ -83,8 +95,9 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
         let left = input.len() - indexing.input_offset;
         // A short final chunk is zero-padded; past the end, zeros flush the filter.
         indexing.partial_len = (left < resampler.input_frames_next()).then_some(left);
-        let (n_in, n_out) =
-            resampler.process_into_buffer(&adapter, &mut out_adapter, Some(&indexing)).map_err(|e| err(&e))?;
+        let (n_in, n_out) = resampler
+            .process_into_buffer(&adapter, &mut out_adapter, Some(&indexing))
+            .map_err(|e| err(&e))?;
         // `n_in` is the full chunk size even for a partial chunk.
         indexing.input_offset += n_in.min(left);
         indexing.output_offset += n_out;
@@ -143,7 +156,11 @@ mod tests {
 
     fn sine(rate: u32, seconds: f64) -> Vec<f32> {
         let n = (rate as f64 * seconds) as usize;
-        (0..n).map(|i| (0.5 * (2.0 * std::f64::consts::PI * 220.0 * i as f64 / rate as f64).sin()) as f32).collect()
+        (0..n)
+            .map(|i| {
+                (0.5 * (2.0 * std::f64::consts::PI * 220.0 * i as f64 / rate as f64).sin()) as f32
+            })
+            .collect()
     }
 
     #[test]
@@ -177,12 +194,20 @@ mod tests {
         let margin = SAMPLE_RATE as usize / 500;
         let max_err = (margin..out.len().saturating_sub(margin))
             .map(|i| {
-                let ideal = 0.5 * (2.0 * std::f64::consts::PI * 220.0 * i as f64 / SAMPLE_RATE as f64).sin();
+                let ideal = 0.5
+                    * (2.0 * std::f64::consts::PI * 220.0 * i as f64 / SAMPLE_RATE as f64).sin();
                 (out[i] as f64 - ideal).abs()
             })
             .fold(0.0, f64::max);
-        eprintln!("{from} Hz x {n}: len {} (expected {expected}), max error {max_err:.4}", out.len());
-        assert!((out.len() as i64 - expected).abs() <= 1, "{from} Hz: len {} != {expected}", out.len());
+        eprintln!(
+            "{from} Hz x {n}: len {} (expected {expected}), max error {max_err:.4}",
+            out.len()
+        );
+        assert!(
+            (out.len() as i64 - expected).abs() <= 1,
+            "{from} Hz: len {} != {expected}",
+            out.len()
+        );
         assert!(max_err < 0.02, "{from} Hz: max error {max_err}");
     }
 
@@ -201,7 +226,10 @@ mod tests {
     #[test]
     fn missing_file_is_an_audio_error_naming_the_path() {
         let err = load_16k(std::path::Path::new("/nope/missing.wav")).unwrap_err();
-        assert!(matches!(err, Error::Audio(ref m) if m.contains("missing.wav")), "{err}");
+        assert!(
+            matches!(err, Error::Audio(ref m) if m.contains("missing.wav")),
+            "{err}"
+        );
     }
 
     #[test]

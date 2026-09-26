@@ -30,7 +30,13 @@ const HALLUCINATIONS: &[&str] = &[
     "please subscribe",
     "subscribe to my channel",
 ];
-const HALLUCINATION_PREFIXES: &[&str] = &["subtitle by", "subtitles by", "subtitle oleh", "transcribed by", "captions by"];
+const HALLUCINATION_PREFIXES: &[&str] = &[
+    "subtitle by",
+    "subtitles by",
+    "subtitle oleh",
+    "transcribed by",
+    "captions by",
+];
 
 /// True for empty output or a segment that consists only of a known Whisper hallucination.
 pub fn is_hallucination(text: &str) -> bool {
@@ -41,7 +47,10 @@ pub fn is_hallucination(text: &str) -> bool {
 }
 
 fn bigrams(words: &[String]) -> Vec<(String, String)> {
-    words.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect()
+    words
+        .windows(2)
+        .map(|w| (w[0].clone(), w[1].clone()))
+        .collect()
 }
 
 /// Share of `a`'s word bigrams that also occur in `b` (multiset containment), i.e. an
@@ -57,11 +66,11 @@ pub fn bigram_containment(a: &str, b: &str) -> f64 {
     }
     let mut hits = 0usize;
     for bg in &a {
-        if let Some(n) = pool.get_mut(bg) {
-            if *n > 0 {
-                *n -= 1;
-                hits += 1;
-            }
+        if let Some(n) = pool.get_mut(bg)
+            && *n > 0
+        {
+            *n -= 1;
+            hits += 1;
         }
     }
     hits as f64 / a.len() as f64
@@ -73,7 +82,10 @@ mod tests {
 
     #[test]
     fn normalize_keeps_reduplication_and_drops_apostrophes() {
-        assert_eq!(normalize_words("Anak-anak, don't STOP!"), vec!["anak-anak", "dont", "stop"]);
+        assert_eq!(
+            normalize_words("Anak-anak, don't STOP!"),
+            vec!["anak-anak", "dont", "stop"]
+        );
         assert_eq!(normalize_words("a - b"), vec!["a", "b"]);
     }
 
@@ -90,7 +102,10 @@ mod tests {
     #[test]
     fn bigram_containment_is_order_aware() {
         assert_eq!(bigram_containment("apa kabar", "kabar apa"), 0.0);
-        assert_eq!(bigram_containment("halo apa kabar", "apa kabar halo apa kabar"), 1.0);
+        assert_eq!(
+            bigram_containment("halo apa kabar", "apa kabar halo apa kabar"),
+            1.0
+        );
         assert_eq!(bigram_containment("a", "a b"), 0.0);
         assert_eq!(bigram_containment("", "x"), 0.0);
     }

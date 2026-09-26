@@ -19,7 +19,11 @@ use annotator_core::turns::ClipConfig;
 use annotator_core::vad::{SileroStream, SileroVad};
 
 #[derive(Parser)]
-#[command(name = "annotator", version, about = "On-device meeting transcription with speaker separation")]
+#[command(
+    name = "annotator",
+    version,
+    about = "On-device meeting transcription with speaker separation"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -124,18 +128,29 @@ impl EngineHandle {
 }
 
 fn main() -> Result<()> {
-    if let Err(e) = dotenvy::dotenv() {
-        if !e.not_found() {
-            return Err(e).context("reading .env");
-        }
+    if let Err(e) = dotenvy::dotenv()
+        && !e.not_found()
+    {
+        return Err(e).context("reading .env");
     }
     silence_native_logs();
     let cli = Cli::parse();
     let store = ModelStore::new(ModelStore::default_dir())?;
     match cli.command {
-        Command::Transcribe { audio, system, speakers, asr, out } => {
-            transcribe(&store, &audio, system, speakers.map(|n| n as usize), &asr, &out)
-        }
+        Command::Transcribe {
+            audio,
+            system,
+            speakers,
+            asr,
+            out,
+        } => transcribe(
+            &store,
+            &audio,
+            system,
+            speakers.map(|n| n as usize),
+            &asr,
+            &out,
+        ),
         Command::Live { audio, asr, speed } => live(&store, &audio, &asr, speed),
         Command::Models { action } => models(&store, action),
     }
@@ -150,7 +165,8 @@ fn parse_speed(s: &str) -> Result<f64, String> {
 }
 
 fn asr_options(args: &AsrArgs) -> Result<AsrOptions> {
-    let lang = Lang::parse(&args.lang).with_context(|| format!("unknown language '{}' (use id, en or auto)", args.lang))?;
+    let lang = Lang::parse(&args.lang)
+        .with_context(|| format!("unknown language '{}' (use id, en or auto)", args.lang))?;
     let glossary = match &args.glossary {
         Some(path) => std::fs::read_to_string(path)
             .with_context(|| format!("reading {}", path.display()))?
@@ -168,7 +184,11 @@ fn asr_engine(store: &ModelStore, args: &AsrArgs, default_local: &str) -> Result
     Ok(match args.engine {
         EngineKind::Local => {
             let key = args.model.as_deref().unwrap_or(default_local);
-            EngineHandle::Local(WhisperEngine::load(&store.path(key)?, key, config::default_threads())?)
+            EngineHandle::Local(WhisperEngine::load(
+                &store.path(key)?,
+                key,
+                config::default_threads(),
+            )?)
         }
         EngineKind::Openrouter => {
             let model = args.model.as_deref().unwrap_or(ALLOWED_MODELS[0]);
@@ -178,7 +198,14 @@ fn asr_engine(store: &ModelStore, args: &AsrArgs, default_local: &str) -> Result
     })
 }
 
-fn transcribe(store: &ModelStore, audio_path: &Path, system: Option<PathBuf>, speakers: Option<usize>, args: &AsrArgs, out: &Path) -> Result<()> {
+fn transcribe(
+    store: &ModelStore,
+    audio_path: &Path,
+    system: Option<PathBuf>,
+    speakers: Option<usize>,
+    args: &AsrArgs,
+    out: &Path,
+) -> Result<()> {
     let opts = Options {
         asr: asr_options(args)?,
         num_speakers: speakers,
@@ -197,7 +224,11 @@ fn transcribe(store: &ModelStore, audio_path: &Path, system: Option<PathBuf>, sp
         config::MIN_CLUSTER_SECONDS,
     );
     let vad = SileroVad::new(&store.path("silero-vad")?)?;
-    let engines = Engines { asr: engine.asr(), diarizer: &diarizer, vad: &vad };
+    let engines = Engines {
+        asr: engine.asr(),
+        diarizer: &diarizer,
+        vad: &vad,
+    };
     let started = Instant::now();
     let on_event = |event: Event| match event {
         Event::Stage(stage) => eprintln!("[{:>6.1}s] {stage}", started.elapsed().as_secs_f64()),
@@ -209,14 +240,23 @@ fn transcribe(store: &ModelStore, audio_path: &Path, system: Option<PathBuf>, sp
         }
         Event::Warning(w) => eprintln!("warning: {w}"),
     };
-    let inputs = Inputs { main: audio_path.to_path_buf(), system };
+    let inputs = Inputs {
+        main: audio_path.to_path_buf(),
+        system,
+    };
     let result = pipeline::run(&inputs, &engines, &opts, &CancelToken::default(), &on_event);
     engine.report_usage();
     let transcript = result?;
 
     std::fs::create_dir_all(out)?;
-    let stem = audio_path.file_stem().and_then(|s| s.to_str()).unwrap_or("transcript");
-    let (json, md) = (out.join(format!("{stem}.json")), out.join(format!("{stem}.md")));
+    let stem = audio_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("transcript");
+    let (json, md) = (
+        out.join(format!("{stem}.json")),
+        out.join(format!("{stem}.md")),
+    );
     std::fs::write(&json, transcript.to_json())?;
     std::fs::write(&md, transcript.to_markdown())?;
     let elapsed = started.elapsed().as_secs_f64();
@@ -254,8 +294,17 @@ fn run_live(mut session: LiveSession, audio_path: &Path, speed: f64) -> Result<b
             match event {
                 Ok(e) => {
                     let wall = started.elapsed().as_secs_f64();
-                    let lag = if speed > 0.0 { format!(" (+{:.1}s)", wall - e.end / speed) } else { String::new() };
-                    println!("[{} - {}]{lag} {}", format_timestamp(e.start), format_timestamp(e.end), e.text);
+                    let lag = if speed > 0.0 {
+                        format!(" (+{:.1}s)", wall - e.end / speed)
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "[{} - {}]{lag} {}",
+                        format_timestamp(e.start),
+                        format_timestamp(e.end),
+                        e.text
+                    );
                 }
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -286,7 +335,11 @@ fn models(store: &ModelStore, action: ModelsAction) -> Result<()> {
             }
         }
         ModelsAction::Download { keys } => {
-            let keys: Vec<String> = if keys.is_empty() { MODELS.iter().map(|m| m.key.to_owned()).collect() } else { keys };
+            let keys: Vec<String> = if keys.is_empty() {
+                MODELS.iter().map(|m| m.key.to_owned()).collect()
+            } else {
+                keys
+            };
             for key in keys {
                 println!("{}", store.path(&key)?.display());
             }

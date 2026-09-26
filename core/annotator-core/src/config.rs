@@ -13,21 +13,27 @@ pub fn is_apple_silicon() -> bool {
 }
 
 pub fn default_final_model() -> &'static str {
-    if is_apple_silicon() { FINAL_MODEL_APPLE_SILICON } else { FINAL_MODEL_OTHER }
+    if is_apple_silicon() {
+        FINAL_MODEL_APPLE_SILICON
+    } else {
+        FINAL_MODEL_OTHER
+    }
 }
 
 /// Performance cores on Apple Silicon (efficiency cores slow inference down), else half the logical cores.
 pub fn default_threads() -> usize {
-    if is_apple_silicon() {
-        if let Ok(out) = std::process::Command::new("sysctl").args(["-n", "hw.perflevel0.physicalcpu"]).output() {
-            if let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>() {
-                if n > 0 {
-                    return n;
-                }
-            }
-        }
+    if is_apple_silicon()
+        && let Ok(out) = std::process::Command::new("sysctl")
+            .args(["-n", "hw.perflevel0.physicalcpu"])
+            .output()
+        && let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>()
+        && n > 0
+    {
+        return n;
     }
-    let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
     (logical / 2).max(1)
 }
 
@@ -38,7 +44,11 @@ mod tests {
     #[test]
     fn threads_are_positive_and_final_model_matches_platform() {
         assert!(default_threads() >= 1);
-        let expected = if is_apple_silicon() { FINAL_MODEL_APPLE_SILICON } else { FINAL_MODEL_OTHER };
+        let expected = if is_apple_silicon() {
+            FINAL_MODEL_APPLE_SILICON
+        } else {
+            FINAL_MODEL_OTHER
+        };
         assert_eq!(default_final_model(), expected);
     }
 }

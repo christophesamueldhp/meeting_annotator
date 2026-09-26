@@ -47,7 +47,11 @@ impl<'a> LiveSession<'a> {
                 Ok(text) => {
                     let text = text.trim().to_owned();
                     if !is_hallucination(&text) {
-                        events.push(Ok(LiveEvent { start, end: start + audio::seconds(samples.len()), text }));
+                        events.push(Ok(LiveEvent {
+                            start,
+                            end: start + audio::seconds(samples.len()),
+                            text,
+                        }));
                     }
                 }
                 Err(e) => events.push(Err(e)),
@@ -102,26 +106,61 @@ mod tests {
 
     fn feed(session: &mut LiveSession, seconds: f64) -> Vec<LiveEvent> {
         let pcm = vec![0.0f32; (seconds * 16_000.0) as usize];
-        pcm.chunks(1_600).flat_map(|c| session.push(c)).map(Result::unwrap).collect()
+        pcm.chunks(1_600)
+            .flat_map(|c| session.push(c))
+            .map(Result::unwrap)
+            .collect()
     }
 
     #[test]
     fn emits_events_as_utterances_finish_and_flushes_at_the_end() {
         let asr = Words("kata");
-        let mut session = LiveSession::new(&asr, Box::new(EverySecond { buf: Vec::new(), t: 0.0 }), AsrOptions::default());
+        let mut session = LiveSession::new(
+            &asr,
+            Box::new(EverySecond {
+                buf: Vec::new(),
+                t: 0.0,
+            }),
+            AsrOptions::default(),
+        );
         let events = feed(&mut session, 2.5);
-        assert_eq!(events, vec![
-            LiveEvent { start: 0.0, end: 1.0, text: "kata".into() },
-            LiveEvent { start: 1.0, end: 2.0, text: "kata".into() },
-        ]);
+        assert_eq!(
+            events,
+            vec![
+                LiveEvent {
+                    start: 0.0,
+                    end: 1.0,
+                    text: "kata".into()
+                },
+                LiveEvent {
+                    start: 1.0,
+                    end: 2.0,
+                    text: "kata".into()
+                },
+            ]
+        );
         let tail: Result<Vec<_>> = session.finish().into_iter().collect();
-        assert_eq!(tail.unwrap(), vec![LiveEvent { start: 2.0, end: 2.5, text: "kata".into() }]);
+        assert_eq!(
+            tail.unwrap(),
+            vec![LiveEvent {
+                start: 2.0,
+                end: 2.5,
+                text: "kata".into()
+            }]
+        );
     }
 
     #[test]
     fn hallucinations_are_not_emitted() {
         let asr = Words("Thanks for watching!");
-        let mut session = LiveSession::new(&asr, Box::new(EverySecond { buf: Vec::new(), t: 0.0 }), AsrOptions::default());
+        let mut session = LiveSession::new(
+            &asr,
+            Box::new(EverySecond {
+                buf: Vec::new(),
+                t: 0.0,
+            }),
+            AsrOptions::default(),
+        );
         assert!(feed(&mut session, 2.0).is_empty());
     }
 
@@ -130,7 +169,11 @@ mod tests {
     impl AsrEngine for FlakyOnce {
         fn transcribe(&self, _clip: &[f32], _opts: &AsrOptions) -> Result<String> {
             let n = self.0.fetch_add(1, Ordering::SeqCst);
-            if n == 0 { Err(Error::Asr("boom".into())) } else { Ok("kata".into()) }
+            if n == 0 {
+                Err(Error::Asr("boom".into()))
+            } else {
+                Ok("kata".into())
+            }
         }
         fn name(&self) -> String {
             "flaky".into()
@@ -140,7 +183,14 @@ mod tests {
     #[test]
     fn asr_errors_are_reported_without_losing_other_utterances_in_the_batch() {
         let asr = FlakyOnce(AtomicUsize::new(0));
-        let mut session = LiveSession::new(&asr, Box::new(EverySecond { buf: Vec::new(), t: 0.0 }), AsrOptions::default());
+        let mut session = LiveSession::new(
+            &asr,
+            Box::new(EverySecond {
+                buf: Vec::new(),
+                t: 0.0,
+            }),
+            AsrOptions::default(),
+        );
         // One push spanning 2 s of audio drains two utterances at once; the first fails.
         let events = session.push(&vec![0.0f32; 32_000]);
         assert_eq!(events.len(), 2);
@@ -148,6 +198,13 @@ mod tests {
         assert_eq!(events[1].as_ref().unwrap().text, "kata");
 
         // The session keeps working after the error.
-        assert_eq!(feed(&mut session, 1.0), vec![LiveEvent { start: 2.0, end: 3.0, text: "kata".into() }]);
+        assert_eq!(
+            feed(&mut session, 1.0),
+            vec![LiveEvent {
+                start: 2.0,
+                end: 3.0,
+                text: "kata".into()
+            }]
+        );
     }
 }

@@ -39,7 +39,10 @@ pub struct AsrOptions {
 
 impl Default for AsrOptions {
     fn default() -> Self {
-        Self { lang: Lang::Id, glossary: Vec::new() }
+        Self {
+            lang: Lang::Id,
+            glossary: Vec::new(),
+        }
     }
 }
 

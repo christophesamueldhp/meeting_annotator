@@ -1,7 +1,9 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+};
 
 use super::{AsrEngine, AsrOptions};
 use crate::{Error, Result};
@@ -20,18 +22,27 @@ pub struct WhisperEngine {
 
 impl WhisperEngine {
     pub fn load(model: &Path, model_name: &str, threads: usize) -> Result<Self> {
-        let path = model.to_str().ok_or_else(|| Error::Asr("model path is not UTF-8".into()))?;
+        let path = model
+            .to_str()
+            .ok_or_else(|| Error::Asr("model path is not UTF-8".into()))?;
         let ctx = WhisperContext::new_with_params(path, WhisperContextParameters::default())
             .map_err(|e| Error::Asr(format!("load {path}: {e}")))?;
         let state = ctx.create_state().map_err(|e| Error::Asr(e.to_string()))?; // keeps the context alive
-        Ok(Self { name: format!("local:{model_name}"), state: Mutex::new(state), threads: threads.max(1) as i32 })
+        Ok(Self {
+            name: format!("local:{model_name}"),
+            state: Mutex::new(state),
+            threads: threads.max(1) as i32,
+        })
     }
 }
 
 impl AsrEngine for WhisperEngine {
     fn transcribe(&self, clip: &[f32], opts: &AsrOptions) -> Result<String> {
         // Matches the benchmarked whisper-cli defaults (beam search 5) that measured this model's WER/RTF.
-        let mut params = FullParams::new(SamplingStrategy::BeamSearch { beam_size: 5, patience: -1.0 });
+        let mut params = FullParams::new(SamplingStrategy::BeamSearch {
+            beam_size: 5,
+            patience: -1.0,
+        });
         params.set_language(Some(opts.lang.code()));
         params.set_no_context(true); // no carry-over between windows (avoids repetition loops)
         params.set_suppress_nst(true); // suppress non-speech tokens such as [MUSIC]
@@ -45,11 +56,22 @@ impl AsrEngine for WhisperEngine {
         if !prompt.is_empty() {
             params.set_initial_prompt(&prompt);
         }
-        let mut state = self.state.lock().map_err(|_| Error::Asr("whisper state lock poisoned".into()))?;
-        state.full(params, clip).map_err(|e| Error::Asr(e.to_string()))?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Asr("whisper state lock poisoned".into()))?;
+        state
+            .full(params, clip)
+            .map_err(|e| Error::Asr(e.to_string()))?;
         let mut parts = Vec::new();
         for segment in state.as_iter() {
-            parts.push(segment.to_str_lossy().map_err(|e| Error::Asr(e.to_string()))?.trim().to_owned());
+            parts.push(
+                segment
+                    .to_str_lossy()
+                    .map_err(|e| Error::Asr(e.to_string()))?
+                    .trim()
+                    .to_owned(),
+            );
         }
         Ok(parts.join(" ").trim().to_owned())
     }

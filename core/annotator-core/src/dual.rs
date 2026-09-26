@@ -19,7 +19,10 @@ fn is_echo(m: &Segment, system: &[Segment]) -> bool {
     if duration <= 0.0 || normalize_words(&m.text).len() < ECHO_MIN_WORDS {
         return false;
     }
-    let mut overlapping: Vec<&Segment> = system.iter().filter(|s| s.end > m.start && s.start < m.end).collect();
+    let mut overlapping: Vec<&Segment> = system
+        .iter()
+        .filter(|s| s.end > m.start && s.start < m.end)
+        .collect();
     if overlap_share(m, &overlapping) < ECHO_MIN_OVERLAP {
         return false;
     }
@@ -33,8 +36,10 @@ fn is_echo(m: &Segment, system: &[Segment]) -> bool {
 /// (sherpa-onnx can emit overlapping turns, which would otherwise double-count).
 fn overlap_share(m: &Segment, overlapping: &[&Segment]) -> f64 {
     let duration = m.end - m.start;
-    let mut intervals: Vec<(f64, f64)> =
-        overlapping.iter().map(|s| (s.start.max(m.start), s.end.min(m.end))).collect();
+    let mut intervals: Vec<(f64, f64)> = overlapping
+        .iter()
+        .map(|s| (s.start.max(m.start), s.end.min(m.end)))
+        .collect();
     intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut covered = 0.0;
     let mut current: Option<(f64, f64)> = None;
@@ -66,14 +71,25 @@ mod tests {
     use super::*;
 
     fn seg(speaker: &str, start: f64, end: f64, text: &str) -> Segment {
-        Segment { speaker: speaker.into(), start, end, text: text.into() }
+        Segment {
+            speaker: speaker.into(),
+            start,
+            end,
+            text: text.into(),
+        }
     }
 
     #[test]
     fn echoed_mic_speech_is_removed() {
         let system = vec![seg("spk0", 5.0, 9.0, "kita mulai rapat hari ini")];
-        let mic = vec![seg("Saya", 5.2, 8.8, "kita mulai rapat hari ini"), seg("Saya", 10.0, 12.0, "oke setuju")];
-        assert_eq!(remove_echo(mic, &system), vec![seg("Saya", 10.0, 12.0, "oke setuju")]);
+        let mic = vec![
+            seg("Saya", 5.2, 8.8, "kita mulai rapat hari ini"),
+            seg("Saya", 10.0, 12.0, "oke setuju"),
+        ];
+        assert_eq!(
+            remove_echo(mic, &system),
+            vec![seg("Saya", 10.0, 12.0, "oke setuju")]
+        );
     }
 
     #[test]
@@ -92,8 +108,14 @@ mod tests {
 
     #[test]
     fn merge_sorts_by_start_time() {
-        let merged = merge(vec![seg("Saya", 3.0, 4.0, "b")], vec![seg("spk0", 1.0, 2.0, "a")]);
-        assert_eq!(merged.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+        let merged = merge(
+            vec![seg("Saya", 3.0, 4.0, "b")],
+            vec![seg("spk0", 1.0, 2.0, "a")],
+        );
+        assert_eq!(
+            merged.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
     }
 
     #[test]
@@ -110,21 +132,32 @@ mod tests {
 
     #[test]
     fn partial_echo_is_removed() {
-        let system = vec![seg("spk0", 5.0, 9.0, "baik kita mulai rapat hari ini ya teman teman")];
+        let system = vec![seg(
+            "spk0",
+            5.0,
+            9.0,
+            "baik kita mulai rapat hari ini ya teman teman",
+        )];
         let mic = vec![seg("Saya", 5.2, 8.8, "kita mulai rapat hari ini")];
         assert_eq!(remove_echo(mic, &system), vec![]);
     }
 
     #[test]
     fn echo_detection_sorts_out_of_order_system_segments() {
-        let system = vec![seg("spk0", 7.0, 9.0, "rapat"), seg("spk0", 5.0, 7.0, "kita mulai")];
+        let system = vec![
+            seg("spk0", 7.0, 9.0, "rapat"),
+            seg("spk0", 5.0, 7.0, "kita mulai"),
+        ];
         let mic = vec![seg("Saya", 5.0, 9.0, "kita mulai rapat")];
         assert_eq!(remove_echo(mic, &system), vec![]);
     }
 
     #[test]
     fn echo_spanning_two_system_segments_is_removed() {
-        let system = vec![seg("spk0", 5.0, 7.0, "kita mulai"), seg("spk0", 7.0, 9.0, "rapat hari ini")];
+        let system = vec![
+            seg("spk0", 5.0, 7.0, "kita mulai"),
+            seg("spk0", 7.0, 9.0, "rapat hari ini"),
+        ];
         let mic = vec![seg("Saya", 5.0, 9.0, "kita mulai rapat hari ini")];
         assert_eq!(remove_echo(mic, &system), vec![]);
     }
