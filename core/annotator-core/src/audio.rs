@@ -2,7 +2,7 @@ use std::fs::File;
 use std::path::Path;
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Resampler};
+use rubato::{Fft, FixedSync, Indexing, Resampler};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
@@ -71,8 +71,27 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
     let err = |e: &dyn std::fmt::Display| Error::Audio(format!("resample {from}->{to} Hz: {e}"));
     let mut resampler = Fft::<f32>::new(from as usize, to as usize, 1024, 1, FixedSync::Input).map_err(|e| err(&e))?;
     let adapter = InterleavedSlice::new(input, 1, input.len()).map_err(|e| err(&e))?;
-    let out = resampler.process_all(&adapter, input.len(), None).map_err(|e| err(&e))?;
-    Ok(out.take_data())
+    // rubato 5.0.0's process_all trims the startup delay incorrectly (it moves only `delay`
+    // frames), so drive the chunks here and drop the delay ourselves.
+    let delay = resampler.output_delay();
+    let expected = (input.len() as u64 * to as u64).div_ceil(from as u64) as usize;
+    let mut out = vec![0.0f32; resampler.process_all_needed_output_len(input.len())];
+    let out_len = out.len();
+    let mut out_adapter = InterleavedSlice::new_mut(&mut out, 1, out_len).map_err(|e| err(&e))?;
+    let mut indexing = Indexing::default();
+    while indexing.output_offset < delay + expected {
+        let left = input.len() - indexing.input_offset;
+        // A short final chunk is zero-padded; past the end, zeros flush the filter.
+        indexing.partial_len = (left < resampler.input_frames_next()).then_some(left);
+        let (n_in, n_out) =
+            resampler.process_into_buffer(&adapter, &mut out_adapter, Some(&indexing)).map_err(|e| err(&e))?;
+        // `n_in` is the full chunk size even for a partial chunk.
+        indexing.input_offset += n_in.min(left);
+        indexing.output_offset += n_out;
+    }
+    out.drain(..delay);
+    out.truncate(expected);
+    Ok(out)
 }
 
 /// Decode and resample to 16 kHz mono.
@@ -146,6 +165,37 @@ mod tests {
         std::fs::write(&path, wav_bytes(&sine(44_100, 1.0), 44_100)).unwrap();
         let pcm = load_16k(&path).unwrap();
         assert!((pcm.len() as i64 - 16_000).abs() <= 1, "len {}", pcm.len());
+    }
+
+    /// Resamples `n` frames of the 220 Hz test sine and checks size and every sample
+    /// against the ideal 16 kHz sine, skipping 2 ms at each end for filter edge effects.
+    fn assert_resampled_sine(from: u32, n: usize) {
+        let input = sine(from, n as f64 / from as f64);
+        assert_eq!(input.len(), n);
+        let out = resample(&input, from, SAMPLE_RATE).unwrap();
+        let expected = (n as f64 * SAMPLE_RATE as f64 / from as f64).round() as i64;
+        let margin = SAMPLE_RATE as usize / 500;
+        let max_err = (margin..out.len().saturating_sub(margin))
+            .map(|i| {
+                let ideal = 0.5 * (2.0 * std::f64::consts::PI * 220.0 * i as f64 / SAMPLE_RATE as f64).sin();
+                (out[i] as f64 - ideal).abs()
+            })
+            .fold(0.0, f64::max);
+        eprintln!("{from} Hz x {n}: len {} (expected {expected}), max error {max_err:.4}", out.len());
+        assert!((out.len() as i64 - expected).abs() <= 1, "{from} Hz: len {} != {expected}", out.len());
+        assert!(max_err < 0.05, "{from} Hz: max error {max_err}");
+    }
+
+    #[test]
+    fn resample_matches_ideal_sine() {
+        for from in [44_100, 48_000, 8_000] {
+            assert_resampled_sine(from, from as usize);
+        }
+    }
+
+    #[test]
+    fn resample_short_input_is_aligned() {
+        assert_resampled_sine(48_000, 800);
     }
 
     #[test]
