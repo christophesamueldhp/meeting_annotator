@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::diarize::Turn;
 use crate::vad::Speech;
 
@@ -23,23 +25,35 @@ impl Default for ClipConfig {
     }
 }
 
-/// Merge same-speaker turns separated by short gaps, split clips longer than `max_len_s`,
-/// pad both sides and drop clips with too little VAD speech. `speech` must be sorted.
+/// Merge same-speaker turns separated by short gaps, split clips longer than `max_len_s` minus
+/// padding (so the padded clip still fits one Whisper window), pad both sides and drop clips
+/// with too little VAD speech. `speech` must be sorted.
 pub fn build_clips(turns: &[Turn], speech: &[Speech], total_s: f64, cfg: &ClipConfig) -> Vec<Clip> {
+    let effective_max = cfg.max_len_s - 2.0 * cfg.pad_s;
+    debug_assert!(effective_max > 0.0, "max_len_s must be greater than 2 * pad_s");
+
     let mut sorted = turns.to_vec();
     sorted.sort_by(|a, b| a.start.total_cmp(&b.start));
+    // Track each speaker's most recently produced clip by index, so an interrupting
+    // different-speaker turn doesn't prevent merging into it later.
     let mut merged: Vec<Clip> = Vec::new();
+    let mut last_by_speaker: HashMap<usize, usize> = HashMap::new();
     for t in sorted {
-        match merged.last_mut() {
-            Some(last) if last.speaker == t.speaker && t.start - last.end < cfg.merge_gap_s => {
+        if let Some(&idx) = last_by_speaker.get(&t.speaker) {
+            let last = &mut merged[idx];
+            if t.start - last.end < cfg.merge_gap_s {
                 last.end = last.end.max(t.end);
+                continue;
             }
-            _ => merged.push(Clip { speaker: t.speaker, start: t.start, end: t.end }),
         }
+        merged.push(Clip { speaker: t.speaker, start: t.start, end: t.end });
+        last_by_speaker.insert(t.speaker, merged.len() - 1);
     }
+    merged.sort_by(|a, b| a.start.total_cmp(&b.start));
+
     merged
         .into_iter()
-        .flat_map(|c| split_long(c, speech, cfg.max_len_s))
+        .flat_map(|c| split_long(c, speech, effective_max))
         .map(|c| Clip { start: (c.start - cfg.pad_s).max(0.0), end: (c.end + cfg.pad_s).min(total_s), ..c })
         .filter(|c| speech_within(speech, c.start, c.end) >= cfg.min_speech_s)
         .collect()
@@ -51,9 +65,10 @@ pub fn speech_within(speech: &[Speech], start: f64, end: f64) -> f64 {
 }
 
 /// Split at the middle of the longest silence inside the clip (at least 1 s from either edge),
-/// or at `max_len` when there is none, until every piece is at most `max_len` long.
+/// or into equal pieces of at most `max_len` when there is none, until every piece fits.
 fn split_long(clip: Clip, speech: &[Speech], max_len: f64) -> Vec<Clip> {
-    if clip.end - clip.start <= max_len {
+    // A small tolerance avoids re-splitting a child whose length rounds a hair above max_len.
+    if clip.end - clip.start <= max_len + 1e-6 {
         return vec![clip];
     }
     let inside: Vec<&Speech> = speech.iter().filter(|s| s.end > clip.start && s.start < clip.end).collect();
@@ -66,10 +81,31 @@ fn split_long(clip: Clip, speech: &[Speech], max_len: f64) -> Vec<Clip> {
             best = Some((length, point));
         }
     }
-    let point = best.map(|(_, p)| p).unwrap_or(clip.start + max_len);
-    let mut out = split_long(Clip { end: point, ..clip }, speech, max_len);
-    out.extend(split_long(Clip { start: point, ..clip }, speech, max_len));
-    out
+    match best {
+        Some((_, point)) => {
+            let mut out = split_long(Clip { end: point, ..clip }, speech, max_len);
+            out.extend(split_long(Clip { start: point, ..clip }, speech, max_len));
+            out
+        }
+        // No usable silence: cut directly into equal pieces instead of recursing on a
+        // `clip.start + max_len` fallback point, which can float-round to just over max_len
+        // and re-split at the same point forever.
+        None => split_equal(clip, max_len),
+    }
+}
+
+/// Split a clip with no usable silence into `ceil(len / max_len)` equal pieces, each `<= max_len`.
+fn split_equal(clip: Clip, max_len: f64) -> Vec<Clip> {
+    let len = clip.end - clip.start;
+    let n = (len / max_len).ceil() as usize;
+    let piece = len / n as f64;
+    (0..n)
+        .map(|i| Clip {
+            start: clip.start + piece * i as f64,
+            end: if i + 1 == n { clip.end } else { clip.start + piece * (i + 1) as f64 },
+            ..clip
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -105,10 +141,14 @@ mod tests {
         assert_eq!(spans(&clips), vec![(0, 0.0, 21.0), (0, 21.0, 45.25), (0, 45.25, 70.0)]);
     }
 
+    // With the fixed fallback, a clip with no usable silence splits into equal pieces
+    // (ceil(65/30) = 3 pieces of 65/3 s each) rather than greedy 30/30/5 s chunks, so there's
+    // no tiny tail clip.
     #[test]
     fn long_clips_without_silence_split_at_max_length() {
         let clips = build_clips(&[t(0, 0.0, 65.0)], &[s(0.0, 65.0)], 65.0, &no_pad());
-        assert_eq!(spans(&clips), vec![(0, 0.0, 30.0), (0, 30.0, 60.0), (0, 60.0, 65.0)]);
+        let piece = 65.0 / 3.0;
+        assert_eq!(spans(&clips), vec![(0, 0.0, piece), (0, piece, 2.0 * piece), (0, 2.0 * piece, 65.0)]);
     }
 
     #[test]
@@ -121,5 +161,39 @@ mod tests {
     fn clips_without_speech_are_dropped() {
         let clips = build_clips(&[t(0, 10.0, 11.0)], &[s(0.0, 5.0)], 20.0, &no_pad());
         assert!(clips.is_empty());
+    }
+
+    // Regression: for a start like 2.023, `start + max_len` rounds to 30.000000000000004,
+    // so the old fallback split point recreated a child that was still (barely) over max_len
+    // and re-split at the same point forever. With the old code, this test crashes the test
+    // binary with a stack overflow instead of failing an assertion.
+    #[test]
+    fn split_terminates_at_a_float_boundary_that_overflowed_the_old_fallback() {
+        let clips = build_clips(&[t(0, 2.023, 62.0)], &[s(2.023, 62.0)], 70.0, &ClipConfig::default());
+        assert!(clips.iter().all(|c| c.end - c.start <= 30.0 + 1e-6));
+    }
+
+    // Regression: padding was applied after splitting at max_len_s, so a padded clip could
+    // reach max_len_s + 2*pad_s (30.4 s) -- more than one Whisper window.
+    #[test]
+    fn padded_clips_fit_within_one_whisper_window() {
+        let clips = build_clips(&[t(0, 0.0, 65.0)], &[s(0.0, 65.0)], 65.0, &ClipConfig::default());
+        assert!(clips.iter().all(|c| c.end - c.start <= 30.0));
+    }
+
+    // Regression: merging only checked merged.last(), so an interrupting different-speaker
+    // turn broke the merge and the same speaker got two overlapping clips.
+    #[test]
+    fn merge_considers_the_speakers_last_clip_not_just_the_previous_turn() {
+        let speech = [s(0.0, 12.0)];
+        let clips = build_clips(&[t(0, 0.0, 10.0), t(1, 5.0, 6.0), t(0, 8.0, 12.0)], &speech, 12.0, &no_pad());
+        assert_eq!(spans(&clips), vec![(0, 0.0, 12.0), (1, 5.0, 6.0)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "max_len_s")]
+    fn effective_max_len_is_guarded() {
+        let cfg = ClipConfig { max_len_s: 0.4, pad_s: 0.2, ..ClipConfig::default() };
+        build_clips(&[t(0, 0.0, 1.0)], &[s(0.0, 1.0)], 1.0, &cfg);
     }
 }
