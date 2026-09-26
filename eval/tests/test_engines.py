@@ -144,6 +144,15 @@ def test_openrouter_engine_retries_rate_limits(tmp_path):
     assert calls[0].headers["authorization"] == "Bearer key"
 
 
+def test_openrouter_engine_treats_a_null_error_field_as_absent(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"error": None, "choices": [{"message": {"content": "halo"}}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    engine = OpenRouterEngine("mistralai/voxtral-small-24b-2507", tmp_path / "vad.onnx", "key", client=client, backoff=0)
+    assert engine.request_text(b"wav", "id") == "halo"
+
+
 def test_openrouter_engine_retries_a_200_with_an_error_body(tmp_path):
     calls = []
 

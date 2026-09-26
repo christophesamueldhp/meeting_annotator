@@ -1,7 +1,7 @@
 # Sub-project 1 — Core Pipeline (Rust library + CLI)
 
 **Date:** 2026-09-26
-**Status:** Draft for user review
+**Status:** Implemented (sub-project 1)
 **Roadmap:** `2026-09-25-rebuild-roadmap-design.md` (§4 architecture, §6 provisional models, §7 OpenRouter)
 
 ## 1. Purpose
@@ -47,7 +47,7 @@ core/
                     #   driven chunk by chunk: rubato 5's `process_all` trims the startup delay incorrectly)
     vad.rs          # Silero VAD (sherpa-onnx): speech regions
     diarize.rs      # trait Diarizer; SherpaDiarizer (pyannote-seg-3.0 + CAM++, FastClustering)
-    asr/mod.rs      # trait AsrEngine { fn transcribe(&self, clip: &Clip, opts: &AsrOptions) -> Result<String> }
+    asr/mod.rs      # trait AsrEngine { fn transcribe(&self, clip: &[f32], opts: &AsrOptions) -> Result<String> }
     asr/whisper.rs  # WhisperEngine (whisper-rs)
     asr/openrouter.rs # OpenRouterEngine (HTTP, allowlist, retries, bounded concurrency)
     turns.rs        # diarization turns → ASR clips (merge, split, pad)
@@ -57,7 +57,7 @@ core/
     live.rs         # streaming API
     models.rs       # model registry, download (resume/retry), sha256 lock
     transcript.rs   # Transcript model; JSON + Markdown export
-    config.rs       # defaults, allowlist, thread count
+    config.rs       # defaults, thread count
   annotator-cli/src/main.rs   # `transcribe` and `live` subcommands
 ```
 
@@ -102,10 +102,10 @@ As built, there is no `poll()` or `LiveOptions`: `push` is synchronous and retur
   > "Transcribe this audio verbatim in the language spoken (mostly Indonesian, sometimes English). Do not translate or summarize. Output only the transcript."
   - Glossary terms, if given, are appended to the instruction.
   - `temperature` is 0. `reasoning: {enabled: false}` is also set, since reasoning models (e.g. MiMo) otherwise return the transcript in `reasoning` with a null `content`.
-- **Allowlist** (`config.rs`): initially these open-weight audio-capable models listed on OpenRouter (2026-09-26):
-  - `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`
-  - `mistralai/voxtral-small-24b-2507`
+- **Allowlist** (`asr/openrouter.rs`): initially these open-weight audio-capable models listed on OpenRouter (2026-09-26), in default-selection order:
   - `xiaomi/mimo-v2.5`
+  - `mistralai/voxtral-small-24b-2507`
+  - `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` — kept on the allowlist, but currently has no paid endpoint (HTTP 404) and is not the default
 
   Any other model ID is rejected with an error. The list changes only by code change.
 - **API key:** read from the `OPENROUTER_API_KEY` environment variable. If the variable isn't set, the CLI (`dotenvy`) and the harness (`python-dotenv`) load it from a `.env` file, found by walking up from the working directory; `.env.example` documents the variables. The key is never logged or written to output files.
@@ -126,7 +126,7 @@ As built, there is no `poll()` or `LiveOptions`: `push` is synchronous and retur
 | Local live model | `whisper-large-v3-turbo-q8_0` |
 | Whisper options | language `id` (flag `--lang id\|en\|auto`); beam search 5, matching the benchmarked whisper-cli configuration; no context carry-over between clips; glossary via `initial_prompt` (whisper.cpp keeps only the last ~223 prompt tokens, so a very long glossary loses its first terms) |
 | Diarizer | `pyannote-seg-3.0` + `campplus-zh-en`, threshold 0.9 + small-cluster merge; `--speakers N` overrides |
-| Threads | Apple Silicon: performance cores; other: physical cores |
+| Threads | Apple Silicon: performance cores (`sysctl hw.perflevel0.physicalcpu`); other: half the available logical threads (`std::thread::available_parallelism()`, min 1) |
 
 ### 4.5 CLI
 
@@ -169,11 +169,11 @@ The Markdown export groups consecutive segments of the same speaker under `**spk
    - Markdown/JSON export
    - OpenRouter request construction, response parsing and allowlist enforcement (against a local mock HTTP server, including 429 retry and 401 no-retry)
    - model lock verification
+   - cancellation
 2. **Integration tests (small real models: Whisper `tiny` q5_1, Silero, pyannote-seg-3.0, CAM++):**
    - single-track and dual-track transcription of short fixture recordings: speakers are separated, and "Saya" appears only in dual mode
    - live session events
-   - cancellation
-   - These are skipped automatically when the models are absent.
+   - As built, these are `#[ignore]`d by default (`cargo test --release -p annotator-core --test real_models -- --ignored`) and download their small models on demand rather than being skipped when models are absent.
    - As built, the fixtures are two hand-verified FLEURS id_id recordings rather than an arbitrary pair: the seeded fleurs-id test/dev subset labels every recording MALE, so speaker identity can't be picked from metadata. The chosen pair has CAM++ cosine similarity 0.35 (confirmed distinct speakers; same-recording halves score ≥ 0.55).
 3. **Harness parity (manual, documented command):**
    - Run the CLI on the 200 FLEURS-id utterances (engine `local`, large-v3) and on AMI `ES2004a`, and score the JSON with `eval/`.
@@ -194,7 +194,7 @@ The Markdown export groups consecutive segments of the same speaker under `**spk
   - `sherpa-onnx`
   - `symphonia`, `rubato` (audio)
   - `reqwest` with blocking + rustls, `base64`, `serde`, `serde_json` (OpenRouter and output)
-  - `sha2`, `clap`, `indicatif`, `thiserror`/`anyhow`, `dotenvy`
+  - `sha2`, `clap`, `thiserror`/`anyhow`, `dotenvy`
   - dev: `wiremock` or `httpmock` for the mock server
 - **Python harness additions:** `httpx` (the OpenRouter engine) and `python-dotenv` (`.env` loading) in `eval/`.
 

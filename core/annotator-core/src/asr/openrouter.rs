@@ -13,9 +13,10 @@ use crate::{Error, Result};
 pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 /// Open-weight, audio-capable models on OpenRouter (checked 2026-09-26). Changing this list is a code change.
 pub const ALLOWED_MODELS: &[&str] = &[
-    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-    "mistralai/voxtral-small-24b-2507",
     "xiaomi/mimo-v2.5",
+    "mistralai/voxtral-small-24b-2507",
+    // No paid endpoint as of 2026-09-26 (HTTP 404); kept on the allowlist but not the default.
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
 ];
 pub const MAX_ATTEMPTS: u32 = 4;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);

@@ -242,9 +242,10 @@ OPENROUTER_MAX_RETRY_AFTER = 30.0
 # Open-weight, audio-capable models on OpenRouter (checked 2026-09-26), matching the Rust
 # core's allowlist (core/annotator-core/src/asr/openrouter.rs). Changing this list is a code change.
 OPENROUTER_MODELS = (
-    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-    "mistralai/voxtral-small-24b-2507",
     "xiaomi/mimo-v2.5",
+    "mistralai/voxtral-small-24b-2507",
+    # No paid endpoint as of 2026-09-26 (HTTP 404); kept on the allowlist but not the default.
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
 )
 
 
@@ -338,7 +339,7 @@ class OpenRouterEngine:
                 except ValueError as e:
                     last = f"undecodable response: {e}"
                     continue
-                if isinstance(data, dict) and "error" in data:
+                if isinstance(data, dict) and data.get("error") is not None:
                     err = data["error"]
                     message = err.get("message", "unknown error") if isinstance(err, dict) else str(err)
                     last = f"200 with error body: {message}"
