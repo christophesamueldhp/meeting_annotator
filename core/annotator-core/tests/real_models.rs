@@ -26,3 +26,20 @@ fn vad_finds_both_utterances() {
     assert!(speech > 8.0, "only {speech:.1} s of speech in {regions:?}");
     assert!(regions[0].start > 0.5 && regions[0].start < 2.0, "{regions:?}");
 }
+
+use annotator_core::diarize::{Diarizer, SherpaDiarizer};
+
+fn diarizer() -> SherpaDiarizer {
+    let s = store();
+    SherpaDiarizer::new(&s.path("pyannote-seg-3.0").unwrap(), &s.path("campplus-zh-en").unwrap(), 4, 0.9, 5.0)
+}
+
+#[test]
+#[ignore]
+fn diarizer_separates_two_speakers_when_count_is_given() {
+    let pcm = audio::load_16k(&fixture("two_speakers.wav")).unwrap();
+    let turns = diarizer().diarize(&pcm, Some(2)).unwrap();
+    let speakers: std::collections::HashSet<usize> = turns.iter().map(|t| t.speaker).collect();
+    assert_eq!(speakers.len(), 2, "{turns:?}");
+    assert_eq!(turns[0].speaker, 0);
+}
