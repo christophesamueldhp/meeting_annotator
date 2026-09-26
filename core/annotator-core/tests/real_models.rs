@@ -71,9 +71,11 @@ fn live_session_emits_both_utterances() {
     let mut session = LiveSession::new(&asr, Box::new(vad), AsrOptions::default());
     let mut events = Vec::new();
     for chunk in pcm.chunks(1_600) {
-        events.extend(session.push(chunk).unwrap());
+        events.extend(session.push(chunk).into_iter().map(Result::unwrap));
     }
-    events.extend(session.finish().unwrap());
+    events.extend(session.finish().into_iter().map(Result::unwrap));
     assert!(events.len() >= 2, "{events:?}");
     assert!(events.windows(2).all(|w| w[0].start <= w[1].start));
+    assert!((0.5..2.5).contains(&events[0].start), "{events:?}");
+    assert!(events.iter().any(|e| (8.5..11.0).contains(&e.start)), "{events:?}");
 }
