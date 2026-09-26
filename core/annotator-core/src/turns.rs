@@ -30,26 +30,28 @@ impl Default for ClipConfig {
 /// with too little VAD speech. `speech` must be sorted.
 pub fn build_clips(turns: &[Turn], speech: &[Speech], total_s: f64, cfg: &ClipConfig) -> Vec<Clip> {
     let effective_max = cfg.max_len_s - 2.0 * cfg.pad_s;
-    debug_assert!(effective_max > 0.0, "max_len_s must be greater than 2 * pad_s");
+    assert!(effective_max > 0.0, "max_len_s must be greater than 2 * pad_s");
 
     let mut sorted = turns.to_vec();
     sorted.sort_by(|a, b| a.start.total_cmp(&b.start));
-    // Track each speaker's most recently produced clip by index, so an interrupting
-    // different-speaker turn doesn't prevent merging into it later.
+    // Track each speaker's most recently produced clip by index: merge into it when this turn
+    // is consecutive (no other speaker's turn came between) and within the gap, or when it
+    // overlaps that clip outright (diarization can nest a same-speaker turn inside another).
+    // A different speaker's turn in between -- e.g. a backchannel -- must not bridge the merge.
     let mut merged: Vec<Clip> = Vec::new();
     let mut last_by_speaker: HashMap<usize, usize> = HashMap::new();
     for t in sorted {
         if let Some(&idx) = last_by_speaker.get(&t.speaker) {
-            let last = &mut merged[idx];
-            if t.start - last.end < cfg.merge_gap_s {
-                last.end = last.end.max(t.end);
+            let is_consecutive = idx == merged.len() - 1;
+            let last_end = merged[idx].end;
+            if (is_consecutive && t.start - last_end < cfg.merge_gap_s) || t.start < last_end {
+                merged[idx].end = last_end.max(t.end);
                 continue;
             }
         }
         merged.push(Clip { speaker: t.speaker, start: t.start, end: t.end });
         last_by_speaker.insert(t.speaker, merged.len() - 1);
     }
-    merged.sort_by(|a, b| a.start.total_cmp(&b.start));
 
     merged
         .into_iter()
@@ -195,5 +197,15 @@ mod tests {
     fn effective_max_len_is_guarded() {
         let cfg = ClipConfig { max_len_s: 0.4, pad_s: 0.2, ..ClipConfig::default() };
         build_clips(&[t(0, 0.0, 1.0)], &[s(0.0, 1.0)], 1.0, &cfg);
+    }
+
+    // Regression: merging must only bridge *consecutive* same-speaker turns (or ones that
+    // truly overlap). A different speaker's backchannel between two A turns must not glue
+    // them into one clip -- that would transcribe the backchannel's time range twice.
+    #[test]
+    fn merge_does_not_bridge_a_different_speakers_backchannel() {
+        let speech = [s(0.0, 5.0)];
+        let clips = build_clips(&[t(0, 0.0, 2.0), t(1, 2.1, 2.6), t(0, 2.8, 5.0)], &speech, 5.0, &no_pad());
+        assert_eq!(clips.len(), 3);
     }
 }
