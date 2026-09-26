@@ -183,7 +183,7 @@ mod tests {
             .fold(0.0, f64::max);
         eprintln!("{from} Hz x {n}: len {} (expected {expected}), max error {max_err:.4}", out.len());
         assert!((out.len() as i64 - expected).abs() <= 1, "{from} Hz: len {} != {expected}", out.len());
-        assert!(max_err < 0.05, "{from} Hz: max error {max_err}");
+        assert!(max_err < 0.02, "{from} Hz: max error {max_err}");
     }
 
     #[test]
