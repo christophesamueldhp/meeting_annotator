@@ -9,17 +9,20 @@ from meeting_eval.paths import DATA_DIR, EVAL_ROOT
 
 OUT = EVAL_ROOT.parent / "core" / "annotator-core" / "tests" / "fixtures"
 
+# Hand-verified in the seeded fleurs-id subset (200 recordings, ~5 distinct speakers, all labelled
+# MALE by FLEURS' own metadata): CAM++ cosine similarity between A and B is 0.35 (different speakers;
+# same-recording halves are >= 0.55), Silero VAD's first onset in A is at 1.77 s, and sherpa-onnx
+# diarization at threshold 0.9 splits the pair into 2 speakers.
+SPEAKER_A_ID = "1004371778779730270"
+SPEAKER_B_ID = "11735476497440782047"
+
 
 def main() -> None:
-    recs = load_set("fleurs-id", DATA_DIR).recordings
-
-    # FLEURS id_id's test split has no FEMALE-labelled recordings (verified against the pinned
-    # revision's TSV), so two distinct recordings stand in for two speakers instead of a gender pair.
-    def pick(exclude: str | None = None):
-        return next(r for r in recs if 6.0 < r.segments[0].end < 12.0 and r.id != exclude)
-
-    a_rec = pick()
-    b_rec = pick(exclude=a_rec.id)
+    recs = {r.id: r for r in load_set("fleurs-id", DATA_DIR).recordings}
+    missing = [i for i in (SPEAKER_A_ID, SPEAKER_B_ID) if i not in recs]
+    if missing:
+        raise RuntimeError(f"fixtures: recording id(s) not found in fleurs-id subset: {missing}")
+    a_rec, b_rec = recs[SPEAKER_A_ID], recs[SPEAKER_B_ID]
     a, b = load_audio(a_rec.audio), load_audio(b_rec.audio)
     gap = np.zeros(SR, dtype=np.float32)
     OUT.mkdir(parents=True, exist_ok=True)
