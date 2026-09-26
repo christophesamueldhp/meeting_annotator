@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -71,7 +72,7 @@ impl ModelStore {
     pub fn new(dir: impl Into<PathBuf>) -> Result<Self> {
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(30))
-            .timeout(None::<Duration>) // model files are large; failures are retried and resumed
+            .timeout(Duration::from_secs(60)) // per-read stall timeout; stalls are retried and resumed
             .build()
             .map_err(|e| Error::Model(e.to_string()))?;
         Ok(Self { dir: dir.into(), client, attempts: 5 })
@@ -84,7 +85,7 @@ impl ModelStore {
 
     /// `ANNOTATOR_MODELS_DIR`, else `<user data dir>/meeting-annotator/models`.
     pub fn default_dir() -> PathBuf {
-        std::env::var_os("ANNOTATOR_MODELS_DIR").map(PathBuf::from).unwrap_or_else(|| {
+        std::env::var_os("ANNOTATOR_MODELS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
             dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("meeting-annotator").join("models")
         })
     }
@@ -102,6 +103,10 @@ impl ModelStore {
     }
 
     pub fn ensure(&self, m: &ModelFile) -> Result<PathBuf> {
+        // Serializes concurrent downloads of the same file (parallel callers share a `.part`).
+        static ENSURE_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENSURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
         let dest = self.dir.join(m.file);
         let marker = self.dir.join(format!("{}.verified", m.file));
         if dest.exists() && fs::read_to_string(&marker).ok().as_deref() == Some(m.sha256) {
@@ -232,6 +237,21 @@ mod tests {
         let m = server.mock(|when, then| {
             when.method(GET).path("/m.bin").header("range", "bytes=3-");
             then.status(206).body("lo world");
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("m.bin.part"), b"hel").unwrap();
+        let store = ModelStore::new(dir.path()).unwrap().with_attempts(1);
+        let p = store.ensure(&file(&server, sha(b"hello world"))).unwrap();
+        assert_eq!(std::fs::read(p).unwrap(), b"hello world");
+        m.assert();
+    }
+
+    #[test]
+    fn resumes_when_server_ignores_range_and_returns_full_body() {
+        let server = MockServer::start();
+        let m = server.mock(|when, then| {
+            when.method(GET).path("/m.bin");
+            then.status(200).body("hello world");
         });
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("m.bin.part"), b"hel").unwrap();
