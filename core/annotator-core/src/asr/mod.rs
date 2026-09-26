@@ -1,3 +1,4 @@
+pub mod openrouter;
 pub mod whisper;
 
 use crate::Result;
