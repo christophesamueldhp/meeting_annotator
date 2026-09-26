@@ -4,5 +4,6 @@ pub mod error;
 pub mod filters;
 pub mod models;
 pub mod transcript;
+pub mod vad;
 
 pub use error::{Error, Result};
