@@ -106,7 +106,7 @@ session.finish();                    // flushes the last utterance
   - `xiaomi/mimo-v2.5`
 
   Any other model ID is rejected with an error. The list changes only by code change.
-- **API key:** read from the `OPENROUTER_API_KEY` environment variable. It is never logged or written to output files.
+- **API key:** read from the `OPENROUTER_API_KEY` environment variable. If the variable isn't set, the CLI (`dotenvy`) and the harness (`python-dotenv`) load it from a `.env` file in the current directory or the repo root; `.env.example` documents the variables. The key is never logged or written to output files.
 - **Reliability:**
   - 60 s timeout per request
   - retry with exponential backoff on 429/5xx/timeouts (max 4 attempts)
@@ -187,9 +187,9 @@ The Markdown export groups consecutive segments of the same speaker under `**spk
   - `sherpa-onnx`
   - `symphonia`, `rubato` (audio)
   - `reqwest` with blocking + rustls, `base64`, `serde`, `serde_json` (OpenRouter and output)
-  - `sha2`, `clap`, `indicatif`, `thiserror`/`anyhow`
+  - `sha2`, `clap`, `indicatif`, `thiserror`/`anyhow`, `dotenvy`
   - dev: `wiremock` or `httpmock` for the mock server
-- **Python harness addition:** `httpx` (for the OpenRouter engine in `eval/`).
+- **Python harness additions:** `httpx` (the OpenRouter engine) and `python-dotenv` (`.env` loading) in `eval/`.
 
 ## 8. Risks
 
