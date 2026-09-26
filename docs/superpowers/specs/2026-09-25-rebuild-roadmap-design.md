@@ -69,9 +69,12 @@ Findings that shape sub-project 1:
 - Whisper clearly beats the available Qwen3-ASR sherpa-onnx int8 exports on Indonesian (CER 2.0 % vs 6.5–7.1 %). The community 1.7B export also leaks prompt markers and mis-detects Malay/Spanish.
 - Automatic speaker counting with threshold clustering over-splits meetings (best AMI DER 34 %). The app should ask for the number of participants, and sub-project 1 must evaluate a stronger offline clustering (e.g., pyannote community-1 or small-cluster merging).
 
+OpenRouter ASR benchmark (sub-project 1, `eval/results/REPORT.md`): open-weight audio models on OpenRouter do not beat local Whisper on Indonesian. MiMo-v2.5 scores fleurs-id WER 7.2 % / CER 3.6 % and fleurs-en 3.5 % / 1.6 %; Voxtral-small is much weaker on Indonesian (fleurs-id 31.0 % / 23.0 %) despite a strong fleurs-en score (4.2 % / 2.2 %). Whisper large-v3 q5 local stays best on Indonesian (6.1 % / 1.9 %). Nemotron-3-Nano-Omni could not be benchmarked: its paid OpenRouter endpoint no longer exists, only a `:free` variant remains. Cloud ASR is not adopted as a result.
+
 ## 7. Cloud option: OpenRouter with open-weight models only (user decision 2026-09-26)
 
 - OpenRouter is the approved Model-as-a-Service option alongside fully local processing, through its OpenAI-compatible API.
 - Only open-weight models may be used (e.g., Qwen, Llama, Gemma, Mistral open releases, SEA-LION), so any workload can later be moved to self-hosted serving. The app enforces this with an allowlist of model IDs rather than free-text model names.
 - Primary use: meeting notes/summaries (sub-project 3). Cloud ASR through OpenRouter is only adopted if an open-weight audio model with Indonesian support is available there and beats local Whisper on the internal test set.
 - Sending transcripts to OpenRouter moves personal data off the device (UU PDP cross-border transfer rules). It is opt-in per organisation, requires a configured API key, and must be disclosed in the consent notice.
+- The `eval/` OpenRouter benchmark itself is opt-in: candidate models must be named explicitly with `--only`, and it never runs on internal recordings.

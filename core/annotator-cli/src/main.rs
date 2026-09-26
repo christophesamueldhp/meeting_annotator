@@ -1,0 +1,363 @@
+use std::path::{Path, PathBuf};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use annotator_core::asr::openrouter::{ALLOWED_MODELS, OpenRouterEngine};
+use annotator_core::asr::whisper::{WhisperEngine, silence_native_logs};
+use annotator_core::asr::{AsrEngine, AsrOptions, Lang};
+use annotator_core::audio;
+use annotator_core::config;
+use annotator_core::diarize::SherpaDiarizer;
+use annotator_core::live::{LiveEvent, LiveSession};
+use annotator_core::models::{MODELS, ModelStore};
+use annotator_core::pipeline::{self, CancelToken, Engines, Event, Inputs, Options};
+use annotator_core::transcript::format_timestamp;
+use annotator_core::turns::ClipConfig;
+use annotator_core::vad::{SileroStream, SileroVad};
+
+#[derive(Parser)]
+#[command(
+    name = "annotator",
+    version,
+    about = "On-device meeting transcription with speaker separation"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum EngineKind {
+    Local,
+    Openrouter,
+}
+
+#[derive(Args)]
+struct AsrArgs {
+    /// Speech-recognition engine
+    #[arg(long, value_enum, default_value = "local")]
+    engine: EngineKind,
+    /// Local model key (see `annotator models list`) or OpenRouter model id
+    #[arg(long)]
+    model: Option<String>,
+    /// Spoken language: id, en or auto
+    #[arg(long, default_value = "id")]
+    lang: String,
+    /// File with one name/term per line to bias recognition
+    #[arg(long)]
+    glossary: Option<PathBuf>,
+    /// Parallel requests (OpenRouter engine only)
+    #[arg(long, default_value_t = 4)]
+    concurrency: usize,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Transcribe a recording into a speaker-attributed transcript (JSON + Markdown)
+    Transcribe {
+        /// Recording, or the microphone track when --system is given
+        audio: PathBuf,
+        /// System-audio track of an online meeting; the first track is labelled "Saya"
+        #[arg(long)]
+        system: Option<PathBuf>,
+        /// Number of speakers, if known (improves speaker separation). In dual-track mode
+        /// (--system), this counts remote speakers only; the mic owner ("Saya") is excluded.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        speakers: Option<u64>,
+        #[command(flatten)]
+        asr: AsrArgs,
+        /// Output directory
+        #[arg(long, default_value = ".")]
+        out: PathBuf,
+    },
+    /// Stream a file through the live draft transcriber
+    Live {
+        audio: PathBuf,
+        #[command(flatten)]
+        asr: AsrArgs,
+        /// Playback speed: 1.0 = real time, 0 = as fast as possible
+        #[arg(long, default_value_t = 1.0, value_parser = parse_speed)]
+        speed: f64,
+    },
+    /// List or download model files
+    Models {
+        #[command(subcommand)]
+        action: ModelsAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelsAction {
+    /// List known models
+    List,
+    /// Download models (all of them when no key is given)
+    Download { keys: Vec<String> },
+}
+
+/// The concrete ASR engine in use, kept alongside the `dyn AsrEngine` so the OpenRouter usage
+/// counters (spec §4.3) stay reachable after a run.
+enum EngineHandle {
+    Local(WhisperEngine),
+    Openrouter(OpenRouterEngine),
+}
+
+impl EngineHandle {
+    fn asr(&self) -> &dyn AsrEngine {
+        match self {
+            EngineHandle::Local(e) => e,
+            EngineHandle::Openrouter(e) => e,
+        }
+    }
+
+    /// Prints audio seconds sent and token usage for an OpenRouter run; a no-op for local runs.
+    fn report_usage(&self) {
+        if let EngineHandle::Openrouter(e) = self {
+            let usage = e.usage();
+            eprintln!(
+                "OpenRouter usage: {:.0} s audio sent, {} prompt + {} completion tokens ({})",
+                usage.audio_seconds,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                self.asr().name()
+            );
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    if let Err(e) = dotenvy::dotenv()
+        && !e.not_found()
+    {
+        return Err(e).context("reading .env");
+    }
+    silence_native_logs();
+    let cli = Cli::parse();
+    let store = ModelStore::new(ModelStore::default_dir())?;
+    match cli.command {
+        Command::Transcribe {
+            audio,
+            system,
+            speakers,
+            asr,
+            out,
+        } => transcribe(
+            &store,
+            &audio,
+            system,
+            speakers.map(|n| n as usize),
+            &asr,
+            &out,
+        ),
+        Command::Live { audio, asr, speed } => live(&store, &audio, &asr, speed),
+        Command::Models { action } => models(&store, action),
+    }
+}
+
+fn parse_speed(s: &str) -> Result<f64, String> {
+    let speed: f64 = s.parse().map_err(|_| format!("invalid speed '{s}'"))?;
+    if !speed.is_finite() || speed < 0.0 {
+        return Err(format!("speed must be a finite number >= 0, got {speed}"));
+    }
+    Ok(speed)
+}
+
+fn asr_options(args: &AsrArgs) -> Result<AsrOptions> {
+    let lang = Lang::parse(&args.lang)
+        .with_context(|| format!("unknown language '{}' (use id, en or auto)", args.lang))?;
+    let glossary = match &args.glossary {
+        Some(path) => std::fs::read_to_string(path)
+            .with_context(|| format!("reading {}", path.display()))?
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        None => Vec::new(),
+    };
+    Ok(AsrOptions { lang, glossary })
+}
+
+fn asr_engine(store: &ModelStore, args: &AsrArgs, default_local: &str) -> Result<EngineHandle> {
+    Ok(match args.engine {
+        EngineKind::Local => {
+            let key = args.model.as_deref().unwrap_or(default_local);
+            EngineHandle::Local(WhisperEngine::load(
+                &store.path(key)?,
+                key,
+                config::default_threads(),
+            )?)
+        }
+        EngineKind::Openrouter => {
+            let model = args.model.as_deref().unwrap_or(ALLOWED_MODELS[0]);
+            let key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
+            EngineHandle::Openrouter(OpenRouterEngine::new(model, &key)?)
+        }
+    })
+}
+
+fn transcribe(
+    store: &ModelStore,
+    audio_path: &Path,
+    system: Option<PathBuf>,
+    speakers: Option<usize>,
+    args: &AsrArgs,
+    out: &Path,
+) -> Result<()> {
+    let opts = Options {
+        asr: asr_options(args)?,
+        num_speakers: speakers,
+        concurrency: match args.engine {
+            EngineKind::Local => 1,
+            EngineKind::Openrouter => args.concurrency,
+        },
+        clips: ClipConfig::default(),
+    };
+    let engine = asr_engine(store, args, config::default_final_model())?;
+    let diarizer = SherpaDiarizer::new(
+        &store.path("pyannote-seg-3.0")?,
+        &store.path("campplus-zh-en")?,
+        config::default_threads(),
+        config::DIAR_THRESHOLD,
+        config::MIN_CLUSTER_SECONDS,
+    );
+    let vad = SileroVad::new(&store.path("silero-vad")?)?;
+    let engines = Engines {
+        asr: engine.asr(),
+        diarizer: &diarizer,
+        vad: &vad,
+    };
+    let started = Instant::now();
+    let on_event = |event: Event| match event {
+        Event::Stage(stage) => eprintln!("[{:>6.1}s] {stage}", started.elapsed().as_secs_f64()),
+        Event::Clips { done, total } => {
+            eprint!("\r  clips {done}/{total}");
+            if done == total {
+                eprintln!();
+            }
+        }
+        Event::Warning(w) => eprintln!("warning: {w}"),
+    };
+    let inputs = Inputs {
+        main: audio_path.to_path_buf(),
+        system,
+    };
+    let result = pipeline::run(&inputs, &engines, &opts, &CancelToken::default(), &on_event);
+    engine.report_usage();
+    let transcript = result?;
+
+    std::fs::create_dir_all(out)?;
+    let stem = audio_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("transcript");
+    let (json, md) = (
+        out.join(format!("{stem}.json")),
+        out.join(format!("{stem}.md")),
+    );
+    std::fs::write(&json, transcript.to_json())?;
+    std::fs::write(&md, transcript.to_markdown())?;
+    let elapsed = started.elapsed().as_secs_f64();
+    eprintln!(
+        "wrote {} and {} ({} segments, {:.0} s audio in {:.0} s, RTF {:.2})",
+        json.display(),
+        md.display(),
+        transcript.segments.len(),
+        transcript.audio.duration_s,
+        elapsed,
+        elapsed / transcript.audio.duration_s.max(1e-9)
+    );
+    Ok(())
+}
+
+fn live(store: &ModelStore, audio_path: &Path, args: &AsrArgs, speed: f64) -> Result<()> {
+    let engine = asr_engine(store, args, config::LIVE_MODEL)?;
+    let vad = SileroStream::new(&store.path("silero-vad")?, 0.5, 10.0)?;
+    let session = LiveSession::new(engine.asr(), Box::new(vad), asr_options(args)?);
+    let result = run_live(session, audio_path, speed);
+    engine.report_usage();
+    if result? {
+        anyhow::bail!("live transcription had errors");
+    }
+    Ok(())
+}
+
+/// Streams `audio_path` through `session`, printing every event. Returns whether any utterance errored.
+fn run_live(mut session: LiveSession, audio_path: &Path, speed: f64) -> Result<bool> {
+    let pcm = audio::load_16k(audio_path)?;
+    let started = Instant::now();
+    let mut had_error = false;
+    let mut print = |events: Vec<annotator_core::Result<LiveEvent>>| {
+        for event in events {
+            match event {
+                Ok(e) => {
+                    let wall = started.elapsed().as_secs_f64();
+                    let lag = if speed > 0.0 {
+                        format!(" (+{:.1}s)", wall - e.end / speed)
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "[{} - {}]{lag} {}",
+                        format_timestamp(e.start),
+                        format_timestamp(e.end),
+                        e.text
+                    );
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    had_error = true;
+                }
+            }
+        }
+    };
+    let chunk = audio::SAMPLE_RATE as usize / 10; // 100 ms
+    for (i, samples) in pcm.chunks(chunk).enumerate() {
+        if speed > 0.0 {
+            let due = Duration::from_secs_f64((i + 1) as f64 * 0.1 / speed);
+            if let Some(wait) = due.checked_sub(started.elapsed()) {
+                sleep(wait);
+            }
+        }
+        print(session.push(samples));
+    }
+    print(session.finish());
+    Ok(had_error)
+}
+
+fn models(store: &ModelStore, action: ModelsAction) -> Result<()> {
+    match action {
+        ModelsAction::List => {
+            for m in MODELS {
+                println!("{:30} {}", m.key, m.file);
+            }
+        }
+        ModelsAction::Download { keys } => {
+            let keys: Vec<String> = if keys.is_empty() {
+                MODELS.iter().map(|m| m.key.to_owned()).collect()
+            } else {
+                keys
+            };
+            for key in keys {
+                println!("{}", store.path(&key)?.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_speed_rejects_negative_and_non_finite() {
+        assert!(parse_speed("-1").is_err());
+        assert!(parse_speed("nan").is_err());
+        assert!(parse_speed("inf").is_err());
+        assert_eq!(parse_speed("0"), Ok(0.0));
+        assert_eq!(parse_speed("1.5"), Ok(1.5));
+    }
+}

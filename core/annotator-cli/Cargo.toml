@@ -1,0 +1,14 @@
+[package]
+name = "annotator-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "annotator"
+path = "src/main.rs"
+
+[dependencies]
+annotator-core = { path = "../annotator-core" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+dotenvy = "0.15"

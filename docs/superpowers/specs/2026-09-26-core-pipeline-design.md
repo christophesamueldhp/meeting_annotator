@@ -1,7 +1,7 @@
 # Sub-project 1 — Core Pipeline (Rust library + CLI)
 
 **Date:** 2026-09-26
-**Status:** Draft for user review
+**Status:** Implemented (sub-project 1)
 **Roadmap:** `2026-09-25-rebuild-roadmap-design.md` (§4 architecture, §6 provisional models, §7 OpenRouter)
 
 ## 1. Purpose
@@ -43,10 +43,11 @@ Cargo workspace `core/`:
 core/
   Cargo.toml                 # workspace
   annotator-core/src/
-    audio.rs        # decode (WAV/MP3/M4A/FLAC/OGG via symphonia) → 16 kHz mono f32 (rubato)
+    audio.rs        # decode (WAV/MP3/M4A/FLAC/OGG via symphonia) → 16 kHz mono f32 (rubato,
+                    #   driven chunk by chunk: rubato 5's `process_all` trims the startup delay incorrectly)
     vad.rs          # Silero VAD (sherpa-onnx): speech regions
     diarize.rs      # trait Diarizer; SherpaDiarizer (pyannote-seg-3.0 + CAM++, FastClustering)
-    asr/mod.rs      # trait AsrEngine { fn transcribe(&self, clip: &Clip, opts: &AsrOptions) -> Result<String> }
+    asr/mod.rs      # trait AsrEngine { fn transcribe(&self, clip: &[f32], opts: &AsrOptions) -> Result<String> }
     asr/whisper.rs  # WhisperEngine (whisper-rs)
     asr/openrouter.rs # OpenRouterEngine (HTTP, allowlist, retries, bounded concurrency)
     turns.rs        # diarization turns → ASR clips (merge, split, pad)
@@ -56,7 +57,7 @@ core/
     live.rs         # streaming API
     models.rs       # model registry, download (resume/retry), sha256 lock
     transcript.rs   # Transcript model; JSON + Markdown export
-    config.rs       # defaults, allowlist, thread count
+    config.rs       # defaults, thread count
   annotator-cli/src/main.rs   # `transcribe` and `live` subcommands
 ```
 
@@ -66,50 +67,52 @@ Diarizing first gives every ASR clip exactly one speaker, and it works the same 
 
 1. **Decode** each input to 16 kHz mono.
 2. **Diarize** the track to be separated (the single track, or `system` in dual mode). The result is a list of speaker turns.
-   - With `--speakers N`, the clustering uses exactly N clusters.
-   - Otherwise it uses threshold clustering (default 0.9), then merges clusters with less than 5 s of total speech into the nearest large cluster (by centroid similarity). This targets the over-splitting measured in sub-project 0.
+   - With `--speakers N`, the clustering uses exactly N clusters (`0` is treated as unset, i.e. auto).
+   - Otherwise it uses threshold clustering (default 0.9), then merges each turn of a speaker with less than 5 s of total speech into the temporally nearest turn of a large speaker. This targets the over-splitting measured in sub-project 0. As built, this is by temporal proximity, not centroid similarity: sherpa's Rust API exposes no embeddings to compare.
 3. **Build clips** (`turns.rs`):
-   - merge consecutive turns of the same speaker separated by < 1.0 s
-   - split clips longer than 30 s at the longest VAD silence inside them, or at 30 s if there is none
+   - merge consecutive turns of the same speaker separated by < 1.0 s (a different speaker's turn in between, e.g. a backchannel, blocks the merge); an outright-overlapping same-speaker turn also merges
+   - split clips longer than an effective limit of `max_len_s − 2×pad_s` (so the padded clip still fits one 30 s Whisper window) at the longest VAD silence inside them, or into `⌈len/max⌉` equal pieces if there is no usable silence
    - pad each clip by 0.2 s on both sides
    - drop clips with less than 0.3 s of VAD speech
 4. **Transcribe** each clip with the selected `AsrEngine`. Local runs clips sequentially; OpenRouter runs up to `--concurrency` (default 4) requests in parallel.
 5. **Filter** hallucinations: drop a clip whose normalized text consists only of a known phrase ("terima kasih telah menonton", "thanks for watching", "subtitle by …", etc.). The list lives in `filters.rs` and is unit-tested.
 6. **Dual track only** (`dual.rs`):
    - VAD the `mic` track, build clips (no diarization), transcribe them, and label them "Saya".
-   - **Echo removal:** drop a mic clip if it overlaps system clips in time by ≥ 50 % and its normalized text has ≥ 0.6 word-level similarity to the overlapping system text. This catches remote speech leaking into the mic when no headphones are used.
+   - **Echo removal:** drop a mic clip if it overlaps system clips in time by ≥ 50 % (overlapping system intervals are merged first) and its normalized text has ≥ 0.6 order-aware bigram containment in the overlapping system text; mic clips under 3 words are never treated as echo, since bigram evidence that short is unreliable. This catches remote speech leaking into the mic when no headphones are used. Known limitation: a mic clip that mixes echo and the owner's own reply is kept or dropped as a whole (word timestamps would be needed to split it); the 0.6 threshold is untuned and should be checked against a real dual-track recording.
 7. **Merge and export:** sort all segments by start time, then write `Transcript` → JSON and Markdown.
 
 ### 4.2 Live API (`live.rs`)
 
 ```rust
-let mut session = LiveSession::new(engine, vad_model, LiveOptions { max_clip_s: 10.0, ..Default::default() })?;
-session.push(&samples_16k_f32);     // any chunk size
-for event in session.poll() { ... } // LiveEvent::Partial { start, end, text } | LiveEvent::Error(..)
-session.finish();                    // flushes the last utterance
+let mut session = LiveSession::new(&asr_engine, vad, AsrOptions::default()); // borrows the engine
+let events: Vec<Result<LiveEvent>> = session.push(&samples_16k_f32); // any chunk size, one result per finished utterance
+let tail = session.finish(); // consumes the session, flushes the last utterance
 ```
 
-- VAD endpointing: an utterance ends after ≥ 0.5 s of silence, or when it reaches `max_clip_s`. Each finished utterance is transcribed and emitted as an event.
+As built, there is no `poll()` or `LiveOptions`: `push` is synchronous and returns directly, and options are the same `AsrOptions` used by the final pass. Because the session borrows its `AsrEngine`, the app should construct the engine inside its worker thread rather than share one across threads.
+
+- VAD endpointing: an utterance ends after ≥ 0.5 s of silence, or when it reaches `max_clip_s` (a soft cap in sherpa's Silero implementation, not a hard limit). Each finished utterance is transcribed and emitted as its own `Result`, so one ASR error doesn't abort the session or drop the other utterances in the same batch.
 - Live events have no speaker labels; the app shows them as a draft.
 - The transcript of record always comes from the final pass over the full recording.
-- The CLI's `live` subcommand feeds a file in 100 ms chunks, in real time or accelerated (`--speed`), and prints events with a latency measurement.
+- The CLI's `live` subcommand feeds a file in 100 ms chunks, in real time or accelerated (`--speed`), and prints events with a latency measurement. It exits non-zero if any utterance failed. `--concurrency` has no effect here (it only applies to the OpenRouter final pass).
 
 ### 4.3 OpenRouter engine (`asr/openrouter.rs`)
 
 - **Endpoint:** `POST https://openrouter.ai/api/v1/chat/completions`. The request carries one user message with an `input_audio` part (base64 16 kHz mono WAV of the clip) and a text part containing the instruction:
   > "Transcribe this audio verbatim in the language spoken (mostly Indonesian, sometimes English). Do not translate or summarize. Output only the transcript."
   - Glossary terms, if given, are appended to the instruction.
-  - `temperature` is 0.
-- **Allowlist** (`config.rs`): initially these open-weight audio-capable models listed on OpenRouter (2026-09-26):
-  - `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`
-  - `mistralai/voxtral-small-24b-2507`
+  - `temperature` is 0. `reasoning: {enabled: false}` is also set, since reasoning models (e.g. MiMo) otherwise return the transcript in `reasoning` with a null `content`.
+- **Allowlist** (`asr/openrouter.rs`): initially these open-weight audio-capable models listed on OpenRouter (2026-09-26), in default-selection order:
   - `xiaomi/mimo-v2.5`
+  - `mistralai/voxtral-small-24b-2507`
+  - `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` — kept on the allowlist, but currently has no paid endpoint (HTTP 404) and is not the default
 
   Any other model ID is rejected with an error. The list changes only by code change.
-- **API key:** read from the `OPENROUTER_API_KEY` environment variable. If the variable isn't set, the CLI (`dotenvy`) and the harness (`python-dotenv`) load it from a `.env` file in the current directory or the repo root; `.env.example` documents the variables. The key is never logged or written to output files.
+- **API key:** read from the `OPENROUTER_API_KEY` environment variable. If the variable isn't set, the CLI (`dotenvy`) and the harness (`python-dotenv`) load it from a `.env` file, found by walking up from the working directory; `.env.example` documents the variables. The key is never logged or written to output files.
 - **Reliability:**
   - 60 s timeout per request
-  - retry with exponential backoff on 429/5xx/timeouts (max 4 attempts)
+  - retry with exponential backoff (max 4 attempts) on 429/408/5xx responses, on transport errors (timeout/connect/request), and on a 2xx response whose body carries an `error` object (a provider can fail after sending headers)
+  - an integer `Retry-After` header on 429/503 is honoured over the backoff, capped at 30 s
   - any clip still failing aborts the run with a clear error; no silent gaps
 - **Output cleanup:** strip wrapping quotes and leading labels such as "Transcript:".
 - **Usage log:** the CLI prints the total audio seconds sent, and the token usage when the response reports it, so users can see the cost.
@@ -121,19 +124,21 @@ session.finish();                    // flushes the last utterance
 | ASR engine | `local` |
 | Local final model | Apple Silicon: `whisper-large-v3-q5_0`; other: `whisper-large-v3-turbo-q5_0` |
 | Local live model | `whisper-large-v3-turbo-q8_0` |
-| Whisper options | language `id` (flag `--lang id\|en\|auto`); context carry-over off; glossary via prompt with `carry_initial_prompt` |
+| Whisper options | language `id` (flag `--lang id\|en\|auto`); beam search 5, matching the benchmarked whisper-cli configuration; no context carry-over between clips; glossary via `initial_prompt` (whisper.cpp keeps only the last ~223 prompt tokens, so a very long glossary loses its first terms) |
 | Diarizer | `pyannote-seg-3.0` + `campplus-zh-en`, threshold 0.9 + small-cluster merge; `--speakers N` overrides |
-| Threads | Apple Silicon: performance cores; other: physical cores |
+| Threads | Apple Silicon: performance cores (`sysctl hw.perflevel0.physicalcpu`); other: half the available logical threads (`std::thread::available_parallelism()`, min 1) |
 
 ### 4.5 CLI
 
 ```
 annotator transcribe <audio> [--system <audio>] [--speakers N] [--lang id|en|auto]
                      [--engine local|openrouter] [--model <id>] [--glossary <file>]
-                     [--concurrency N] [--out <dir>] [--format json,md]
+                     [--concurrency N] [--out <dir>]
 annotator live <audio> [--engine ...] [--speed 1.0]
-annotator models download [--all | <key>...]
+annotator models download [<key>...]
 ```
+
+As built there is no `--format` flag: the CLI always writes both JSON and Markdown. `models download` with no keys downloads all of them. In dual-track mode, `--speakers` counts remote speakers only (it excludes the mic owner, "Saya", who is never diarized).
 
 JSON output schema, version 1:
 ```json
@@ -164,16 +169,18 @@ The Markdown export groups consecutive segments of the same speaker under `**spk
    - Markdown/JSON export
    - OpenRouter request construction, response parsing and allowlist enforcement (against a local mock HTTP server, including 429 retry and 401 no-retry)
    - model lock verification
+   - cancellation
 2. **Integration tests (small real models: Whisper `tiny` q5_1, Silero, pyannote-seg-3.0, CAM++):**
    - single-track and dual-track transcription of short fixture recordings: speakers are separated, and "Saya" appears only in dual mode
    - live session events
-   - cancellation
-   - These are skipped automatically when the models are absent.
+   - As built, these are `#[ignore]`d by default (`cargo test --release -p annotator-core --test real_models -- --ignored`) and download their small models on demand rather than being skipped when models are absent.
+   - As built, the fixtures are two hand-verified FLEURS id_id recordings rather than an arbitrary pair: the seeded fleurs-id test/dev subset labels every recording MALE, so speaker identity can't be picked from metadata. The chosen pair has CAM++ cosine similarity 0.35 (confirmed distinct speakers; same-recording halves score ≥ 0.55).
 3. **Harness parity (manual, documented command):**
    - Run the CLI on the 200 FLEURS-id utterances (engine `local`, large-v3) and on AMI `ES2004a`, and score the JSON with `eval/`.
    - Pass criteria:
      - WER within ±1.0 point of the harness's `whisper-large-v3-q5` result
      - DER within ±3 points of the sherpa baseline, given `--speakers`
+   - Measured (Task 18): fleurs-id WER 6.0 % vs harness 6.1 %, CER 1.9 % vs 1.9 %; AMI `ES2004a` DER (4 speakers) 35.6 % vs harness 36.3 %. Both within tolerance, so the long-form ASR fallback in §8 is not needed.
 4. **OpenRouter benchmark (in `eval/`):**
    - Add an `OpenRouterEngine` to the Python harness, using the same request as §4.3 and allowlisted models as candidates.
    - Run it on `fleurs-id` and `fleurs-en` with the user's API key.
@@ -187,7 +194,7 @@ The Markdown export groups consecutive segments of the same speaker under `**spk
   - `sherpa-onnx`
   - `symphonia`, `rubato` (audio)
   - `reqwest` with blocking + rustls, `base64`, `serde`, `serde_json` (OpenRouter and output)
-  - `sha2`, `clap`, `indicatif`, `thiserror`/`anyhow`, `dotenvy`
+  - `sha2`, `clap`, `thiserror`/`anyhow`, `dotenvy`
   - dev: `wiremock` or `httpmock` for the mock server
 - **Python harness additions:** `httpx` (the OpenRouter engine) and `python-dotenv` (`.env` loading) in `eval/`.
 
@@ -195,4 +202,4 @@ The Markdown export groups consecutive segments of the same speaker under `**spk
 
 - **`whisper-rs` lags whisper.cpp releases** (0.16.0 vs whisper.cpp 1.9.4 used in the harness). The parity test detects any accuracy drift.
 - **Unknown quality of general omni LLMs on Indonesian verbatim transcription.** Mitigation: the harness benchmark before any default change.
-- **Clip-level ASR loses cross-turn context.** Clips of a few seconds may transcribe worse than long-form decoding. The parity test measures this against the harness's long-form Whisper numbers. If WER is worse by more than 1 point, the fallback is local Whisper long-form ASR followed by largest-overlap alignment (the harness method), used for the local engine only.
+- **Clip-level ASR loses cross-turn context.** Clips of a few seconds may transcribe worse than long-form decoding. The parity test measures this against the harness's long-form Whisper numbers. If WER is worse by more than 1 point, the fallback is local Whisper long-form ASR followed by largest-overlap alignment (the harness method), used for the local engine only. As measured (§6.3), WER was within tolerance, so this fallback was not needed.
