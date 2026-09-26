@@ -43,3 +43,18 @@ fn diarizer_separates_two_speakers_when_count_is_given() {
     assert_eq!(speakers.len(), 2, "{turns:?}");
     assert_eq!(turns[0].speaker, 0);
 }
+
+use annotator_core::asr::whisper::WhisperEngine;
+use annotator_core::asr::{AsrEngine, AsrOptions};
+
+fn tiny_whisper() -> WhisperEngine {
+    WhisperEngine::load(&store().path("whisper-tiny-q5_1").unwrap(), "whisper-tiny-q5_1", 4).unwrap()
+}
+
+#[test]
+#[ignore]
+fn whisper_transcribes_a_clip() {
+    let pcm = audio::load_16k(&fixture("two_speakers.wav")).unwrap();
+    let text = tiny_whisper().transcribe(audio::slice(&pcm, 0.8, 9.0), &AsrOptions::default()).unwrap();
+    assert!(!text.trim().is_empty());
+}

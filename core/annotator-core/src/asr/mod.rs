@@ -1,0 +1,61 @@
+pub mod whisper;
+
+use crate::Result;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    Id,
+    En,
+    Auto,
+}
+
+impl Lang {
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::Id => "id",
+            Lang::En => "en",
+            Lang::Auto => "auto",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "id" => Some(Lang::Id),
+            "en" => Some(Lang::En),
+            "auto" => Some(Lang::Auto),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AsrOptions {
+    pub lang: Lang,
+    /// Names and terms that may occur (Whisper prompt / chat instruction).
+    pub glossary: Vec<String>,
+}
+
+impl Default for AsrOptions {
+    fn default() -> Self {
+        Self { lang: Lang::Id, glossary: Vec::new() }
+    }
+}
+
+pub trait AsrEngine: Send + Sync {
+    /// Transcribe one clip of 16 kHz mono audio (at most about 30 s).
+    fn transcribe(&self, clip: &[f32], opts: &AsrOptions) -> Result<String>;
+    fn name(&self) -> String;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lang_codes_roundtrip() {
+        for lang in [Lang::Id, Lang::En, Lang::Auto] {
+            assert_eq!(Lang::parse(lang.code()), Some(lang));
+        }
+        assert_eq!(Lang::parse("ms"), None);
+    }
+}
