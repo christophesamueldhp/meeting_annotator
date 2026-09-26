@@ -58,3 +58,22 @@ fn whisper_transcribes_a_clip() {
     let text = tiny_whisper().transcribe(audio::slice(&pcm, 0.8, 9.0), &AsrOptions::default()).unwrap();
     assert!(!text.trim().is_empty());
 }
+
+use annotator_core::live::LiveSession;
+use annotator_core::vad::SileroStream;
+
+#[test]
+#[ignore]
+fn live_session_emits_both_utterances() {
+    let pcm = audio::load_16k(&fixture("two_speakers.wav")).unwrap();
+    let asr = tiny_whisper();
+    let vad = SileroStream::new(&store().path("silero-vad").unwrap(), 0.5, 10.0).unwrap();
+    let mut session = LiveSession::new(&asr, Box::new(vad), AsrOptions::default());
+    let mut events = Vec::new();
+    for chunk in pcm.chunks(1_600) {
+        events.extend(session.push(chunk).unwrap());
+    }
+    events.extend(session.finish().unwrap());
+    assert!(events.len() >= 2, "{events:?}");
+    assert!(events.windows(2).all(|w| w[0].start <= w[1].start));
+}

@@ -5,6 +5,7 @@ pub mod diarize;
 pub mod dual;
 pub mod error;
 pub mod filters;
+pub mod live;
 pub mod models;
 pub mod pipeline;
 pub mod transcript;
