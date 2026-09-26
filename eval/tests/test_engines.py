@@ -1,9 +1,14 @@
 import json
 from pathlib import Path
 
+import httpx
+import pytest
+
 import meeting_eval.engines as engines
 from meeting_eval.align import AsrSegment
-from meeting_eval.engines import WhisperCliEngine, build_whisper_command, parse_whisper_json
+from meeting_eval.engines import (OpenRouterEngine, WhisperCliEngine, build_whisper_command,
+                                  clean_openrouter_text, openrouter_instruction, openrouter_request,
+                                  parse_whisper_json)
 
 
 def test_build_whisper_command_forced_language_with_prompt():
@@ -105,3 +110,81 @@ def test_clean_qwen_text_strips_leaked_prompt_markers():
         "lak hasing juga nyanyi"
     assert clean_qwen_text("<asr_text>wisatawan yang bepergian") == "wisatawan yang bepergian"
     assert clean_qwen_text("Halo semua.") == "Halo semua."
+
+
+def test_openrouter_request_shape_and_instruction():
+    body = openrouter_request("mistralai/voxtral-small-24b-2507", "Transcribe", b"abc")
+    part = body["messages"][0]["content"][1]
+    assert part == {"type": "input_audio", "input_audio": {"data": "YWJj", "format": "wav"}}
+    assert "Do not translate" in openrouter_instruction("id", ["Tauri"])
+    assert "Tauri" in openrouter_instruction("id", ["Tauri"])
+    assert clean_openrouter_text('Transcript: "halo semua"') == "halo semua"
+    assert clean_openrouter_text('<think>reasoning\nmore</think>Transcript: "halo semua"') == "halo semua"
+
+
+def test_openrouter_engine_rejects_models_off_the_allowlist(tmp_path):
+    with pytest.raises(ValueError):
+        OpenRouterEngine("google/gemini-2.5-flash", tmp_path / "vad.onnx", "key")
+
+
+def test_openrouter_engine_retries_rate_limits(tmp_path):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(429, json={"error": {"message": "slow down"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "halo"}}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    engine = OpenRouterEngine("mistralai/voxtral-small-24b-2507", tmp_path / "vad.onnx", "key", client=client, backoff=0)
+    assert engine.request_text(b"wav", "id") == "halo"
+    assert len(calls) == 2
+    assert calls[0].headers["authorization"] == "Bearer key"
+
+
+def test_openrouter_engine_retries_a_200_with_an_error_body(tmp_path):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(200, json={"error": {"message": "provider failed"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "halo"}}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    engine = OpenRouterEngine("mistralai/voxtral-small-24b-2507", tmp_path / "vad.onnx", "key", client=client, backoff=0)
+    assert engine.request_text(b"wav", "id") == "halo"
+    assert len(calls) == 2
+
+
+def test_openrouter_engine_does_not_retry_auth_errors(tmp_path):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(401, json={"error": {"message": "No auth credentials found"}})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    engine = OpenRouterEngine("mistralai/voxtral-small-24b-2507", tmp_path / "vad.onnx", "key", client=client, backoff=0)
+    with pytest.raises(RuntimeError):
+        engine.request_text(b"wav", "id")
+    assert len(calls) == 1
+
+
+def test_openrouter_engine_honours_retry_after_over_the_default_backoff(tmp_path, monkeypatch):
+    calls = []
+    sleeps = []
+    monkeypatch.setattr(engines.time, "sleep", lambda s: sleeps.append(s))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(429, headers={"retry-after": "1"}, json={"error": {"message": "slow down"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    engine = OpenRouterEngine("mistralai/voxtral-small-24b-2507", tmp_path / "vad.onnx", "key", client=client,
+                             backoff=100)
+    assert engine.request_text(b"wav", "id") == "ok"
+    assert sleeps == [1.0]

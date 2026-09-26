@@ -205,7 +205,7 @@ def build_report(results_dir: Path = RESULTS_DIR, data_dir: Path = DATA_DIR) -> 
         out += _table(["candidate"] + diar_sets, rows)
 
     long_sets = [s for s in LONG_SETS if s in sets] or list(SHORT_SETS)
-    base = [c for c in C.ASR_CANDIDATES if not c.internal_only]
+    base = [c for c in C.ASR_CANDIDATES if not c.internal_only and not c.cloud]
     has_fleurs = {c.id for c in base if (c.id, "fleurs-id") in acc}
     has_internal = {c.id for c in base if (c.id, "internal") in acc}
     missing_internal = sorted(has_fleurs - has_internal)

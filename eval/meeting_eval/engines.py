@@ -1,3 +1,5 @@
+import base64
+import io
 import json
 import os
 import re
@@ -7,8 +9,10 @@ import tempfile
 import time
 from pathlib import Path
 
+import httpx
 import numpy as np
 import sherpa_onnx
+import soundfile as sf
 
 from meeting_eval.align import AsrSegment
 from meeting_eval.audio import SR, audio_duration, load_audio, write_wav16k
@@ -228,3 +232,129 @@ class SherpaDiarizer:
     def diarize(self, samples: np.ndarray, num_speakers: int = -1) -> list[Turn]:
         result = self.instance(num_speakers).process(samples).sort_by_start_time()
         return [Turn(f"spk{r.speaker}", round(r.start, 3), round(r.end, 3)) for r in result]
+
+
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_MAX_CHUNK = 30.0
+OPENROUTER_ATTEMPTS = 4
+OPENROUTER_MAX_RETRY_AFTER = 30.0
+# Open-weight, audio-capable models on OpenRouter (checked 2026-09-26), matching the Rust
+# core's allowlist (core/annotator-core/src/asr/openrouter.rs). Changing this list is a code change.
+OPENROUTER_MODELS = (
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+    "mistralai/voxtral-small-24b-2507",
+    "xiaomi/mimo-v2.5",
+)
+
+
+def openrouter_instruction(lang: str | None, glossary: list[str]) -> str:
+    """Same instruction as the Rust core (core/annotator-core/src/asr/openrouter.rs)."""
+    language = "English" if lang == "en" else "mostly Indonesian, sometimes English"
+    text = (f"Transcribe this audio verbatim in the language spoken ({language}). "
+            "Do not translate or summarize. Output only the transcript.")
+    if glossary:
+        text += f" Names and terms that may occur: {', '.join(glossary)}."
+    return text
+
+
+def openrouter_request(model: str, prompt: str, wav: bytes) -> dict:
+    return {"model": model, "temperature": 0, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": prompt},
+        {"type": "input_audio", "input_audio": {"data": base64.b64encode(wav).decode(), "format": "wav"}},
+    ]}]}
+
+
+def clean_openrouter_text(text: str) -> str:
+    """Strip a leading <think>...</think> block (reasoning models), then a label/quote wrapper."""
+    t = text.strip()
+    if t.startswith("<think>"):
+        end = t.find("</think>")
+        if end != -1:
+            t = t[end + len("</think>"):].lstrip()
+    for label in ("Transcript:", "Transcription:", "Transkrip:"):
+        if t.startswith(label):
+            t = t[len(label):].lstrip()
+    return t.strip('"“”').strip()
+
+
+def _openrouter_retry_after(response: httpx.Response) -> float | None:
+    """Integer Retry-After (seconds) on 429/503, capped so a bad header can't stall us for long."""
+    if response.status_code not in (429, 503):
+        return None
+    try:
+        return min(float(int(response.headers["retry-after"])), OPENROUTER_MAX_RETRY_AFTER)
+    except (KeyError, ValueError):
+        return None
+
+
+def _wav_bytes(samples: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    sf.write(buf, samples, SR, format="WAV", subtype="PCM_16")
+    return buf.getvalue()
+
+
+class OpenRouterEngine:
+    """Open-weight audio models on OpenRouter; audio is VAD-split into chunks of at most 30 s.
+
+    Mirrors the Rust core's retry behavior: retries on 429/408/5xx/transport errors and on a 2xx
+    whose JSON has an `error` object or fails to decode; no retry on other 4xx.
+    """
+
+    def __init__(self, model: str, vad_model: Path, api_key: str, client: httpx.Client | None = None,
+                 backoff: float = 2.0):
+        if model not in OPENROUTER_MODELS:
+            raise ValueError(f"model '{model}' is not on the open-weight allowlist: {OPENROUTER_MODELS}")
+        self.model, self.vad_model, self.api_key = model, vad_model, api_key
+        self.client = client or httpx.Client(timeout=60.0)
+        self.backoff = backoff
+        self.glossary: list[str] = []
+        self.load_seconds = 0.0
+
+    def load(self, glossary: list[str]) -> None:
+        self.glossary = glossary
+
+    def request_text(self, wav: bytes, lang: str | None) -> str:
+        body = openrouter_request(self.model, openrouter_instruction(lang, self.glossary), wav)
+        last = ""
+        wait = None
+        for attempt in range(OPENROUTER_ATTEMPTS):
+            if attempt:
+                time.sleep(wait if wait is not None else self.backoff * 2 ** (attempt - 1))
+            wait = None
+            try:
+                r = self.client.post(OPENROUTER_URL, json=body, headers={
+                    "Authorization": f"Bearer {self.api_key}", "X-Title": "meeting-annotator-eval"})
+            except httpx.TransportError as e:
+                last = str(e)
+                continue
+            wait = _openrouter_retry_after(r)
+            if r.is_success:
+                try:
+                    data = r.json()
+                except ValueError as e:
+                    last = f"undecodable response: {e}"
+                    continue
+                if isinstance(data, dict) and "error" in data:
+                    last = f"200 with error body: {data['error'].get('message', 'unknown error')}"
+                    continue
+                content = data["choices"][0]["message"]["content"]
+                if not isinstance(content, str):
+                    raise RuntimeError(f"response without text: {data}")
+                return clean_openrouter_text(content)
+            last = f"HTTP {r.status_code}: {r.text[:300]}"
+            if r.status_code == 429 or r.status_code == 408 or r.status_code >= 500:
+                continue
+            raise RuntimeError(last)
+        raise RuntimeError(f"OpenRouter gave up after {OPENROUTER_ATTEMPTS} attempts: {last}")
+
+    def transcribe_many(self, paths: list[Path], lang: str | None) -> tuple[list[list[AsrSegment]], float]:
+        t = time.perf_counter()
+        results = []
+        for path in paths:
+            segments = []
+            for start, chunk in vad_segments(load_audio(path), self.vad_model, max_speech=OPENROUTER_MAX_CHUNK):
+                text = self.request_text(_wav_bytes(chunk), lang)
+                if text:
+                    segments.append(AsrSegment(round(start, 3), round(start + len(chunk) / SR, 3), text))
+            results.append(segments)
+        return results, time.perf_counter() - t

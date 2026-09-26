@@ -6,9 +6,15 @@ def test_candidate_ids_unique_and_models_registered():
     ids = [c.id for c in ASR_CANDIDATES] + [c.id for c in DIAR_CANDIDATES]
     assert len(ids) == len(set(ids))
     for c in ASR_CANDIDATES:
-        assert c.model in MODELS
+        assert c.cloud or c.model in MODELS
     for c in DIAR_CANDIDATES:
         assert c.segmentation in MODELS and c.embedding in MODELS
+
+
+def test_cloud_candidates_only_run_on_their_sets():
+    cloud = [c for c in ASR_CANDIDATES if c.cloud]
+    assert cloud and all(c.engine == "openrouter" for c in cloud)
+    assert all(applies(c, "fleurs-id") and not applies(c, "ami") for c in cloud)
 
 
 def test_internal_only_variants_skip_public_sets():

@@ -91,6 +91,19 @@ def test_run_all_skips_record_without_recording_ids(tmp_path):
     assert calls == []  # still considered done: older records without the field are never rerun
 
 
+def test_cloud_candidates_are_skipped_without_api_key(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    seen = []
+
+    def asr_runner(cand, rset, threads):
+        seen.append(cand.id)
+        return {"kind": "asr", "candidate": cand.id, "set": rset.name, "status": "ok"}
+
+    run_all(["fleurs-id"], {"asr"}, set(), 2, PROFILE, tmp_path, asr_runner=asr_runner,
+            loader=lambda name: RecordingSet(name, [], []))
+    assert seen and not any(i.startswith("openrouter-") for i in seen)
+
+
 def test_glossary_variants_need_a_glossary(tmp_path):
     seen = []
 

@@ -4,11 +4,13 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class AsrCandidate:
     id: str
-    engine: str                 # "qwen" | "whisper"
-    model: str                  # key in models.MODELS
+    engine: str                 # "qwen" | "whisper" | "openrouter"
+    model: str                  # key in models.MODELS, or an OpenRouter model id when cloud=True
     lang_mode: str = "forced"   # "forced" = recording language (mix → id); "auto" = detect
     use_glossary: bool = False
     internal_only: bool = False
+    cloud: bool = False
+    only_sets: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -19,6 +21,8 @@ class DiarCandidate:
     segmentation: str = "pyannote-seg-3.0"
     threshold: float = 0.5
 
+
+CLOUD_SETS = ("fleurs-id", "fleurs-en", "internal")  # keeps the long AMI meetings out of paid cloud runs
 
 ASR_CANDIDATES = [
     AsrCandidate("qwen3-0.6b-int8", "qwen", "qwen3-asr-0.6b-int8", lang_mode="auto"),
@@ -32,6 +36,11 @@ ASR_CANDIDATES = [
                  use_glossary=True, internal_only=True),
     AsrCandidate("qwen3-1.7b-int8-glossary", "qwen", "qwen3-asr-1.7b-int8",
                  lang_mode="auto", use_glossary=True, internal_only=True),
+    AsrCandidate("openrouter-nemotron-omni", "openrouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+                 cloud=True, only_sets=CLOUD_SETS),
+    AsrCandidate("openrouter-voxtral-small", "openrouter", "mistralai/voxtral-small-24b-2507",
+                 cloud=True, only_sets=CLOUD_SETS),
+    AsrCandidate("openrouter-mimo-v2.5", "openrouter", "xiaomi/mimo-v2.5", cloud=True, only_sets=CLOUD_SETS),
 ]
 
 DIAR_CANDIDATES = [
@@ -48,4 +57,6 @@ DIAR_SETS = ("ami", "internal")
 
 
 def applies(candidate: AsrCandidate, set_name: str) -> bool:
+    if candidate.only_sets and set_name not in candidate.only_sets:
+        return False
     return not candidate.internal_only or set_name == "internal"
