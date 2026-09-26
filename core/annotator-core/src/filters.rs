@@ -40,19 +40,24 @@ pub fn is_hallucination(text: &str) -> bool {
         || HALLUCINATION_PREFIXES.iter().any(|p| joined.starts_with(p))
 }
 
-/// Share of `a`'s words that also occur in `b` (multiset containment); 0.0 when `a` is empty.
-pub fn word_containment(a: &str, b: &str) -> f64 {
-    let a = normalize_words(a);
+fn bigrams(words: &[String]) -> Vec<(String, String)> {
+    words.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect()
+}
+
+/// Share of `a`'s word bigrams that also occur in `b` (multiset containment), i.e. an
+/// order-aware similarity; 0.0 when `a` has fewer than two words.
+pub fn bigram_containment(a: &str, b: &str) -> f64 {
+    let a = bigrams(&normalize_words(a));
     if a.is_empty() {
         return 0.0;
     }
-    let mut pool: HashMap<String, usize> = HashMap::new();
-    for w in normalize_words(b) {
-        *pool.entry(w).or_default() += 1;
+    let mut pool: HashMap<(String, String), usize> = HashMap::new();
+    for bg in bigrams(&normalize_words(b)) {
+        *pool.entry(bg).or_default() += 1;
     }
     let mut hits = 0usize;
-    for w in &a {
-        if let Some(n) = pool.get_mut(w) {
+    for bg in &a {
+        if let Some(n) = pool.get_mut(bg) {
             if *n > 0 {
                 *n -= 1;
                 hits += 1;
@@ -83,9 +88,10 @@ mod tests {
     }
 
     #[test]
-    fn containment_counts_repeated_words_once_per_match() {
-        assert_eq!(word_containment("halo apa kabar", "apa kabar halo semua"), 1.0);
-        assert_eq!(word_containment("halo halo", "halo"), 0.5);
-        assert_eq!(word_containment("", "x"), 0.0);
+    fn bigram_containment_is_order_aware() {
+        assert_eq!(bigram_containment("apa kabar", "kabar apa"), 0.0);
+        assert_eq!(bigram_containment("halo apa kabar", "apa kabar halo apa kabar"), 1.0);
+        assert_eq!(bigram_containment("a", "a b"), 0.0);
+        assert_eq!(bigram_containment("", "x"), 0.0);
     }
 }
