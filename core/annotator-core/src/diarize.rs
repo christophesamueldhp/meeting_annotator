@@ -36,8 +36,9 @@ pub fn remap_speakers(raw: &[(i32, f64, f64)]) -> Vec<Turn> {
         .collect()
 }
 
-/// Give turns of speakers with less than `min_total_s` of speech to the speaker of the temporally
-/// nearest turn of a large speaker, then renumber. Returned unchanged if no speaker is large.
+/// Each turn of a speaker with less than `min_total_s` of total speech is reassigned to the
+/// speaker of the temporally nearest turn of a large speaker (per turn, not per cluster), then
+/// turns are renumbered. Returned unchanged if no speaker is large.
 pub fn merge_small_speakers(turns: &[Turn], min_total_s: f64) -> Vec<Turn> {
     let mut total: HashMap<usize, f64> = HashMap::new();
     for t in turns {
@@ -114,6 +115,7 @@ impl SherpaDiarizer {
 
 impl Diarizer for SherpaDiarizer {
     fn diarize(&self, pcm: &[f32], num_speakers: Option<usize>) -> Result<Vec<Turn>> {
+        let num_speakers = num_speakers.filter(|&n| n > 0);
         let clusters = num_speakers.map(|n| n as i32).unwrap_or(-1);
         let result = self
             .build(clusters)?

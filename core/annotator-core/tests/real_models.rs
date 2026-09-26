@@ -44,6 +44,15 @@ fn diarizer_separates_two_speakers_when_count_is_given() {
     assert_eq!(turns[0].speaker, 0);
 }
 
+#[test]
+#[ignore]
+fn diarizer_separates_two_speakers_in_auto_mode() {
+    let pcm = audio::load_16k(&fixture("two_speakers.wav")).unwrap();
+    let turns = diarizer().diarize(&pcm, None).unwrap();
+    let speakers: std::collections::HashSet<usize> = turns.iter().map(|t| t.speaker).collect();
+    assert_eq!(speakers.len(), 2, "{turns:?}");
+}
+
 use annotator_core::asr::whisper::WhisperEngine;
 use annotator_core::asr::{AsrEngine, AsrOptions};
 

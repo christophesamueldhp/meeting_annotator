@@ -78,7 +78,9 @@ impl StreamingVad for SileroStream {
 
     fn flush(&mut self) -> Vec<Utterance> {
         if !self.pending.is_empty() {
-            let rest = std::mem::take(&mut self.pending);
+            // sherpa drops a waveform shorter than one window, so pad the tail to WINDOW.
+            let mut rest = std::mem::take(&mut self.pending);
+            rest.resize(WINDOW, 0.0);
             self.vad.accept_waveform(&rest);
         }
         self.vad.flush();

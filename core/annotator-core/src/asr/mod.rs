@@ -32,7 +32,8 @@ impl Lang {
 #[derive(Debug, Clone)]
 pub struct AsrOptions {
     pub lang: Lang,
-    /// Names and terms that may occur (Whisper prompt / chat instruction).
+    /// Names and terms that may occur (Whisper prompt / chat instruction). Whisper keeps only
+    /// the last ~223 prompt tokens, so a very long glossary loses its first terms.
     pub glossary: Vec<String>,
 }
 

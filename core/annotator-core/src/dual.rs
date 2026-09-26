@@ -19,10 +19,12 @@ fn is_echo(m: &Segment, system: &[Segment]) -> bool {
     if duration <= 0.0 || normalize_words(&m.text).len() < ECHO_MIN_WORDS {
         return false;
     }
-    let overlapping: Vec<&Segment> = system.iter().filter(|s| s.end > m.start && s.start < m.end).collect();
+    let mut overlapping: Vec<&Segment> = system.iter().filter(|s| s.end > m.start && s.start < m.end).collect();
     if overlap_share(m, &overlapping) < ECHO_MIN_OVERLAP {
         return false;
     }
+    // Bigrams must follow time order, so the joined text must be in start order too.
+    overlapping.sort_by(|a, b| a.start.total_cmp(&b.start));
     let system_text: Vec<&str> = overlapping.iter().map(|s| s.text.as_str()).collect();
     bigram_containment(&m.text, &system_text.join(" ")) >= ECHO_MIN_SIMILARITY
 }
@@ -110,6 +112,13 @@ mod tests {
     fn partial_echo_is_removed() {
         let system = vec![seg("spk0", 5.0, 9.0, "baik kita mulai rapat hari ini ya teman teman")];
         let mic = vec![seg("Saya", 5.2, 8.8, "kita mulai rapat hari ini")];
+        assert_eq!(remove_echo(mic, &system), vec![]);
+    }
+
+    #[test]
+    fn echo_detection_sorts_out_of_order_system_segments() {
+        let system = vec![seg("spk0", 7.0, 9.0, "rapat"), seg("spk0", 5.0, 7.0, "kita mulai")];
+        let mic = vec![seg("Saya", 5.0, 9.0, "kita mulai rapat")];
         assert_eq!(remove_echo(mic, &system), vec![]);
     }
 

@@ -69,14 +69,25 @@ pub struct Engines<'a> {
 
 type OnEvent<'a> = &'a (dyn Fn(Event) + Sync);
 
+/// Decoded audio longer than this warns about memory use (~460 MB of f32 PCM at 16 kHz).
+const LONG_AUDIO_WARNING_S: f64 = 2.0 * 3600.0;
+
+fn warn_if_too_long(duration_s: f64, on_event: OnEvent) {
+    if duration_s > LONG_AUDIO_WARNING_S {
+        on_event(Event::Warning(format!("{duration_s:.0} s of decoded audio (over 2 h); memory use may be high")));
+    }
+}
+
 /// Final pass: decode, diarize, transcribe per-speaker clips and export-ready segments.
 pub fn run(inputs: &Inputs, engines: &Engines, opts: &Options, cancel: &CancelToken, on_event: OnEvent) -> Result<Transcript> {
+    cancel.check()?;
     on_event(Event::Stage("decode"));
     let main = audio::load_16k(&inputs.main)?;
     let mut names = vec![inputs.main.display().to_string()];
     let (segments, duration_s) = match &inputs.system {
         None => {
             let duration = audio::seconds(main.len());
+            warn_if_too_long(duration, on_event);
             (diarized_segments(&main, engines, opts, cancel, on_event)?, duration)
         }
         Some(system_path) => {
@@ -90,6 +101,7 @@ pub fn run(inputs: &Inputs, engines: &Engines, opts: &Options, cancel: &CancelTo
             let len = mic.len().max(system.len());
             mic.resize(len, 0.0);
             system.resize(len, 0.0);
+            warn_if_too_long(audio::seconds(len), on_event);
             let from_system = diarized_segments(&system, engines, opts, cancel, on_event)?;
             let from_mic = owner_segments(&mic, engines, opts, cancel, on_event)?;
             (dual::merge(dual::remove_echo(from_mic, &from_system), from_system), audio::seconds(len))
@@ -153,7 +165,9 @@ fn transcribe(
                 let Some(clip) = clips.get(i) else { return };
                 match asr.transcribe(audio::slice(pcm, clip.start, clip.end), &opts.asr) {
                     Ok(text) => {
-                        texts.lock().unwrap()[i] = Some(text);
+                        // Hold the lock while emitting so `done` values reach on_event in order.
+                        let mut slots = texts.lock().unwrap();
+                        slots[i] = Some(text);
                         let finished = done.fetch_add(1, Ordering::SeqCst) + 1;
                         on_event(Event::Clips { done: finished, total: clips.len() });
                     }
@@ -313,6 +327,34 @@ mod tests {
         cancel.cancel();
         let err = run(&inputs, &engines, &Options::default(), &cancel, &|_| {}).unwrap_err();
         assert!(matches!(err, Error::Cancelled));
+    }
+
+    #[test]
+    fn cancelled_runs_stop_before_decoding() {
+        let inputs = Inputs { main: PathBuf::from("/nonexistent.wav"), system: None };
+        let (vad, diarizer, asr) = (FakeVad(vec![]), FakeDiarizer(vec![]), FakeAsr(duration_text));
+        let engines = Engines { asr: &asr, diarizer: &diarizer, vad: &vad };
+        let cancel = CancelToken::default();
+        cancel.cancel();
+        let err = run(&inputs, &engines, &Options::default(), &cancel, &|_| {}).unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err}");
+    }
+
+    #[test]
+    fn warns_when_decoded_audio_exceeds_two_hours() {
+        let events: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+        warn_if_too_long(LONG_AUDIO_WARNING_S + 1.0, &|e| events.lock().unwrap().push(e));
+        assert_eq!(
+            events.into_inner().unwrap(),
+            vec![Event::Warning("7201 s of decoded audio (over 2 h); memory use may be high".into())]
+        );
+    }
+
+    #[test]
+    fn does_not_warn_at_or_under_two_hours() {
+        let events: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+        warn_if_too_long(LONG_AUDIO_WARNING_S, &|e| events.lock().unwrap().push(e));
+        assert!(events.into_inner().unwrap().is_empty());
     }
 
     #[test]

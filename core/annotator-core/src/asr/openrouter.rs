@@ -110,7 +110,7 @@ impl OpenRouterEngine {
             };
             // OpenRouter can return HTTP 200 with only an `error` object when a provider fails
             // after it already sent response headers.
-            if let Some(err) = v.get("error") {
+            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
                 let message = err["message"].as_str().unwrap_or("unknown error");
                 return Ok(Attempt::Retry { message: format!("200 with error body: {message}"), retry_after });
             }
@@ -313,6 +313,21 @@ mod tests {
         assert_eq!(text, "halo");
         m1.assert();
         m2.assert();
+    }
+
+    #[test]
+    fn a_null_error_field_on_200_is_treated_as_absent() {
+        let server = MockServer::start();
+        let m = server.mock(|when, then| {
+            when.method(POST).path("/chat/completions");
+            then.status(200).json_body(serde_json::json!({
+                "error": null,
+                "choices": [{"message": {"role": "assistant", "content": "halo"}}]
+            }));
+        });
+        let text = engine(&server).transcribe(&[0.0; 1600], &AsrOptions::default()).unwrap();
+        assert_eq!(text, "halo");
+        m.assert();
     }
 
     #[test]

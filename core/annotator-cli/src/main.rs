@@ -75,7 +75,7 @@ enum Command {
         #[command(flatten)]
         asr: AsrArgs,
         /// Playback speed: 1.0 = real time, 0 = as fast as possible
-        #[arg(long, default_value_t = 1.0)]
+        #[arg(long, default_value_t = 1.0, value_parser = parse_speed)]
         speed: f64,
     },
     /// List or download model files
@@ -141,6 +141,14 @@ fn main() -> Result<()> {
     }
 }
 
+fn parse_speed(s: &str) -> Result<f64, String> {
+    let speed: f64 = s.parse().map_err(|_| format!("invalid speed '{s}'"))?;
+    if !speed.is_finite() || speed < 0.0 {
+        return Err(format!("speed must be a finite number >= 0, got {speed}"));
+    }
+    Ok(speed)
+}
+
 fn asr_options(args: &AsrArgs) -> Result<AsrOptions> {
     let lang = Lang::parse(&args.lang).with_context(|| format!("unknown language '{}' (use id, en or auto)", args.lang))?;
     let glossary = match &args.glossary {
@@ -202,7 +210,9 @@ fn transcribe(store: &ModelStore, audio_path: &Path, system: Option<PathBuf>, sp
         Event::Warning(w) => eprintln!("warning: {w}"),
     };
     let inputs = Inputs { main: audio_path.to_path_buf(), system };
-    let transcript = pipeline::run(&inputs, &engines, &opts, &CancelToken::default(), &on_event)?;
+    let result = pipeline::run(&inputs, &engines, &opts, &CancelToken::default(), &on_event);
+    engine.report_usage();
+    let transcript = result?;
 
     std::fs::create_dir_all(out)?;
     let stem = audio_path.file_stem().and_then(|s| s.to_str()).unwrap_or("transcript");
@@ -219,17 +229,27 @@ fn transcribe(store: &ModelStore, audio_path: &Path, system: Option<PathBuf>, sp
         elapsed,
         elapsed / transcript.audio.duration_s.max(1e-9)
     );
-    engine.report_usage();
     Ok(())
 }
 
 fn live(store: &ModelStore, audio_path: &Path, args: &AsrArgs, speed: f64) -> Result<()> {
     let engine = asr_engine(store, args, config::LIVE_MODEL)?;
     let vad = SileroStream::new(&store.path("silero-vad")?, 0.5, 10.0)?;
-    let mut session = LiveSession::new(engine.asr(), Box::new(vad), asr_options(args)?);
+    let session = LiveSession::new(engine.asr(), Box::new(vad), asr_options(args)?);
+    let result = run_live(session, audio_path, speed);
+    engine.report_usage();
+    if result? {
+        anyhow::bail!("live transcription had errors");
+    }
+    Ok(())
+}
+
+/// Streams `audio_path` through `session`, printing every event. Returns whether any utterance errored.
+fn run_live(mut session: LiveSession, audio_path: &Path, speed: f64) -> Result<bool> {
     let pcm = audio::load_16k(audio_path)?;
     let started = Instant::now();
-    let print = |events: Vec<annotator_core::Result<LiveEvent>>| {
+    let mut had_error = false;
+    let mut print = |events: Vec<annotator_core::Result<LiveEvent>>| {
         for event in events {
             match event {
                 Ok(e) => {
@@ -237,7 +257,10 @@ fn live(store: &ModelStore, audio_path: &Path, args: &AsrArgs, speed: f64) -> Re
                     let lag = if speed > 0.0 { format!(" (+{:.1}s)", wall - e.end / speed) } else { String::new() };
                     println!("[{} - {}]{lag} {}", format_timestamp(e.start), format_timestamp(e.end), e.text);
                 }
-                Err(e) => eprintln!("error: {e}"),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    had_error = true;
+                }
             }
         }
     };
@@ -252,8 +275,7 @@ fn live(store: &ModelStore, audio_path: &Path, args: &AsrArgs, speed: f64) -> Re
         print(session.push(samples));
     }
     print(session.finish());
-    engine.report_usage();
-    Ok(())
+    Ok(had_error)
 }
 
 fn models(store: &ModelStore, action: ModelsAction) -> Result<()> {
@@ -271,4 +293,18 @@ fn models(store: &ModelStore, action: ModelsAction) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_speed_rejects_negative_and_non_finite() {
+        assert!(parse_speed("-1").is_err());
+        assert!(parse_speed("nan").is_err());
+        assert!(parse_speed("inf").is_err());
+        assert_eq!(parse_speed("0"), Ok(0.0));
+        assert_eq!(parse_speed("1.5"), Ok(1.5));
+    }
 }
