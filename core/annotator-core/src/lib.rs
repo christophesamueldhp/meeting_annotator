@@ -6,6 +6,7 @@ pub mod dual;
 pub mod error;
 pub mod filters;
 pub mod models;
+pub mod pipeline;
 pub mod transcript;
 pub mod turns;
 pub mod vad;
