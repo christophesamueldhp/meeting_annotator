@@ -24,13 +24,14 @@ impl WhisperEngine {
         let ctx = WhisperContext::new_with_params(path, WhisperContextParameters::default())
             .map_err(|e| Error::Asr(format!("load {path}: {e}")))?;
         let state = ctx.create_state().map_err(|e| Error::Asr(e.to_string()))?; // keeps the context alive
-        Ok(Self { name: format!("local:{model_name}"), state: Mutex::new(state), threads: threads as i32 })
+        Ok(Self { name: format!("local:{model_name}"), state: Mutex::new(state), threads: threads.max(1) as i32 })
     }
 }
 
 impl AsrEngine for WhisperEngine {
     fn transcribe(&self, clip: &[f32], opts: &AsrOptions) -> Result<String> {
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        // Matches the benchmarked whisper-cli defaults (beam search 5) that measured this model's WER/RTF.
+        let mut params = FullParams::new(SamplingStrategy::BeamSearch { beam_size: 5, patience: -1.0 });
         params.set_language(Some(opts.lang.code()));
         params.set_no_context(true); // no carry-over between windows (avoids repetition loops)
         params.set_suppress_nst(true); // suppress non-speech tokens such as [MUSIC]
