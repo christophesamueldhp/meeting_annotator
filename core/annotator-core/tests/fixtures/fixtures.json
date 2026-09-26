@@ -1,0 +1,15 @@
+{
+ "source": "FLEURS id_id test split (CC-BY-4.0)",
+ "speaker_a": {
+  "id": "10030207972417551421",
+  "start": 1.0,
+  "end": 10.48,
+  "text": "Semua nomina, di samping kata Sie untuk Anda, selalu dimulai dengan huruf kapital, bahkan di tengah kalimat."
+ },
+ "speaker_b": {
+  "id": "10032905869247911591",
+  "start": 11.48,
+  "end": 20.96,
+  "text": "Ini sepertinya masuk akal, karena Bumi tidak terasa seperti bergerak, bukan begitu?"
+ }
+}
