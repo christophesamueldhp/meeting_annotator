@@ -76,7 +76,7 @@ Each module has one job. Everything except `commands.rs` is testable without a w
 | Module | Responsibility |
 |---|---|
 | `library.rs` | Meeting folders: create, list, load, save and delete. Atomic JSON writes. Applies speaker names. |
-| `recorder.rs` | `cpal` input stream → writer thread: downmix to mono, resample to 16 kHz (`annotator_core::audio::resample`), write 16-bit PCM WAV with `hound`, and flush every second. Emits mic level about 10×/s. Also provides `recover(path)`, which repairs the WAV header of a truncated recording. |
+| `recorder.rs` | `cpal` input stream → writer thread: downmix to mono, resample to 16 kHz with a new chunked `annotator_core::audio::StreamResampler` (its output equals the one-shot `resample`), write 16-bit PCM WAV with `hound`, and flush every second. Emits mic level about 10×/s. Also provides `recover(path)`, which repairs the WAV header of a truncated recording. |
 | `jobs.rs` | One worker thread with a FIFO queue of final-pass jobs. Loads the Whisper engine, diarizer and VAD once, on first use, and keeps them. Runs `pipeline::run` with a `CancelToken` per job, forwards `pipeline::Event`s, and saves the transcript. |
 | `setup.rs` | Lists the required models that are missing or unverified, and downloads them with progress through `ModelStore`. |
 | `export.rs` | Markdown and JSON via `Transcript::to_markdown` and `Transcript::to_json`, after applying speaker names. DOCX via `docx-rs`. |
@@ -108,20 +108,20 @@ meetings/1790446534123/
   "status": "ready",
   "error": null,
   "num_speakers": null,
-  "speaker_names": { "Speaker 1": "Budi" }
+  "speaker_names": { "spk0": "Budi" }
 }
 ```
 
 - The frontend formats `title` in the local time zone when creating a recording. An import uses the file name without its extension. `original_name` is set for imports.
 - `status` is one of `recording`, `recovered`, `queued`, `transcribing`, `ready`, `failed`, `cancelled`. `error` holds the message when `status` is `failed`.
-- `speaker_names` maps the pipeline's labels to display names. Renaming never changes `transcript.json`, so the original labels survive.
-- Moving a segment and editing its text change `transcript.json` directly. A new speaker gets the next free label (`Speaker N`).
+- `speaker_names` maps the pipeline's labels (`spk0`, `spk1`, …) to display names. A label without a name is shown as "Speaker N" (`spk0` → "Speaker 1"). Renaming never changes `transcript.json`, so the original labels survive.
+- Moving a segment and editing its text change `transcript.json` directly. A new speaker gets the next free label (`spkN`).
 - Every write goes to a temporary file in the same folder and is then renamed over the target, so a crash never leaves half-written JSON.
 - Deleting a meeting removes its whole folder, including derived data.
 
 ### 4.4 Core change: download progress
 
-`ModelStore` gains a progress callback, called with `(file, downloaded_bytes, total_bytes)` while it streams a file, including when a download resumes from its `.part` file. The existing `ensure` keeps its behaviour for the CLI. This closes the sub-project 1 follow-up "model download progress callback".
+`ModelStore` gains `ensure_with_progress`, which calls back with `(downloaded_bytes, total_bytes)` while it streams a file, including when a download resumes from its `.part` file. The existing `ensure` keeps its behaviour for the CLI, and `is_ready` checks a model without downloading it. This closes the sub-project 1 follow-up "model download progress callback".
 
 ### 4.5 Commands and events
 
@@ -129,12 +129,12 @@ Commands, called from the UI:
 
 | Command | Effect |
 |---|---|
-| `setup_status()` | Lists the missing required models with their sizes |
+| `setup_status()` | Lists the missing required models; sizes appear in the download progress |
 | `download_models()` | Downloads them. Emits `setup-progress`, then either `setup-done` or `setup-error` |
 | `list_meetings()` | All `meta.json`, newest first |
 | `get_meeting(id)` | Meta, transcript (if any) and the absolute audio path |
-| `start_recording(title, num_speakers)` | Creates the meeting and starts capture. Emits `recording-level` |
-| `stop_recording()` | Finalizes the WAV and queues the final pass |
+| `start_recording(title)` | Creates the meeting and starts capture. Emits `recording-level` |
+| `stop_recording(num_speakers)` | Finalizes the WAV and queues the final pass with the speaker count chosen while recording |
 | `import_audio(path)` | Copies the file into a new meeting and queues the final pass |
 | `transcribe(id, num_speakers)` | Re-queues the final pass. The UI confirms first when a transcript exists, because edits are replaced |
 | `cancel_job(id)` | Cancels a queued or running job and sets status `cancelled` |
@@ -143,7 +143,8 @@ Commands, called from the UI:
 | `move_segment(id, index, label)` | Assigns a segment to another speaker |
 | `edit_segment_text(id, index, text)` | Replaces a segment's text |
 | `delete_meeting(id)` | Deletes the meeting folder. The UI confirms first |
-| `export(id, format, path)` | Writes the export. The save path comes from the dialog plugin in the UI |
+| `export_meeting(id, format, path)` | Writes the export. The save path comes from the dialog plugin in the UI |
+| `open_mic_settings()` | Opens the microphone privacy pane in System Settings |
 
 Events, pushed to the UI:
 - `meeting-updated(meta)` on every status change
@@ -193,7 +194,7 @@ The rule is that recorded audio is never lost.
 | Pipeline error | Status `failed` with the error message; Transcribe again is offered |
 | Model missing or corrupt | The setup screen is shown again |
 | Export error | A toast shows the cause |
-| Window closed while recording | Recording stops and is saved before the app quits |
+| Window closed or app quit while recording | Recording stops and is saved before the app quits; on the next launch it shows as "Recovered", ready to transcribe |
 
 ## 6. Testing
 
