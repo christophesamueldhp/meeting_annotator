@@ -104,7 +104,7 @@ meetings/1790446534123/
 | `start_recording(title, mode)` | New `mode` argument |
 | `recording-level` | Payload gains `track: "mic" \| "system"` |
 | `live-draft` (new) | `{ track, start, end, text }` per finished utterance |
-| `live-draft-error` (new) | `{ message }`, emitted once per failure streak |
+| `live-draft-error` (new) | Error message string, emitted once per failure streak |
 | `recording-error` | Unchanged contract; now also raised by the system stream |
 
 ### 4.6 UI (`app/src/`)
