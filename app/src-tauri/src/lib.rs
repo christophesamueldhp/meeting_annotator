@@ -2,6 +2,7 @@ pub mod commands;
 pub mod export;
 pub mod jobs;
 pub mod library;
+pub mod live;
 pub mod recorder;
 pub mod setup;
 
