@@ -1,5 +1,6 @@
 pub mod export;
 pub mod library;
+pub mod recorder;
 
 pub fn run() {
     tauri::Builder::default()
