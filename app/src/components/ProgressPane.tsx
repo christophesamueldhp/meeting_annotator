@@ -1,0 +1,36 @@
+import type { JobProgress, Meta } from "../api";
+import { S } from "../strings";
+import { PaneHeader } from "./PaneHeader";
+
+interface Props {
+  meta: Meta;
+  progress: JobProgress | undefined;
+  onCancel: () => void;
+}
+
+export function ProgressPane({ meta, progress, onCancel }: Props) {
+  const queued = meta.status === "queued";
+  const clips = !queued && progress && progress.total > 0 ? progress : null;
+  return (
+    <div className="pane-body">
+      <PaneHeader meta={meta} />
+      <div className="progress">
+        {queued ? (
+          <p>{S.queued}</p>
+        ) : (
+          <div className="row">
+            <span>{S.stages[progress?.stage ?? "load"] ?? progress?.stage}</span>
+            {clips && <span className="muted">{S.clips(clips.done, clips.total)}</span>}
+          </div>
+        )}
+        <div className={clips ? "track" : "track indeterminate"}>
+          <div style={clips ? { width: `${(100 * clips.done) / clips.total}%` } : undefined} />
+        </div>
+        {!queued && <p className="muted">{S.keepWorking}</p>}
+        <button className="secondary" onClick={onCancel}>
+          {S.cancel}
+        </button>
+      </div>
+    </div>
+  );
+}
