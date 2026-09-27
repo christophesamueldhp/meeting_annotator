@@ -71,6 +71,7 @@ pub fn run() {
             commands::delete_meeting,
             commands::export_meeting,
             commands::open_mic_settings,
+            commands::open_system_audio_settings,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the app")
