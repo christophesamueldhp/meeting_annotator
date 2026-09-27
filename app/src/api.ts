@@ -12,6 +12,7 @@ export interface Meta {
   source: "recorded" | "imported";
   original_name: string | null;
   audio_file: string;
+  system_audio_file: string | null;
   status: Status;
   error: string | null;
   num_speakers: number | null;
@@ -66,8 +67,33 @@ export interface JobProgress {
 
 export type ExportFormat = "markdown" | "json" | "docx";
 
+export type RecordingMode = "in-person" | "online";
+export type Track = "mic" | "system";
+
+export interface RecordingStarted {
+  meta: Meta;
+  device: string;
+  system_device: string | null;
+  /** Whether live-draft events will arrive (OpenRouter engine only). */
+  live: boolean;
+}
+
+export interface Level {
+  track: Track;
+  rms: number;
+}
+
+export interface DraftLine {
+  track: Track;
+  start: number;
+  end: number;
+  text: string;
+}
+
 /** Error text `start_recording` returns when macOS blocks the microphone. */
 export const PERMISSION_DENIED = "microphone-permission-denied";
+/** Error text when macOS blocks system-audio recording. */
+export const SYSTEM_PERMISSION_DENIED = "system-audio-permission-denied";
 
 export function errorText(e: unknown): string {
   if (typeof e === "string") return e;
@@ -80,7 +106,8 @@ export const api = {
   downloadModels: () => invoke<void>("download_models"),
   listMeetings: () => invoke<Meta[]>("list_meetings"),
   getMeeting: (id: string) => invoke<MeetingDetail>("get_meeting", { id }),
-  startRecording: (title: string) => invoke<{ meta: Meta; device: string }>("start_recording", { title }),
+  startRecording: (title: string, mode: RecordingMode) =>
+    invoke<RecordingStarted>("start_recording", { title, mode }),
   stopRecording: (numSpeakers: number | null) => invoke<Meta | null>("stop_recording", { numSpeakers }),
   importAudio: (path: string) => invoke<Meta>("import_audio", { path }),
   transcribe: (id: string, numSpeakers: number | null) => invoke<Meta>("transcribe", { id, numSpeakers }),
@@ -96,6 +123,7 @@ export const api = {
   exportMeeting: (id: string, format: ExportFormat, path: string) =>
     invoke<void>("export_meeting", { id, format, path }),
   openMicSettings: () => invoke<void>("open_mic_settings"),
+  openSystemAudioSettings: () => invoke<void>("open_system_audio_settings"),
 };
 
 type Handler<T> = (value: T) => void;
@@ -104,7 +132,9 @@ type Handler<T> = (value: T) => void;
 export const events = {
   meetingUpdated: (cb: Handler<Meta>) => listen<Meta>("meeting-updated", (e) => cb(e.payload)),
   jobProgress: (cb: Handler<JobProgress>) => listen<JobProgress>("job-progress", (e) => cb(e.payload)),
-  recordingLevel: (cb: Handler<number>) => listen<number>("recording-level", (e) => cb(e.payload)),
+  recordingLevel: (cb: Handler<Level>) => listen<Level>("recording-level", (e) => cb(e.payload)),
+  liveDraft: (cb: Handler<DraftLine>) => listen<DraftLine>("live-draft", (e) => cb(e.payload)),
+  liveDraftError: (cb: Handler<string>) => listen<string>("live-draft-error", (e) => cb(e.payload)),
   recordingError: (cb: Handler<string>) => listen<string>("recording-error", (e) => cb(e.payload)),
   setupProgress: (cb: Handler<DownloadProgress>) =>
     listen<DownloadProgress>("setup-progress", (e) => cb(e.payload)),

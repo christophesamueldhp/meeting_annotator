@@ -28,6 +28,20 @@ export const S = {
   micBlockedTitle: "Microphone access is off",
   micBlockedBody: "Allow Meeting Annotator to use the microphone in System Settings, then press Record again.",
   openSettings: "Open System Settings",
+  recordingMode: "Recording mode",
+  inPerson: "In person",
+  online: "Online",
+  otherParticipants: "Other participants",
+  mic: "Mic",
+  system: "System",
+  owner: "Saya",
+  others: "Others",
+  draftCaption: "Draft — the final transcript is made after Stop.",
+  draftUnavailable: "Live draft unavailable. The recording continues.",
+  systemBlockedTitle: "System audio access is off",
+  systemBlockedBody:
+    "Allow Meeting Annotator to record system audio in System Settings, then press Record again. Or record only your microphone.",
+  micOnly: "Continue with mic only",
 
   queued: "Waiting for the previous transcription to finish.",
   stages: {
