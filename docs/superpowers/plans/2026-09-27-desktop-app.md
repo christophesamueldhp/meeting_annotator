@@ -605,7 +605,7 @@ fn main() {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Meeting Annotator",
   "version": "0.1.0",
-  "identifier": "com.meetingannotator.app",
+  "identifier": "com.meetingannotator.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "beforeBuildCommand": "npm run build",

@@ -1,5 +1,5 @@
 [workspace]
-members = ["core/annotator-core", "core/annotator-cli"]
+members = ["core/annotator-core", "core/annotator-cli", "app/src-tauri"]
 resolver = "3"
 
 [workspace.package]
