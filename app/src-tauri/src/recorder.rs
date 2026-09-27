@@ -28,12 +28,9 @@ impl WavSink {
             bits_per_sample: 16,
             sample_format: SampleFormat::Int,
         };
-        Ok(Self {
-            writer: WavWriter::create(path, spec)?,
-            resampler: StreamResampler::new(input_rate)?,
-            unflushed: 0,
-            written: 0,
-        })
+        let mut writer = WavWriter::create(path, spec)?;
+        writer.flush()?; // leaves a valid (empty) WAV header on disk right away
+        Ok(Self { writer, resampler: StreamResampler::new(input_rate)?, unflushed: 0, written: 0 })
     }
 
     /// Mono samples at the input rate.
@@ -44,7 +41,8 @@ impl WavSink {
         }
         self.written += pcm.len() as u64;
         self.unflushed += pcm.len();
-        // hound's flush also rewrites the header sizes, so a crash loses at most ~1 s
+        // flush rewrites the header sizes so the file stays readable; recover() restores
+        // anything written after the last flush
         if self.unflushed >= SAMPLE_RATE as usize {
             self.writer.flush()?;
             self.unflushed = 0;
@@ -154,6 +152,9 @@ impl Recorder {
         let (tx, rx) = mpsc::channel();
         let err_tx = tx.clone();
         let on_stream_error = move |e: cpal::Error| {
+            if e.kind() == cpal::ErrorKind::Xrun {
+                return; // CPU overload glitch; the recording should keep running
+            }
             let _ = err_tx.send(Msg::Error(format!("Microphone error: {e}")));
         };
         let stream = match config.sample_format() {
@@ -176,8 +177,9 @@ impl Recorder {
             other => bail!("Unsupported microphone sample format {other:?}"),
         }
         .map_err(mic_err)?;
-        let writer = thread::spawn(move || write_loop(rx, sink, channels, &on_level, &on_error));
         stream.play().map_err(mic_err)?;
+        // Spawned only after play() succeeds, so a failed play() doesn't leave an orphaned writer thread.
+        let writer = thread::spawn(move || write_loop(rx, sink, channels, &on_level, &on_error));
         Ok(Self { stream, writer, path: path.to_path_buf(), device: name })
     }
 
@@ -208,22 +210,34 @@ fn write_loop(
     on_error: &dyn Fn(String),
 ) -> Result<f64> {
     let mut last_level: Option<Instant> = None;
+    let mut sum_sq = 0.0f32;
+    let mut count = 0usize;
     let mut failed = false;
     for msg in rx {
         match msg {
             Msg::Audio(data) => {
-                let mono = downmix(&data, channels);
-                if last_level.is_none_or(|t| t.elapsed() >= LEVEL_INTERVAL) {
-                    on_level(rms(&mono));
-                    last_level = Some(Instant::now());
+                if failed {
+                    continue; // drain the channel but stop touching the sink and the level meter
                 }
-                if !failed && let Err(e) = sink.write(&mono) {
+                let mono = downmix(&data, channels);
+                sum_sq += mono.iter().map(|s| s * s).sum::<f32>();
+                count += mono.len();
+                if last_level.is_none_or(|t| t.elapsed() >= LEVEL_INTERVAL) {
+                    on_level((sum_sq / count.max(1) as f32).sqrt());
+                    last_level = Some(Instant::now());
+                    sum_sq = 0.0;
+                    count = 0;
+                }
+                if let Err(e) = sink.write(&mono) {
                     failed = true;
                     on_error(format!("Recording stopped: could not write audio ({e})"));
                 }
             }
             Msg::Error(e) => on_error(e),
         }
+    }
+    if failed {
+        bail!("audio write failed");
     }
     sink.finish()
 }
@@ -281,6 +295,15 @@ mod tests {
         sink.write(&sine(16_000, 1.2, 1)).unwrap();
         assert!(samples(&path) >= 16_000, "readable before finish: {}", samples(&path));
         sink.finish().unwrap();
+    }
+
+    #[test]
+    fn create_leaves_a_valid_header_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        let sink = WavSink::create(&path, 16_000).unwrap();
+        std::mem::forget(sink); // simulates a crash right after create, before any write
+        assert_eq!(recover(&path).unwrap(), 0.0);
     }
 
     #[test]
