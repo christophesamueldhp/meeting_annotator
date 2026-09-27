@@ -5,6 +5,7 @@ pub mod library;
 pub mod recorder;
 pub mod setup;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use annotator_core::models::ModelStore;
@@ -38,6 +39,7 @@ pub fn run() {
                 library,
                 store,
                 recording: Mutex::new(None),
+                downloading: AtomicBool::new(false),
             });
             Ok(())
         })

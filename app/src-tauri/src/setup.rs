@@ -8,7 +8,7 @@ use annotator_core::config;
 use annotator_core::diarize::SherpaDiarizer;
 use annotator_core::models::{ModelFile, ModelStore};
 use annotator_core::vad::SileroVad;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::Serialize;
 
 use crate::jobs::LoadedEngines;
@@ -76,6 +76,9 @@ pub fn download_missing(store: &ModelStore, on_progress: &dyn Fn(DownloadProgres
 
 /// The final-pass engines with the default models (the same wiring as the CLI).
 pub fn load_engines(store: &ModelStore) -> Result<LoadedEngines> {
+    if !missing(store).is_empty() {
+        bail!("Speech models are missing. Quit and reopen the app to download them.");
+    }
     let key = config::default_final_model();
     let threads = config::default_threads();
     Ok(LoadedEngines {
@@ -119,5 +122,19 @@ mod tests {
         let store = ModelStore::new(dir.path()).unwrap();
         assert!(missing(&store).iter().all(|m| m.key != "silero-vad"));
         assert_eq!(missing(&store).len(), 3);
+    }
+
+    #[test]
+    fn load_engines_errors_without_downloading_when_models_are_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path()).unwrap();
+        let err = match load_engines(&store) {
+            Err(e) => e,
+            Ok(_) => panic!("expected an error"),
+        };
+        assert_eq!(
+            err.to_string(),
+            "Speech models are missing. Quit and reopen the app to download them."
+        );
     }
 }

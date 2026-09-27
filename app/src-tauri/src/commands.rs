@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
 
@@ -19,6 +20,7 @@ use crate::setup::{self, MissingModel};
 pub const MEETING_UPDATED: &str = "meeting-updated";
 pub const JOB_PROGRESS: &str = "job-progress";
 pub const RECORDING_LEVEL: &str = "recording-level";
+/// The UI must call `stop_recording` on receiving this event; the backend only reports.
 pub const RECORDING_ERROR: &str = "recording-error";
 pub const SETUP_PROGRESS: &str = "setup-progress";
 pub const SETUP_DONE: &str = "setup-done";
@@ -32,6 +34,7 @@ pub struct AppState {
     pub store: ModelStore,
     pub jobs: Jobs,
     pub recording: Mutex<Option<(String, Recorder)>>,
+    pub downloading: AtomicBool,
 }
 
 type Res<T> = Result<T, String>;
@@ -78,7 +81,10 @@ pub fn setup_status(state: State<AppState>) -> Vec<MissingModel> {
 }
 
 #[tauri::command]
-pub fn download_models(app: AppHandle) {
+pub fn download_models(app: AppHandle, state: State<AppState>) {
+    if state.downloading.swap(true, Ordering::SeqCst) {
+        return;
+    }
     thread::spawn(move || {
         let result = ModelStore::new(ModelStore::default_dir())
             .map_err(anyhow::Error::from)
@@ -91,6 +97,7 @@ pub fn download_models(app: AppHandle) {
             Ok(()) => app.emit(SETUP_DONE, ()),
             Err(e) => app.emit(SETUP_ERROR, err(e)),
         };
+        app.state::<AppState>().downloading.store(false, Ordering::SeqCst);
     });
 }
 
@@ -149,8 +156,23 @@ pub fn stop(app: &AppHandle, state: &AppState, num_speakers: Option<usize>) -> a
     set_title(app, TITLE);
     let meta = match recorder.stop() {
         Ok(duration) => {
-            state.library.update(&id, |m| m.duration_s = duration)?;
-            state.jobs.enqueue(&id, num_speakers)?
+            let result = state
+                .library
+                .update(&id, |m| m.duration_s = duration)
+                .and_then(|_| state.jobs.enqueue(&id, num_speakers));
+            match result {
+                Ok(meta) => meta,
+                Err(e) => {
+                    // Best-effort: don't leave the meeting stuck showing REC.
+                    if let Ok(m) = state.library.update(&id, |m| {
+                        m.status = Status::Recovered;
+                        m.duration_s = duration;
+                    }) {
+                        let _ = app.emit(MEETING_UPDATED, &m);
+                    }
+                    return Err(e);
+                }
+            }
         }
         Err(e) => state.library.update(&id, |m| {
             m.status = Status::Failed;
@@ -265,9 +287,13 @@ pub fn export_meeting(state: State<AppState>, id: String, format: Format, path: 
 
 #[tauri::command]
 pub fn open_mic_settings() -> Res<()> {
-    std::process::Command::new("open")
+    let status = std::process::Command::new("open")
         .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("open exited with {status}"))
+    }
 }
