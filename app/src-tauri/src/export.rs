@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::path::Path;
 
 use annotator_core::transcript::{Transcript, format_timestamp};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use docx_rs::{Docx, Paragraph, Run};
 use serde::Deserialize;
 
@@ -21,8 +21,9 @@ pub enum Format {
 pub fn export(meta: &Meta, t: &Transcript, format: Format, path: &Path) -> Result<()> {
     let t = named(meta, t);
     match format {
-        Format::Markdown => fs::write(path, format!("# {}\n\n{}", meta.title, t.to_markdown()))?,
-        Format::Json => fs::write(path, t.to_json())?,
+        Format::Markdown => fs::write(path, format!("# {}\n\n{}", meta.title, t.to_markdown()))
+            .with_context(|| format!("write {}", path.display()))?,
+        Format::Json => fs::write(path, t.to_json()).with_context(|| format!("write {}", path.display()))?,
         Format::Docx => docx(&meta.title, &t)
             .build()
             .pack(File::create(path)?)

@@ -1,9 +1,11 @@
 //! Meeting folders on disk: `meta.json`, the audio file and `transcript.json`.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use annotator_core::transcript::Transcript;
@@ -57,11 +59,13 @@ pub struct Speaker {
 #[derive(Clone)]
 pub struct Library {
     root: PathBuf,
+    /// Serializes reads-modify-writes across all clones (background job + Tauri commands).
+    lock: Arc<Mutex<()>>,
 }
 
 impl Library {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self { root: root.into(), lock: Arc::new(Mutex::new(())) }
     }
 
     /// `<data dir>/meeting-annotator/meetings`, next to the models directory.
@@ -142,17 +146,27 @@ impl Library {
     pub fn load(&self, id: &str) -> Result<Meta> {
         let path = self.dir(id)?.join(META);
         let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
+        let meta: Meta = serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        if Path::new(&meta.audio_file).file_name() != Some(OsStr::new(&meta.audio_file)) {
+            bail!("invalid audio_file {:?} in {}", meta.audio_file, path.display());
+        }
+        Ok(meta)
     }
 
     pub fn save(&self, meta: &Meta) -> Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        self.save_locked(meta)
+    }
+
+    fn save_locked(&self, meta: &Meta) -> Result<()> {
         write_atomic(&self.dir(&meta.id)?.join(META), serde_json::to_string_pretty(meta)?.as_bytes())
     }
 
     pub fn update(&self, id: &str, f: impl FnOnce(&mut Meta)) -> Result<Meta> {
+        let _guard = self.lock.lock().unwrap();
         let mut meta = self.load(id)?;
         f(&mut meta);
-        self.save(&meta)?;
+        self.save_locked(&meta)?;
         Ok(meta)
     }
 
@@ -161,16 +175,22 @@ impl Library {
         if !path.exists() {
             return Ok(None);
         }
-        let text = fs::read_to_string(&path)?;
+        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         Ok(Some(serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?))
     }
 
     pub fn save_transcript(&self, id: &str, t: &Transcript) -> Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        self.save_transcript_locked(id, t)
+    }
+
+    fn save_transcript_locked(&self, id: &str, t: &Transcript) -> Result<()> {
         write_atomic(&self.dir(id)?.join(TRANSCRIPT), t.to_json().as_bytes())
     }
 
     /// Removes the meeting folder with its audio and all derived data.
     pub fn delete(&self, id: &str) -> Result<()> {
+        let _guard = self.lock.lock().unwrap();
         fs::remove_dir_all(self.dir(id)?)?;
         Ok(())
     }
@@ -191,7 +211,7 @@ impl Library {
     /// (or `failed` if the audio can't be repaired); interrupted jobs become `failed`.
     pub fn recover_after_crash(&self, repair_wav: impl Fn(&Path) -> Result<f64>) -> Result<()> {
         for meta in self.list()? {
-            match meta.status {
+            let result = match meta.status {
                 Status::Recording => {
                     let repaired = repair_wav(&self.audio_path(&meta));
                     self.update(&meta.id, |m| match repaired {
@@ -203,15 +223,16 @@ impl Library {
                             m.status = Status::Failed;
                             m.error = Some(format!("Recording could not be recovered: {e}"));
                         }
-                    })?;
+                    })
                 }
-                Status::Queued | Status::Transcribing => {
-                    self.update(&meta.id, |m| {
-                        m.status = Status::Failed;
-                        m.error = Some("Interrupted".into());
-                    })?;
-                }
-                _ => {}
+                Status::Queued | Status::Transcribing => self.update(&meta.id, |m| {
+                    m.status = Status::Failed;
+                    m.error = Some("Interrupted".into());
+                }),
+                _ => continue,
+            };
+            if let Err(e) = result {
+                eprintln!("recover_after_crash: failed to update meeting {}: {e:#}", meta.id);
             }
         }
         Ok(())
@@ -222,9 +243,10 @@ impl Library {
         id: &str,
         edit: impl FnOnce(&mut Transcript) -> Result<()>,
     ) -> Result<Transcript> {
+        let _guard = self.lock.lock().unwrap();
         let mut t = self.load_transcript(id)?.context("this meeting has no transcript yet")?;
         edit(&mut t)?;
-        self.save_transcript(id, &t)?;
+        self.save_transcript_locked(id, &t)?;
         Ok(t)
     }
 }
@@ -442,5 +464,40 @@ pub(crate) mod tests {
         let (_d, lib) = lib();
         let m = lib.create("T", Source::Recorded, "wav", None, Status::Failed).unwrap();
         assert!(lib.edit_transcript(&m.id, |t| set_text(t, 0, "x")).is_err());
+    }
+
+    #[test]
+    fn concurrent_updates_do_not_lose_writes() {
+        let (_d, lib) = lib();
+        let m = lib.create("T", Source::Recorded, "wav", None, Status::Ready).unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let lib = &lib;
+                let id = m.id.clone();
+                scope.spawn(move || {
+                    for i in 0..25 {
+                        let label = format!("t{t}-{i}");
+                        lib.update(&id, |m| {
+                            m.speaker_names.insert(label.clone(), label.clone());
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let m = lib.load(&m.id).unwrap();
+        assert_eq!(m.speaker_names.len(), 200, "some concurrent updates were lost");
+    }
+
+    #[test]
+    fn load_rejects_audio_file_outside_the_meeting_folder() {
+        let (_d, lib) = lib();
+        std::fs::create_dir_all(lib.root().join("1")).unwrap();
+        std::fs::write(
+            lib.root().join("1").join("meta.json"),
+            r#"{"version":1,"id":"1","title":"T","created_at":0,"duration_s":0.0,"source":"recorded","original_name":null,"audio_file":"../x.wav","status":"ready","error":null,"num_speakers":null,"speaker_names":{}}"#,
+        )
+        .unwrap();
+        assert!(lib.load("1").is_err());
     }
 }
