@@ -181,6 +181,10 @@ impl Library {
         Ok(meta)
     }
 
+    pub fn has_transcript(&self, id: &str) -> bool {
+        self.dir(id).is_ok_and(|d| d.join(TRANSCRIPT).exists())
+    }
+
     pub fn load_transcript(&self, id: &str) -> Result<Option<Transcript>> {
         let path = self.dir(id)?.join(TRANSCRIPT);
         if !path.exists() {
@@ -221,7 +225,8 @@ impl Library {
     }
 
     /// Repairs state left by a crash: unfinished recordings become `recovered`
-    /// (or `failed` if the audio can't be repaired); interrupted jobs become `failed`.
+    /// (or `failed` if the audio can't be repaired); interrupted jobs become `failed`,
+    /// or `ready` if a transcript from an earlier run already exists.
     pub fn recover_after_crash(&self, repair_wav: impl Fn(&Path) -> Result<f64>) -> Result<()> {
         for meta in self.list()? {
             let result = match meta.status {
@@ -238,10 +243,18 @@ impl Library {
                         }
                     })
                 }
-                Status::Queued | Status::Transcribing => self.update(&meta.id, |m| {
-                    m.status = Status::Failed;
-                    m.error = Some("Interrupted".into());
-                }),
+                Status::Queued | Status::Transcribing => {
+                    let has_transcript = self.has_transcript(&meta.id);
+                    self.update(&meta.id, |m| {
+                        if has_transcript {
+                            m.status = Status::Ready;
+                            m.error = Some("Interrupted; showing the previous transcript.".into());
+                        } else {
+                            m.status = Status::Failed;
+                            m.error = Some("Interrupted".into());
+                        }
+                    })
+                }
                 _ => continue,
             };
             if let Err(e) = result {
@@ -270,8 +283,15 @@ impl Library {
 }
 
 /// Assigns a segment to `label`, or to a new speaker when `label` is `None`.
-pub fn move_segment(t: &mut Transcript, index: usize, label: Option<&str>) -> Result<()> {
-    let label = label.map_or_else(|| next_label(t), str::to_string);
+/// `speaker_names` is consulted too, so a new speaker never reuses a label that
+/// still carries a custom name from an earlier, now-orphaned assignment.
+pub fn move_segment(
+    t: &mut Transcript,
+    index: usize,
+    label: Option<&str>,
+    speaker_names: &BTreeMap<String, String>,
+) -> Result<()> {
+    let label = label.map_or_else(|| next_label(t, speaker_names), str::to_string);
     let seg = t.segments.get_mut(index).context("segment not found")?;
     seg.speaker = label;
     Ok(())
@@ -283,11 +303,13 @@ pub fn set_text(t: &mut Transcript, index: usize, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn next_label(t: &Transcript) -> String {
+fn next_label(t: &Transcript, speaker_names: &BTreeMap<String, String>) -> String {
     let max = t
         .segments
         .iter()
-        .filter_map(|s| s.speaker.strip_prefix("spk")?.parse::<usize>().ok())
+        .map(|s| s.speaker.as_str())
+        .chain(speaker_names.keys().map(String::as_str))
+        .filter_map(|s| s.strip_prefix("spk")?.parse::<usize>().ok())
         .max();
     format!("spk{}", max.map_or(0, |n| n + 1))
 }
@@ -508,6 +530,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn crash_recovery_keeps_an_existing_transcript_as_ready() {
+        let (_d, lib) = lib();
+        let job = lib
+            .create("J", Source::Recorded, "wav", None, Status::Transcribing)
+            .unwrap();
+        lib.save_transcript(&job.id, &transcript(&["spk0"]))
+            .unwrap();
+        lib.recover_after_crash(|_| Ok(0.0)).unwrap();
+        let m = lib.load(&job.id).unwrap();
+        assert_eq!(m.status, Status::Ready);
+        assert_eq!(
+            m.error.as_deref(),
+            Some("Interrupted; showing the previous transcript.")
+        );
+    }
+
+    #[test]
     fn move_segment_and_edit_text_persist() {
         let (_d, lib) = lib();
         let m = lib
@@ -515,8 +554,10 @@ pub(crate) mod tests {
             .unwrap();
         lib.save_transcript(&m.id, &transcript(&["spk0", "spk1", "spk0"]))
             .unwrap();
-        lib.edit_transcript(&m.id, |t| move_segment(t, 1, Some("spk0")))
-            .unwrap();
+        lib.edit_transcript(&m.id, |t| {
+            move_segment(t, 1, Some("spk0"), &BTreeMap::new())
+        })
+        .unwrap();
         let t = lib
             .edit_transcript(&m.id, |t| set_text(t, 2, "  diperbaiki "))
             .unwrap();
@@ -528,10 +569,21 @@ pub(crate) mod tests {
     #[test]
     fn move_to_new_speaker_uses_next_free_label() {
         let mut t = transcript(&["spk0", "spk3", "Saya"]);
-        move_segment(&mut t, 0, None).unwrap();
+        move_segment(&mut t, 0, None, &BTreeMap::new()).unwrap();
         assert_eq!(t.segments[0].speaker, "spk4");
-        assert!(move_segment(&mut t, 9, Some("spk0")).is_err());
+        assert!(move_segment(&mut t, 9, Some("spk0"), &BTreeMap::new()).is_err());
         assert!(set_text(&mut t, 9, "x").is_err());
+    }
+
+    #[test]
+    fn move_to_new_speaker_skips_labels_with_a_custom_name() {
+        // spk3 has no segments left but still carries a custom name from an earlier move;
+        // a new speaker must not reuse it even though it's higher than any current label.
+        let mut t = transcript(&["spk0", "spk1"]);
+        let mut names = BTreeMap::new();
+        names.insert("spk3".to_string(), "Charlie".to_string());
+        move_segment(&mut t, 0, None, &names).unwrap();
+        assert_eq!(t.segments[0].speaker, "spk4");
     }
 
     #[test]

@@ -225,8 +225,8 @@ pub fn stop_recording(
     stop(&app, &state, num_speakers).map_err(err)
 }
 
-#[tauri::command]
-pub fn import_audio(state: State<AppState>, path: String) -> Res<Meta> {
+#[tauri::command(async)]
+pub fn import_audio(state: State<'_, AppState>, path: String) -> Res<Meta> {
     let src = Path::new(&path);
     let ext = src
         .extension()
@@ -291,9 +291,12 @@ pub fn move_segment(
     index: usize,
     label: Option<String>,
 ) -> Res<MeetingDetail> {
+    let meta = state.library.load(&id).map_err(err)?;
     state
         .library
-        .edit_transcript(&id, |t| library::move_segment(t, index, label.as_deref()))
+        .edit_transcript(&id, |t| {
+            library::move_segment(t, index, label.as_deref(), &meta.speaker_names)
+        })
         .map_err(err)?;
     detail(&state.library, &id).map_err(err)
 }
@@ -323,8 +326,13 @@ pub fn delete_meeting(state: State<AppState>, id: String) -> Res<()> {
     state.library.delete(&id).map_err(err)
 }
 
-#[tauri::command]
-pub fn export_meeting(state: State<AppState>, id: String, format: Format, path: String) -> Res<()> {
+#[tauri::command(async)]
+pub fn export_meeting(
+    state: State<'_, AppState>,
+    id: String,
+    format: Format,
+    path: String,
+) -> Res<()> {
     let meta = state.library.load(&id).map_err(err)?;
     let transcript = state
         .library

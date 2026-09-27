@@ -30,6 +30,7 @@ interface Recording {
   id: string;
   device: string;
   startedAt: number;
+  speakers: number | null;
 }
 
 function Main() {
@@ -52,15 +53,16 @@ function Main() {
   });
   useEvent(events.jobProgress, (p) => setProgress((all) => ({ ...all, [p.id]: p })));
   useEvent(events.recordingError, (message) => {
-    setToast(message);
-    void stopRecording(null);
+    if (message === PERMISSION_DENIED) setMicBlocked(true);
+    else setToast(message);
+    void stopRecording(recording?.speakers ?? null);
   });
 
   async function startRecording() {
     setMicBlocked(false);
     try {
       const started = await api.startRecording(meetingTitle(new Date()));
-      setRecording({ id: started.meta.id, device: started.device, startedAt: Date.now() });
+      setRecording({ id: started.meta.id, device: started.device, startedAt: Date.now(), speakers: null });
       setSelected(started.meta.id);
     } catch (e) {
       if (errorText(e) === PERMISSION_DENIED) setMicBlocked(true);
@@ -114,7 +116,15 @@ function Main() {
   } else if (!meta) {
     pane = <p className="empty muted">{S.empty}</p>;
   } else if (recording?.id === meta.id) {
-    pane = <RecordingPane device={recording.device} startedAt={recording.startedAt} onStop={stopRecording} />;
+    pane = (
+      <RecordingPane
+        device={recording.device}
+        startedAt={recording.startedAt}
+        speakers={recording.speakers}
+        onSpeakersChange={(n) => setRecording((r) => r && { ...r, speakers: n })}
+        onStop={stopRecording}
+      />
+    );
   } else if (meta.status === "recording") {
     pane = <RecordingElsewhere key={meta.id} meta={meta} onStop={() => stopRecording(null)} />;
   } else if (meta.status === "queued" || meta.status === "transcribing") {

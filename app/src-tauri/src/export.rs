@@ -26,10 +26,13 @@ pub fn export(meta: &Meta, t: &Transcript, format: Format, path: &Path) -> Resul
         Format::Json => {
             fs::write(path, t.to_json()).with_context(|| format!("write {}", path.display()))?
         }
-        Format::Docx => docx(&meta.title, &t)
-            .build()
-            .pack(File::create(path)?)
-            .map_err(|e| anyhow!("write {}: {e}", path.display()))?,
+        Format::Docx => {
+            let file = File::create(path).with_context(|| format!("write {}", path.display()))?;
+            docx(&meta.title, &t)
+                .build()
+                .pack(file)
+                .map_err(|e| anyhow!("write {}: {e}", path.display()))?
+        }
     }
     Ok(())
 }
@@ -103,6 +106,18 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let names: Vec<_> = back.segments.iter().map(|s| s.speaker.as_str()).collect();
         assert_eq!(names, ["Budi", "Budi", "Speaker 2"]);
+    }
+
+    #[test]
+    fn docx_write_error_has_path_context() {
+        let (dir, m, t) = setup();
+        let path = dir.path().join("missing-dir").join("out.docx");
+        let err = export(&m, &t, Format::Docx, &path).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("write {}", path.display())),
+            "{err}"
+        );
     }
 
     #[test]

@@ -96,6 +96,7 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
           </Menu>
         </div>
       </header>
+      {meta.error && <p className="muted">{meta.error}</p>}
 
       <SpeakerChips speakers={detail.speakers} onRename={(label, name) => update(api.renameSpeaker(id, label, name))} />
       <audio ref={audio} className="player" controls src={convertFileSrc(detail.audio_path)} />

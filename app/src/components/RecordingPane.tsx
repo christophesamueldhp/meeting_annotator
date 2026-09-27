@@ -9,13 +9,14 @@ import { SpeakersSelect } from "./SpeakersSelect";
 interface Props {
   device: string;
   startedAt: number;
+  speakers: number | null;
+  onSpeakersChange: (n: number | null) => void;
   onStop: (numSpeakers: number | null) => void;
 }
 
-export function RecordingPane({ device, startedAt, onStop }: Props) {
+export function RecordingPane({ device, startedAt, speakers, onSpeakersChange, onStop }: Props) {
   const [now, setNow] = useState(Date.now());
   const [level, setLevel] = useState(0);
-  const [speakers, setSpeakers] = useState<number | null>(null);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 500);
     return () => clearInterval(timer);
@@ -29,7 +30,7 @@ export function RecordingPane({ device, startedAt, onStop }: Props) {
         <div style={{ width: `${Math.min(1, level * 4) * 100}%` }} />
       </div>
       <p className="muted">{device}</p>
-      <SpeakersSelect value={speakers} onChange={setSpeakers} />
+      <SpeakersSelect value={speakers} onChange={onSpeakersChange} />
       <button className="record" onClick={() => onStop(speakers)}>
         {S.stop}
       </button>

@@ -113,7 +113,16 @@ impl Jobs {
             if !shared.pending.remove(id) {
                 return Ok(());
             }
-            self.library.update(id, |m| m.status = Status::Cancelled)?
+            let has_transcript = self.library.has_transcript(id);
+            self.library.update(id, |m| {
+                if has_transcript {
+                    m.status = Status::Ready;
+                    m.error =
+                        Some("Transcription cancelled; showing the previous transcript.".into());
+                } else {
+                    m.status = Status::Cancelled;
+                }
+            })?
         };
         (self.notify)(JobEvent::Updated { meta });
         Ok(())
@@ -173,11 +182,22 @@ impl Worker {
         // Held across the write so `is_busy` never reports idle before the final status lands.
         let updated = {
             let mut shared = self.shared.lock().unwrap();
+            // A re-run's cancel/failure must not hide a transcript from an earlier successful run.
+            let has_transcript = self.library.has_transcript(id);
             let updated = self.library.update(id, |m| match &result {
                 Ok(duration) => {
                     m.status = Status::Ready;
                     m.duration_s = *duration;
                     m.error = None;
+                    m.speaker_names.clear();
+                }
+                Err(e) if has_transcript => {
+                    m.status = Status::Ready;
+                    m.error = Some(if token.is_cancelled() {
+                        "Transcription cancelled; showing the previous transcript.".into()
+                    } else {
+                        format!("{e:#}")
+                    });
                 }
                 Err(_) if token.is_cancelled() => m.status = Status::Cancelled,
                 Err(e) => {
@@ -555,6 +575,92 @@ mod tests {
         s.jobs.enqueue(&m.id, None).unwrap();
         let failed = wait_for(&s.lib, &m.id, Status::Failed);
         assert!(failed.error.unwrap().contains("boom"));
+    }
+
+    #[test]
+    fn failed_rerun_keeps_the_existing_transcript() {
+        let s = setup(None, true, false);
+        let m = meeting(&s.lib);
+        s.lib
+            .save_transcript(&m.id, &crate::library::tests::transcript(&["spk0"]))
+            .unwrap();
+        s.jobs.enqueue(&m.id, None).unwrap();
+        let done = wait_for(&s.lib, &m.id, Status::Ready);
+        assert!(
+            done.error.as_deref().is_some_and(|e| e.contains("boom")),
+            "{:?}",
+            done.error
+        );
+    }
+
+    #[test]
+    fn cancelled_rerun_keeps_the_existing_transcript() {
+        let (tx, rx) = mpsc::channel();
+        let s = setup(Some(rx), false, false);
+        let m = meeting(&s.lib);
+        s.jobs.enqueue(&m.id, None).unwrap();
+        wait_for(&s.lib, &m.id, Status::Transcribing);
+        tx.send(()).unwrap();
+        wait_for(&s.lib, &m.id, Status::Ready);
+        s.lib.rename_speaker(&m.id, "spk0", "Budi").unwrap();
+        let original = s.lib.load_transcript(&m.id).unwrap().unwrap();
+
+        s.jobs.enqueue(&m.id, None).unwrap();
+        wait_for(&s.lib, &m.id, Status::Transcribing);
+        s.jobs.cancel(&m.id).unwrap();
+        tx.send(()).unwrap();
+        let done = wait_for(&s.lib, &m.id, Status::Ready);
+        assert_eq!(
+            done.error.as_deref(),
+            Some("Transcription cancelled; showing the previous transcript.")
+        );
+        assert_eq!(
+            done.speaker_names.get("spk0").map(String::as_str),
+            Some("Budi")
+        );
+        assert_eq!(s.lib.load_transcript(&m.id).unwrap().unwrap(), original);
+    }
+
+    #[test]
+    fn cancel_queued_rerun_keeps_the_existing_transcript() {
+        let (tx, rx) = mpsc::channel();
+        let s = setup(Some(rx), false, false);
+        let busy = meeting(&s.lib);
+        let m = meeting(&s.lib);
+        // Finish `m` once so it already has a transcript.
+        s.jobs.enqueue(&m.id, None).unwrap();
+        wait_for(&s.lib, &m.id, Status::Transcribing);
+        tx.send(()).unwrap();
+        wait_for(&s.lib, &m.id, Status::Ready);
+
+        // Occupy the worker with `busy`, then queue `m` again behind it and cancel it before it runs.
+        s.jobs.enqueue(&busy.id, None).unwrap();
+        wait_for(&s.lib, &busy.id, Status::Transcribing);
+        s.jobs.enqueue(&m.id, None).unwrap();
+        s.jobs.cancel(&m.id).unwrap();
+        let done = s.lib.load(&m.id).unwrap();
+        assert_eq!(done.status, Status::Ready);
+        assert_eq!(
+            done.error.as_deref(),
+            Some("Transcription cancelled; showing the previous transcript.")
+        );
+        tx.send(()).unwrap();
+        wait_for(&s.lib, &busy.id, Status::Ready);
+    }
+
+    #[test]
+    fn a_successful_rerun_clears_custom_speaker_names() {
+        let s = setup(None, false, false);
+        let m = meeting(&s.lib);
+        s.jobs.enqueue(&m.id, None).unwrap();
+        wait_for(&s.lib, &m.id, Status::Ready);
+        s.lib.rename_speaker(&m.id, "spk0", "Budi").unwrap();
+        assert!(!s.lib.load(&m.id).unwrap().speaker_names.is_empty());
+
+        s.jobs.enqueue(&m.id, None).unwrap();
+        let done = wait_for(&s.lib, &m.id, Status::Ready);
+        assert!(done.speaker_names.is_empty());
+        assert!(done.error.is_none());
     }
 
     #[test]
