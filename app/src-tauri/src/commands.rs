@@ -100,7 +100,7 @@ fn detail(lib: &Library, id: &str) -> anyhow::Result<MeetingDetail> {
         .as_ref()
         .map(|t| library::speakers(&meta, t))
         .unwrap_or_default();
-    let audio_path = lib.audio_path(&meta).to_string_lossy().into_owned();
+    let audio_path = lib.playback_path(&meta).to_string_lossy().into_owned();
     Ok(MeetingDetail {
         meta,
         transcript,

@@ -14,7 +14,7 @@ use annotator_core::vad::VoiceDetector;
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 
-use crate::library::{Library, Meta, Status};
+use crate::library::{Library, Meta, PLAYBACK, Status};
 
 pub struct LoadedEngines {
     pub asr: Box<dyn AsrEngine>,
@@ -257,6 +257,13 @@ impl Worker {
             &on_event,
         )?;
         self.library.save_transcript(id, &transcript)?;
+        if let Some(system) = self.library.system_audio_path(&meta) {
+            let main = self.library.audio_path(&meta);
+            let playback = main.with_file_name(PLAYBACK);
+            if let Err(e) = crate::recorder::mix(&main, &system, &playback) {
+                eprintln!("meeting {id}: playback mix failed: {e:#}");
+            }
+        }
         Ok(transcript.audio.duration_s)
     }
 }
@@ -701,5 +708,9 @@ mod tests {
         labels.sort();
         assert_eq!(labels, vec!["Saya", "spk0"]);
         assert_eq!(t.audio.inputs.len(), 2);
+        let m = s.lib.load(&m.id).unwrap();
+        let playback = s.lib.playback_path(&m);
+        assert!(playback.ends_with("playback.wav"));
+        assert!(playback.exists());
     }
 }

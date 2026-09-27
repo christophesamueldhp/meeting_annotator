@@ -16,6 +16,8 @@ const META: &str = "meta.json";
 const TRANSCRIPT: &str = "transcript.json";
 /// File name of the system-audio track of an online meeting.
 pub const SYSTEM_AUDIO: &str = "system.wav";
+/// File name of the mixed mic+system track played back for online meetings.
+pub const PLAYBACK: &str = "playback.wav";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,6 +98,16 @@ impl Library {
         meta.system_audio_file
             .as_ref()
             .map(|f| self.root.join(&meta.id).join(f))
+    }
+
+    /// The mixed mic+system track for an online meeting, once it exists; else the mic-only audio.
+    pub fn playback_path(&self, meta: &Meta) -> PathBuf {
+        let playback = self.root.join(&meta.id).join(PLAYBACK);
+        if meta.system_audio_file.is_some() && playback.exists() {
+            playback
+        } else {
+            self.audio_path(meta)
+        }
     }
 
     /// Meeting ids are creation times in milliseconds, so only digits are valid.
@@ -657,6 +669,28 @@ pub(crate) mod tests {
     }
 
     const OLD_META: &str = r#"{"version":1,"id":"1","title":"T","created_at":0,"duration_s":0.0,"source":"recorded","original_name":null,"audio_file":"audio.wav","status":"ready","error":null,"num_speakers":null,"speaker_names":{}}"#;
+
+    #[test]
+    fn playback_path_falls_back_to_audio_path_until_playback_wav_exists() {
+        let (_d, lib) = lib();
+        let in_person = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        assert_eq!(lib.playback_path(&in_person), lib.audio_path(&in_person));
+
+        let online = lib
+            .update(&in_person.id, |m| {
+                m.system_audio_file = Some(SYSTEM_AUDIO.into())
+            })
+            .unwrap();
+        assert_eq!(lib.playback_path(&online), lib.audio_path(&online));
+
+        std::fs::write(lib.root().join(&online.id).join(PLAYBACK), b"").unwrap();
+        assert_eq!(
+            lib.playback_path(&online),
+            lib.root().join(&online.id).join(PLAYBACK)
+        );
+    }
 
     #[test]
     fn meta_without_system_audio_file_loads() {

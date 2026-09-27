@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::thread;
+use std::time::Duration;
 
 use annotator_core::asr::AsrOptions;
 use annotator_core::asr::openrouter::{ALLOWED_MODELS, OpenRouterEngine};
@@ -72,12 +73,16 @@ pub fn spawn(
     emit: impl Fn(LiveMsg) + Send + 'static,
 ) {
     thread::spawn(move || {
-        let engines = OpenRouterEngine::new(ALLOWED_MODELS[0], &api_key).and_then(|asr| {
-            Ok((
-                asr,
-                SileroStream::new(&vad_model, MIN_SILENCE_S, MAX_SPEECH_S)?,
-            ))
-        });
+        // The final pass's retry backoff would delay "Live draft unavailable" and recovery
+        // far too long for a live draft; fail and retry immediately instead.
+        let engines = OpenRouterEngine::new(ALLOWED_MODELS[0], &api_key)
+            .map(|e| e.with_backoff(Duration::ZERO))
+            .and_then(|asr| {
+                Ok((
+                    asr,
+                    SileroStream::new(&vad_model, MIN_SILENCE_S, MAX_SPEECH_S)?,
+                ))
+            });
         match engines {
             Ok((asr, vad)) => run(
                 LiveSession::new(&asr, Box::new(vad), AsrOptions::default()),
@@ -85,7 +90,12 @@ pub fn spawn(
                 audio,
                 &emit,
             ),
-            Err(e) => emit(LiveMsg::Error(e.to_string())),
+            Err(e) => {
+                // Errors are dropped until the recording is registered; the first chunk means
+                // the recorder is running, so emitting after it reaches the subscribed UI.
+                let _ = audio.recv();
+                emit(LiveMsg::Error(e.to_string()));
+            }
         }
     });
 }

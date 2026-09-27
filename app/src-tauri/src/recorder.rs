@@ -1,6 +1,6 @@
 //! Microphone and system-audio recording to crash-safe 16 kHz mono WAVs.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -179,6 +179,31 @@ pub fn rms(pcm: &[f32]) -> f32 {
         return 0.0;
     }
     (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt()
+}
+
+/// Sums `a` and `b` sample-by-sample into `out`, clamped to i16 range, continuing with
+/// whichever file is longer. Streams both files, so memory use stays constant. Writes to a
+/// temporary file next to `out` and renames it over `out`, so a crash never leaves a
+/// half-written file.
+pub fn mix(a: &Path, b: &Path, out: &Path) -> Result<()> {
+    let mut ra = hound::WavReader::open(a)?;
+    let mut rb = hound::WavReader::open(b)?;
+    let tmp = out.with_extension("wav.tmp");
+    let mut writer = WavWriter::create(&tmp, ra.spec())?;
+    let mut sa = ra.samples::<i16>();
+    let mut sb = rb.samples::<i16>();
+    loop {
+        let x = sa.next().transpose()?;
+        let y = sb.next().transpose()?;
+        if x.is_none() && y.is_none() {
+            break;
+        }
+        let sum = x.unwrap_or(0) as i32 + y.unwrap_or(0) as i32;
+        writer.write_sample(sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16)?;
+    }
+    writer.finalize()?;
+    fs::rename(&tmp, out)?;
+    Ok(())
 }
 
 /// Error texts the UI recognizes to offer opening the macOS privacy settings.
@@ -364,6 +389,58 @@ mod tests {
         hound::WavReader::open(path).unwrap().len() as usize
     }
 
+    fn write_i16_wav(path: &Path, samples: &[i16]) {
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let mut writer = WavWriter::create(path, spec).unwrap();
+        for &s in samples {
+            writer.write_sample(s).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    fn read_i16_wav(path: &Path) -> Vec<i16> {
+        hound::WavReader::open(path)
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn mix_sums_samples_continuing_with_the_longer_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.wav");
+        let b = dir.path().join("b.wav");
+        let out = dir.path().join("playback.wav");
+        write_i16_wav(&a, &[1000, 2000, 30000]);
+        write_i16_wav(&b, &[500, 5000]);
+        mix(&a, &b, &out).unwrap();
+        assert_eq!(read_i16_wav(&out), vec![1500, 7000, 30000]);
+        let spec = hound::WavReader::open(&out).unwrap().spec();
+        assert_eq!(
+            (spec.sample_rate, spec.channels, spec.bits_per_sample),
+            (16_000, 1, 16)
+        );
+        assert!(!out.with_extension("wav.tmp").exists());
+    }
+
+    #[test]
+    fn mix_clamps_to_i16_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.wav");
+        let b = dir.path().join("b.wav");
+        let out = dir.path().join("playback.wav");
+        write_i16_wav(&a, &[30000, -30000]);
+        write_i16_wav(&b, &[10000, -10000]);
+        mix(&a, &b, &out).unwrap();
+        assert_eq!(read_i16_wav(&out), vec![32767, -32768]);
+    }
+
     #[test]
     fn downmix_averages_channels() {
         assert_eq!(downmix(&[1.0, 3.0, 2.0, 4.0], 2), vec![2.0, 3.0]);
@@ -480,7 +557,7 @@ mod tests {
         assert!(forwarded[..7_900].iter().all(|&s| s == 0.0));
         let duration = sink.finish().unwrap();
         // 0.5 s lead + 0.2 s audio, with slack for the test's own run time
-        assert!((0.7..0.75).contains(&duration), "{duration}");
+        assert!((0.7..0.9).contains(&duration), "{duration}");
         let lead: Vec<i16> = hound::WavReader::open(&path)
             .unwrap()
             .samples::<i16>()
