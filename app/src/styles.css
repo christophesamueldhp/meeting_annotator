@@ -104,7 +104,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, [contenteditabl
 .segment { display: grid; grid-template-columns: auto auto 1fr; gap: 4px 10px; align-items: baseline; }
 .timestamp { border: 0; background: none; padding: 0; color: var(--muted); font: 12px ui-monospace, Menlo, monospace; text-decoration: underline dotted; }
 .speaker { border: 0; background: none; font-weight: 600; padding: 0; max-width: 180px; }
-.text { padding: 0 3px; border-radius: 3px; }
+.text { padding: 0 3px; border-radius: 3px; min-height: 1.5em; }
 .text:focus { outline: 1.5px solid var(--progress); }
 
 .overlay { position: fixed; inset: 0; background: rgb(0 0 0 / 0.35); display: grid; place-items: center; z-index: 10; }

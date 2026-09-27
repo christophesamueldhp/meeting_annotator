@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, errorText, events, PERMISSION_DENIED, type JobProgress, type Meta, type MissingModel } from "./api";
-import { MicBlocked, RecordingPane } from "./components/RecordingPane";
+import { MicBlocked, RecordingElsewhere, RecordingPane } from "./components/RecordingPane";
 import { ProgressPane } from "./components/ProgressPane";
 import { SetupScreen } from "./components/SetupScreen";
 import { Sidebar } from "./components/Sidebar";
@@ -16,10 +16,12 @@ const AUDIO_EXTENSIONS = ["wav", "mp3", "m4a", "aac", "mp4", "flac", "ogg"];
 
 export default function App() {
   const [missing, setMissing] = useState<MissingModel[] | null>(null);
+  const [setupError, setSetupError] = useState<string | null>(null);
   const check = useCallback(() => {
-    api.setupStatus().then(setMissing);
+    api.setupStatus().then(setMissing).catch((e) => setSetupError(errorText(e)));
   }, []);
   useEffect(check, [check]);
+  if (setupError) return <p className="empty error-text">{setupError}</p>;
   if (missing === null) return null;
   return missing.length > 0 ? <SetupScreen missing={missing} onDone={check} /> : <Main />;
 }
@@ -67,18 +69,20 @@ function Main() {
   }
 
   async function stopRecording(numSpeakers: number | null) {
-    setRecording(null);
+    // Clear only after the backend confirms, so the pane doesn't flash to StatusPane
+    // in between (meta.status is still "recording" until this resolves).
     try {
       await api.stopRecording(numSpeakers);
     } catch (e) {
       fail(e);
     }
+    setRecording(null);
   }
 
   async function importFile() {
-    const path = await open({ multiple: false, directory: false, filters: [{ name: "Audio", extensions: AUDIO_EXTENSIONS }] });
-    if (typeof path !== "string") return;
     try {
+      const path = await open({ multiple: false, directory: false, filters: [{ name: S.audioFiles, extensions: AUDIO_EXTENSIONS }] });
+      if (typeof path !== "string") return;
       setSelected((await api.importAudio(path)).id);
     } catch (e) {
       fail(e);
@@ -111,11 +115,14 @@ function Main() {
     pane = <p className="empty muted">{S.empty}</p>;
   } else if (recording?.id === meta.id) {
     pane = <RecordingPane device={recording.device} startedAt={recording.startedAt} onStop={stopRecording} />;
+  } else if (meta.status === "recording") {
+    pane = <RecordingElsewhere key={meta.id} meta={meta} onStop={() => stopRecording(null)} />;
   } else if (meta.status === "queued" || meta.status === "transcribing") {
     pane = <ProgressPane meta={meta} progress={progress[meta.id]} onCancel={() => api.cancelJob(meta.id).catch(fail)} />;
   } else if (meta.status === "ready") {
     pane = (
       <TranscriptPane
+        key={meta.id}
         meta={meta}
         onError={fail}
         onNotice={setToast}
@@ -125,7 +132,7 @@ function Main() {
       />
     );
   } else {
-    pane = <StatusPane meta={meta} onTranscribe={(n) => transcribe(meta.id, n)} onDelete={() => remove(meta.id)} />;
+    pane = <StatusPane key={meta.id} meta={meta} onTranscribe={(n) => transcribe(meta.id, n)} onDelete={() => remove(meta.id)} />;
   }
 
   return (

@@ -26,7 +26,11 @@ export function Sidebar({ meetings, selected, recording, progress, onSelect, onR
       <ul className="meetings">
         {meetings.map((m) => (
           <li key={m.id}>
-            <button className={m.id === selected ? "meeting selected" : "meeting"} onClick={() => onSelect(m.id)}>
+            <button
+              className={m.id === selected ? "meeting selected" : "meeting"}
+              aria-current={m.id === selected ? "true" : undefined}
+              onClick={() => onSelect(m.id)}
+            >
               <span className="meeting-title">{m.title}</span>
               <span className="meeting-sub">
                 {formatDate(m.created_at)}

@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { events } from "../api";
+import { events, type Meta } from "../api";
 import { formatClock } from "../format";
 import { S } from "../strings";
 import { useEvent } from "../useEvent";
+import { PaneHeader } from "./PaneHeader";
 import { SpeakersSelect } from "./SpeakersSelect";
 
 interface Props {
@@ -33,6 +34,19 @@ export function RecordingPane({ device, startedAt, onStop }: Props) {
         {S.stop}
       </button>
       <p className="notice">{S.notice}</p>
+    </div>
+  );
+}
+
+/** A meeting stuck showing `recording` that isn't this session's active recording, e.g. after a webview reload. */
+export function RecordingElsewhere({ meta, onStop }: { meta: Meta; onStop: () => void }) {
+  return (
+    <div className="pane-body status">
+      <PaneHeader meta={meta} />
+      <p className="muted">{S.recordingElsewhere}</p>
+      <button className="record" onClick={onStop}>
+        {S.stop}
+      </button>
     </div>
   );
 }

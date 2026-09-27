@@ -46,11 +46,12 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
     const player = audio.current;
     if (!player) return;
     player.currentTime = start;
-    void player.play();
+    player.play().catch(() => {});
   }
 
   async function exportAs(format: ExportFormat, ext: string) {
-    const path = await save({ defaultPath: `${meta.title}.${ext}`, filters: [{ name: format, extensions: [ext] }] });
+    const fileName = meta.title.replace(/[/:]/g, "-");
+    const path = await save({ defaultPath: `${fileName}.${ext}`, filters: [{ name: format, extensions: [ext] }] });
     if (!path) return;
     try {
       await api.exportMeeting(id, format, path);
@@ -111,6 +112,7 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
             </button>
             <select
               className="speaker"
+              aria-label={S.speakerFor(formatTimestamp(seg.start))}
               value={seg.speaker}
               onChange={(e) => update(api.moveSegment(id, i, e.target.value === NEW_SPEAKER ? null : e.target.value))}
             >
@@ -122,15 +124,20 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
               <option value={NEW_SPEAKER}>{S.newSpeaker}</option>
             </select>
             <div
+              key={seg.text}
               className="text"
-              contentEditable
+              contentEditable="plaintext-only"
               suppressContentEditableWarning
               spellCheck={false}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
+                if (e.key === "Enter") {
+                  // plaintext-only still inserts a newline on Enter without this.
                   e.preventDefault();
-                  e.currentTarget.blur();
+                  if (!e.shiftKey) e.currentTarget.blur();
                 } else if (e.key === "Escape") {
+                  // Safe because the div is keyed on seg.text: this node either never
+                  // needs a further in-place text update (same key), or gets torn down
+                  // entirely on the next real change (different key, full remount).
                   e.currentTarget.textContent = seg.text;
                   e.currentTarget.blur();
                 }
@@ -192,7 +199,7 @@ function SpeakerChips({ speakers, onRename }: { speakers: Speaker[]; onRename: (
           />
         ) : (
           <button key={s.label} className="chip" onClick={() => setEditing(s.label)}>
-            {s.name} ✎
+            {s.name} <span aria-hidden="true">✎</span>
           </button>
         ),
       )}

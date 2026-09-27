@@ -4,6 +4,7 @@ export const S = {
   record: "● Record",
   recording: "Recording…",
   importFile: "Import file…",
+  audioFiles: "Audio",
   meetings: "Meetings",
   noMeetings: "No meetings yet.",
   empty: "Record a meeting or import an audio file to get started.",
@@ -44,6 +45,7 @@ export const S = {
   cancelledBody: "The audio is kept, so you can transcribe it again.",
   recoveredTitle: "Recording recovered",
   recoveredBody: "The app closed during this recording. The audio up to that point was saved.",
+  recordingElsewhere: "This meeting is still recording.",
   transcribe: "Transcribe",
 
   exportMenu: "Export ▾",
@@ -56,6 +58,7 @@ export const S = {
   transcribeAgain: "Transcribe again",
   newSpeaker: "New speaker…",
   playFrom: (time: string) => `Play from ${time}`,
+  speakerFor: (time: string) => `Speaker at ${time}`,
   confirmRetranscribeTitle: "Transcribe again?",
   confirmRetranscribeBody: "Your edits to this transcript will be replaced.",
   confirmDeleteTitle: "Delete this meeting?",
