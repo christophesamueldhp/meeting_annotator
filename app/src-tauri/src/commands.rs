@@ -144,7 +144,10 @@ pub fn start_recording(
         .map_err(err)?;
     let (level_app, error_app) = (app.clone(), app.clone());
     let recorder = match Recorder::start(
+        crate::recorder::Track::Mic,
         &lib.audio_path(&meta),
+        std::time::Instant::now(),
+        None,
         move |rms| {
             let _ = level_app.emit(RECORDING_LEVEL, rms);
         },
