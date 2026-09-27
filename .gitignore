@@ -8,4 +8,4 @@ node_modules/
 frontend/dist/
 eval/data/
 eval/models/
-core/target/
+/target/
