@@ -126,6 +126,7 @@ meetings/1790446534123/
 | System-audio permission denied at Start | SystemAudioBlocked pane; nothing is recorded until the user chooses |
 | macOS older than 14.6 | Starting Online fails with "Online meetings need macOS 14.6 or later."; In person still works |
 | No output device | Starting Online fails with a clear message; In person still works |
+| Output device that also has a microphone (USB headset, AirPods) | Starting Online fails and asks the user to switch the sound output; cpal only taps output-only devices and would otherwise record that microphone |
 | Stream error mid-recording (either track) | `recording-error` → UI stops the recording; both files keep what was recorded |
 | OpenRouter error or offline during the draft | "Live draft unavailable"; recording and final pass are unaffected (the final pass reports its own errors as in 2a) |
 | Draft falls behind | Chunks queue in memory (about 64 KB/s per track) and the draft lags; recording is unaffected |
