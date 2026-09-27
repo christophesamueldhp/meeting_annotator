@@ -30,7 +30,12 @@ impl WavSink {
         };
         let mut writer = WavWriter::create(path, spec)?;
         writer.flush()?; // leaves a valid (empty) WAV header on disk right away
-        Ok(Self { writer, resampler: StreamResampler::new(input_rate)?, unflushed: 0, written: 0 })
+        Ok(Self {
+            writer,
+            resampler: StreamResampler::new(input_rate)?,
+            unflushed: 0,
+            written: 0,
+        })
     }
 
     /// Mono samples at the input rate.
@@ -52,7 +57,12 @@ impl WavSink {
 
     /// Flushes the resampler, finalizes the file and returns its duration in seconds.
     pub fn finish(self) -> Result<f64> {
-        let Self { mut writer, resampler, mut written, .. } = self;
+        let Self {
+            mut writer,
+            resampler,
+            mut written,
+            ..
+        } = self;
         let tail = resampler.finish()?;
         for &s in &tail {
             writer.write_sample(to_i16(s))?;
@@ -169,7 +179,9 @@ impl Recorder {
             cpal::SampleFormat::I16 => device.build_input_stream(
                 config.config(),
                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                    let _ = tx.send(Msg::Audio(data.iter().map(|s| s.to_sample::<f32>()).collect()));
+                    let _ = tx.send(Msg::Audio(
+                        data.iter().map(|s| s.to_sample::<f32>()).collect(),
+                    ));
                 },
                 on_stream_error,
                 None,
@@ -180,7 +192,12 @@ impl Recorder {
         stream.play().map_err(mic_err)?;
         // Spawned only after play() succeeds, so a failed play() doesn't leave an orphaned writer thread.
         let writer = thread::spawn(move || write_loop(rx, sink, channels, &on_level, &on_error));
-        Ok(Self { stream, writer, path: path.to_path_buf(), device: name })
+        Ok(Self {
+            stream,
+            writer,
+            path: path.to_path_buf(),
+            device: name,
+        })
     }
 
     /// Stops capture and returns the duration; falls back to header recovery if the
@@ -250,7 +267,8 @@ mod tests {
         let n = (rate as f64 * seconds) as usize;
         (0..n)
             .flat_map(|i| {
-                let v = (0.5 * (2.0 * std::f64::consts::PI * 220.0 * i as f64 / rate as f64).sin()) as f32;
+                let v = (0.5 * (2.0 * std::f64::consts::PI * 220.0 * i as f64 / rate as f64).sin())
+                    as f32;
                 std::iter::repeat_n(v, channels)
             })
             .collect()
@@ -283,7 +301,10 @@ mod tests {
         let duration = sink.finish().unwrap();
         assert!((duration - 1.0).abs() < 1e-3, "{duration}");
         let spec = hound::WavReader::open(&path).unwrap().spec();
-        assert_eq!((spec.sample_rate, spec.channels, spec.bits_per_sample), (16_000, 1, 16));
+        assert_eq!(
+            (spec.sample_rate, spec.channels, spec.bits_per_sample),
+            (16_000, 1, 16)
+        );
         assert_eq!(samples(&path), 16_000);
     }
 
@@ -293,7 +314,11 @@ mod tests {
         let path = dir.path().join("a.wav");
         let mut sink = WavSink::create(&path, 16_000).unwrap();
         sink.write(&sine(16_000, 1.2, 1)).unwrap();
-        assert!(samples(&path) >= 16_000, "readable before finish: {}", samples(&path));
+        assert!(
+            samples(&path) >= 16_000,
+            "readable before finish: {}",
+            samples(&path)
+        );
         sink.finish().unwrap();
     }
 
@@ -330,7 +355,10 @@ mod tests {
         let mut sink = WavSink::create(&path, 16_000).unwrap();
         sink.write(&sine(16_000, 1.0, 1)).unwrap();
         sink.finish().unwrap();
-        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         f.write_all(&vec![0u8; 3_201]).unwrap(); // 1600 samples + half a sample
         drop(f);
         let duration = recover(&path).unwrap();
@@ -355,22 +383,22 @@ mod tests {
         for chunk in sine(48_000, 1.0, 2).chunks(9_600) {
             tx.send(Msg::Audio(chunk.to_vec())).unwrap();
         }
-        tx.send(Msg::Error("Microphone error: unplugged".into())).unwrap();
+        tx.send(Msg::Error("Microphone error: unplugged".into()))
+            .unwrap();
         drop(tx);
         let levels = std::sync::Mutex::new(Vec::new());
         let errors = std::sync::Mutex::new(Vec::new());
-        let duration = write_loop(
-            rx,
-            sink,
-            2,
-            &|l| levels.lock().unwrap().push(l),
-            &|e| errors.lock().unwrap().push(e),
-        )
+        let duration = write_loop(rx, sink, 2, &|l| levels.lock().unwrap().push(l), &|e| {
+            errors.lock().unwrap().push(e)
+        })
         .unwrap();
         assert!((duration - 1.0).abs() < 1e-3);
         assert_eq!(samples(&path), 16_000);
         let levels = levels.into_inner().unwrap();
         assert!(!levels.is_empty() && levels[0] > 0.3, "{levels:?}");
-        assert_eq!(errors.into_inner().unwrap(), vec!["Microphone error: unplugged".to_string()]);
+        assert_eq!(
+            errors.into_inner().unwrap(),
+            vec!["Microphone error: unplugged".to_string()]
+        );
     }
 }

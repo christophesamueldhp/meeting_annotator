@@ -65,7 +65,10 @@ pub struct Library {
 
 impl Library {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into(), lock: Arc::new(Mutex::new(())) }
+        Self {
+            root: root.into(),
+            lock: Arc::new(Mutex::new(())),
+        }
     }
 
     /// `<data dir>/meeting-annotator/meetings`, next to the models directory.
@@ -146,9 +149,14 @@ impl Library {
     pub fn load(&self, id: &str) -> Result<Meta> {
         let path = self.dir(id)?.join(META);
         let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        let meta: Meta = serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        let meta: Meta =
+            serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
         if Path::new(&meta.audio_file).file_name() != Some(OsStr::new(&meta.audio_file)) {
-            bail!("invalid audio_file {:?} in {}", meta.audio_file, path.display());
+            bail!(
+                "invalid audio_file {:?} in {}",
+                meta.audio_file,
+                path.display()
+            );
         }
         Ok(meta)
     }
@@ -159,7 +167,10 @@ impl Library {
     }
 
     fn save_locked(&self, meta: &Meta) -> Result<()> {
-        write_atomic(&self.dir(&meta.id)?.join(META), serde_json::to_string_pretty(meta)?.as_bytes())
+        write_atomic(
+            &self.dir(&meta.id)?.join(META),
+            serde_json::to_string_pretty(meta)?.as_bytes(),
+        )
     }
 
     pub fn update(&self, id: &str, f: impl FnOnce(&mut Meta)) -> Result<Meta> {
@@ -176,7 +187,9 @@ impl Library {
             return Ok(None);
         }
         let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        Ok(Some(serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?))
+        Ok(Some(
+            serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?,
+        ))
     }
 
     pub fn save_transcript(&self, id: &str, t: &Transcript) -> Result<()> {
@@ -232,7 +245,10 @@ impl Library {
                 _ => continue,
             };
             if let Err(e) = result {
-                eprintln!("recover_after_crash: failed to update meeting {}: {e:#}", meta.id);
+                eprintln!(
+                    "recover_after_crash: failed to update meeting {}: {e:#}",
+                    meta.id
+                );
             }
         }
         Ok(())
@@ -244,7 +260,9 @@ impl Library {
         edit: impl FnOnce(&mut Transcript) -> Result<()>,
     ) -> Result<Transcript> {
         let _guard = self.lock.lock().unwrap();
-        let mut t = self.load_transcript(id)?.context("this meeting has no transcript yet")?;
+        let mut t = self
+            .load_transcript(id)?
+            .context("this meeting has no transcript yet")?;
         edit(&mut t)?;
         self.save_transcript_locked(id, &t)?;
         Ok(t)
@@ -279,7 +297,10 @@ pub fn display_name(meta: &Meta, label: &str) -> String {
     if let Some(name) = meta.speaker_names.get(label) {
         return name.clone();
     }
-    match label.strip_prefix("spk").and_then(|n| n.parse::<usize>().ok()) {
+    match label
+        .strip_prefix("spk")
+        .and_then(|n| n.parse::<usize>().ok())
+    {
         Some(n) => format!("Speaker {}", n + 1),
         None => label.to_string(),
     }
@@ -290,7 +311,10 @@ pub fn speakers(meta: &Meta, t: &Transcript) -> Vec<Speaker> {
     let mut out: Vec<Speaker> = Vec::new();
     for seg in &t.segments {
         if !out.iter().any(|s| s.label == seg.speaker) {
-            out.push(Speaker { label: seg.speaker.clone(), name: display_name(meta, &seg.speaker) });
+            out.push(Speaker {
+                label: seg.speaker.clone(),
+                name: display_name(meta, &seg.speaker),
+            });
         }
     }
     out
@@ -322,8 +346,14 @@ pub(crate) mod tests {
     pub(crate) fn transcript(labels: &[&str]) -> Transcript {
         Transcript {
             version: 1,
-            audio: AudioInfo { inputs: vec!["audio.wav".into()], duration_s: 9.0 },
-            engine: EngineInfo { asr: "fake".into(), diarizer: "fake".into() },
+            audio: AudioInfo {
+                inputs: vec!["audio.wav".into()],
+                duration_s: 9.0,
+            },
+            engine: EngineInfo {
+                asr: "fake".into(),
+                diarizer: "fake".into(),
+            },
             segments: labels
                 .iter()
                 .enumerate()
@@ -346,8 +376,18 @@ pub(crate) mod tests {
     #[test]
     fn create_list_load_delete() {
         let (_d, lib) = lib();
-        let a = lib.create("First", Source::Recorded, "wav", None, Status::Recording).unwrap();
-        let b = lib.create("Second", Source::Imported, "m4a", Some("call.m4a".into()), Status::Queued).unwrap();
+        let a = lib
+            .create("First", Source::Recorded, "wav", None, Status::Recording)
+            .unwrap();
+        let b = lib
+            .create(
+                "Second",
+                Source::Imported,
+                "m4a",
+                Some("call.m4a".into()),
+                Status::Queued,
+            )
+            .unwrap();
         assert_ne!(a.id, b.id);
         assert_eq!(b.audio_file, "audio.m4a");
         assert_eq!(lib.audio_path(&b), lib.root().join(&b.id).join("audio.m4a"));
@@ -371,7 +411,9 @@ pub(crate) mod tests {
     #[test]
     fn saves_atomically_and_ignores_leftover_temp_files() {
         let (_d, lib) = lib();
-        let m = lib.create("T", Source::Recorded, "wav", None, Status::Recording).unwrap();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Recording)
+            .unwrap();
         std::fs::write(lib.root().join(&m.id).join("meta.json.tmp"), "{broken").unwrap();
         let m2 = lib.update(&m.id, |m| m.title = "Renamed".into()).unwrap();
         assert_eq!(lib.load(&m.id).unwrap(), m2);
@@ -383,7 +425,9 @@ pub(crate) mod tests {
     #[test]
     fn transcript_roundtrip() {
         let (_d, lib) = lib();
-        let m = lib.create("T", Source::Recorded, "wav", None, Status::Ready).unwrap();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
         assert!(lib.load_transcript(&m.id).unwrap().is_none());
         let t = transcript(&["spk0", "spk1"]);
         lib.save_transcript(&m.id, &t).unwrap();
@@ -393,15 +437,23 @@ pub(crate) mod tests {
     #[test]
     fn speakers_use_names_then_default_labels() {
         let (_d, lib) = lib();
-        let m = lib.create("T", Source::Recorded, "wav", None, Status::Ready).unwrap();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
         let m = lib.rename_speaker(&m.id, "spk1", "  Budi ").unwrap();
         let t = transcript(&["spk1", "spk0", "spk1"]);
         let speakers = speakers(&m, &t);
         assert_eq!(
             speakers,
             vec![
-                Speaker { label: "spk1".into(), name: "Budi".into() },
-                Speaker { label: "spk0".into(), name: "Speaker 1".into() },
+                Speaker {
+                    label: "spk1".into(),
+                    name: "Budi".into()
+                },
+                Speaker {
+                    label: "spk0".into(),
+                    name: "Speaker 1".into()
+                },
             ]
         );
         let named = named(&m, &t);
@@ -416,14 +468,28 @@ pub(crate) mod tests {
     #[test]
     fn crash_recovery_fixes_unfinished_states() {
         let (_d, lib) = lib();
-        let rec = lib.create("R", Source::Recorded, "wav", None, Status::Recording).unwrap();
-        let bad = lib.create("B", Source::Recorded, "wav", None, Status::Recording).unwrap();
-        let job = lib.create("J", Source::Recorded, "wav", None, Status::Transcribing).unwrap();
-        let queued = lib.create("Q", Source::Imported, "mp3", None, Status::Queued).unwrap();
-        let done = lib.create("D", Source::Recorded, "wav", None, Status::Ready).unwrap();
+        let rec = lib
+            .create("R", Source::Recorded, "wav", None, Status::Recording)
+            .unwrap();
+        let bad = lib
+            .create("B", Source::Recorded, "wav", None, Status::Recording)
+            .unwrap();
+        let job = lib
+            .create("J", Source::Recorded, "wav", None, Status::Transcribing)
+            .unwrap();
+        let queued = lib
+            .create("Q", Source::Imported, "mp3", None, Status::Queued)
+            .unwrap();
+        let done = lib
+            .create("D", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
         let bad_path = lib.audio_path(&bad);
         lib.recover_after_crash(|p| {
-            if p == bad_path { anyhow::bail!("no audio") } else { Ok(12.5) }
+            if p == bad_path {
+                anyhow::bail!("no audio")
+            } else {
+                Ok(12.5)
+            }
         })
         .unwrap();
         let rec = lib.load(&rec.id).unwrap();
@@ -433,7 +499,10 @@ pub(crate) mod tests {
         assert!(bad.error.unwrap().contains("no audio"));
         for id in [&job.id, &queued.id] {
             let m = lib.load(id).unwrap();
-            assert_eq!((m.status, m.error.as_deref()), (Status::Failed, Some("Interrupted")));
+            assert_eq!(
+                (m.status, m.error.as_deref()),
+                (Status::Failed, Some("Interrupted"))
+            );
         }
         assert_eq!(lib.load(&done.id).unwrap().status, Status::Ready);
     }
@@ -441,10 +510,16 @@ pub(crate) mod tests {
     #[test]
     fn move_segment_and_edit_text_persist() {
         let (_d, lib) = lib();
-        let m = lib.create("T", Source::Recorded, "wav", None, Status::Ready).unwrap();
-        lib.save_transcript(&m.id, &transcript(&["spk0", "spk1", "spk0"])).unwrap();
-        lib.edit_transcript(&m.id, |t| move_segment(t, 1, Some("spk0"))).unwrap();
-        let t = lib.edit_transcript(&m.id, |t| set_text(t, 2, "  diperbaiki ")).unwrap();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        lib.save_transcript(&m.id, &transcript(&["spk0", "spk1", "spk0"]))
+            .unwrap();
+        lib.edit_transcript(&m.id, |t| move_segment(t, 1, Some("spk0")))
+            .unwrap();
+        let t = lib
+            .edit_transcript(&m.id, |t| set_text(t, 2, "  diperbaiki "))
+            .unwrap();
         assert_eq!(lib.load_transcript(&m.id).unwrap().unwrap(), t);
         assert_eq!(t.segments[1].speaker, "spk0");
         assert_eq!(t.segments[2].text, "diperbaiki");
@@ -462,14 +537,18 @@ pub(crate) mod tests {
     #[test]
     fn edit_without_transcript_is_an_error() {
         let (_d, lib) = lib();
-        let m = lib.create("T", Source::Recorded, "wav", None, Status::Failed).unwrap();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Failed)
+            .unwrap();
         assert!(lib.edit_transcript(&m.id, |t| set_text(t, 0, "x")).is_err());
     }
 
     #[test]
     fn concurrent_updates_do_not_lose_writes() {
         let (_d, lib) = lib();
-        let m = lib.create("T", Source::Recorded, "wav", None, Status::Ready).unwrap();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
         std::thread::scope(|scope| {
             for t in 0..8 {
                 let lib = &lib;
@@ -486,7 +565,11 @@ pub(crate) mod tests {
             }
         });
         let m = lib.load(&m.id).unwrap();
-        assert_eq!(m.speaker_names.len(), 200, "some concurrent updates were lost");
+        assert_eq!(
+            m.speaker_names.len(),
+            200,
+            "some concurrent updates were lost"
+        );
     }
 
     #[test]

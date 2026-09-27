@@ -23,7 +23,9 @@ pub fn export(meta: &Meta, t: &Transcript, format: Format, path: &Path) -> Resul
     match format {
         Format::Markdown => fs::write(path, format!("# {}\n\n{}", meta.title, t.to_markdown()))
             .with_context(|| format!("write {}", path.display()))?,
-        Format::Json => fs::write(path, t.to_json()).with_context(|| format!("write {}", path.display()))?,
+        Format::Json => {
+            fs::write(path, t.to_json()).with_context(|| format!("write {}", path.display()))?
+        }
         Format::Docx => docx(&meta.title, &t)
             .build()
             .pack(File::create(path)?)
@@ -46,7 +48,15 @@ fn docx(title: &str, t: &Transcript) -> Docx {
         }
         doc = doc.add_paragraph(
             Paragraph::new()
-                .add_run(Run::new().add_text(format!("{} [{}]", first.speaker, format_timestamp(first.start))).bold())
+                .add_run(
+                    Run::new()
+                        .add_text(format!(
+                            "{} [{}]",
+                            first.speaker,
+                            format_timestamp(first.start)
+                        ))
+                        .bold(),
+                )
                 .add_run(Run::new().add_text(format!(" {}", texts.join(" ")))),
         );
     }
@@ -64,7 +74,9 @@ mod tests {
     fn setup() -> (tempfile::TempDir, Meta, Transcript) {
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::new(dir.path().join("meetings"));
-        let m = lib.create("Weekly sync", Source::Recorded, "wav", None, Status::Ready).unwrap();
+        let m = lib
+            .create("Weekly sync", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
         let m = lib.rename_speaker(&m.id, "spk0", "Budi").unwrap();
         (dir, m, transcript(&["spk0", "spk0", "spk1"]))
     }
@@ -75,7 +87,10 @@ mod tests {
         let path = dir.path().join("out.md");
         export(&m, &t, Format::Markdown, &path).unwrap();
         let md = std::fs::read_to_string(path).unwrap();
-        assert!(md.starts_with("# Weekly sync\n\n**Budi** [00:00]\n\ntext 0 text 1"), "{md}");
+        assert!(
+            md.starts_with("# Weekly sync\n\n**Budi** [00:00]\n\ntext 0 text 1"),
+            "{md}"
+        );
         assert!(md.contains("**Speaker 2** [00:02]"), "{md}");
     }
 
@@ -84,7 +99,8 @@ mod tests {
         let (dir, m, t) = setup();
         let path = dir.path().join("out.json");
         export(&m, &t, Format::Json, &path).unwrap();
-        let back: Transcript = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let back: Transcript =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let names: Vec<_> = back.segments.iter().map(|s| s.speaker.as_str()).collect();
         assert_eq!(names, ["Budi", "Budi", "Speaker 2"]);
     }
@@ -96,8 +112,17 @@ mod tests {
         export(&m, &t, Format::Docx, &path).unwrap();
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
         let mut xml = String::new();
-        zip.by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
-        for needle in ["Weekly sync", "Budi [00:00]", "text 0 text 1", "Speaker 2 [00:02]", "text 2"] {
+        zip.by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        for needle in [
+            "Weekly sync",
+            "Budi [00:00]",
+            "text 0 text 1",
+            "Speaker 2 [00:02]",
+            "text 2",
+        ] {
             assert!(xml.contains(needle), "missing {needle:?}");
         }
     }

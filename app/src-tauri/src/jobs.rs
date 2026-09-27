@@ -28,8 +28,15 @@ pub type Notify = Arc<dyn Fn(JobEvent) + Send + Sync>;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JobEvent {
-    Updated { meta: Meta },
-    Progress { id: String, stage: String, done: usize, total: usize },
+    Updated {
+        meta: Meta,
+    },
+    Progress {
+        id: String,
+        stage: String,
+        done: usize,
+        total: usize,
+    },
 }
 
 #[derive(Default)]
@@ -62,7 +69,12 @@ impl Jobs {
                 worker.run(&id);
             }
         });
-        Self { tx, shared, library, notify }
+        Self {
+            tx,
+            shared,
+            library,
+            notify,
+        }
     }
 
     /// Marks the meeting queued and adds it to the queue.
@@ -115,7 +127,10 @@ impl Jobs {
 }
 
 fn is_running(shared: &Shared, id: &str) -> bool {
-    shared.running.as_ref().is_some_and(|(running, _)| running == id)
+    shared
+        .running
+        .as_ref()
+        .is_some_and(|(running, _)| running == id)
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> &str {
@@ -149,7 +164,10 @@ impl Worker {
             Err(payload) => {
                 // The engines may be left in a broken state; reload them for the next job.
                 self.engines = None;
-                Err(anyhow!("internal error: {}", panic_message(payload.as_ref())))
+                Err(anyhow!(
+                    "internal error: {}",
+                    panic_message(payload.as_ref())
+                ))
             }
         };
         // Held across the write so `is_busy` never reports idle before the final status lands.
@@ -177,10 +195,17 @@ impl Worker {
     }
 
     fn transcribe(&mut self, id: &str, token: &CancelToken) -> Result<f64> {
-        let meta = self.library.update(id, |m| m.status = Status::Transcribing)?;
+        let meta = self
+            .library
+            .update(id, |m| m.status = Status::Transcribing)?;
         (self.notify)(JobEvent::Updated { meta: meta.clone() });
         let progress = |stage: &str, done: usize, total: usize| {
-            (self.notify)(JobEvent::Progress { id: id.to_string(), stage: stage.to_string(), done, total })
+            (self.notify)(JobEvent::Progress {
+                id: id.to_string(),
+                stage: stage.to_string(),
+                done,
+                total,
+            })
         };
         if self.engines.is_none() {
             progress("load", 0, 0);
@@ -193,13 +218,19 @@ impl Worker {
             Event::Warning(w) => eprintln!("meeting {id}: {w}"),
         };
         let transcript = pipeline::run(
-            &Inputs { main: self.library.audio_path(&meta), system: None },
+            &Inputs {
+                main: self.library.audio_path(&meta),
+                system: None,
+            },
             &Engines {
                 asr: engines.asr.as_ref(),
                 diarizer: engines.diarizer.as_ref(),
                 vad: engines.vad.as_ref(),
             },
-            &Options { num_speakers: meta.num_speakers, ..Options::default() },
+            &Options {
+                num_speakers: meta.num_speakers,
+                ..Options::default()
+            },
             token,
             &on_event,
         )?;
@@ -214,8 +245,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use annotator_core::diarize::Turn;
     use annotator_core::asr::AsrOptions;
+    use annotator_core::diarize::Turn;
     use annotator_core::vad::Speech;
 
     use crate::library::Source;
@@ -223,7 +254,10 @@ mod tests {
     struct FakeVad;
     impl VoiceDetector for FakeVad {
         fn regions(&self, _pcm: &[f32]) -> annotator_core::Result<Vec<Speech>> {
-            Ok(vec![Speech { start: 0.0, end: 2.0 }])
+            Ok(vec![Speech {
+                start: 0.0,
+                end: 2.0,
+            }])
         }
     }
 
@@ -240,7 +274,11 @@ mod tests {
             if self.fail {
                 return Err(annotator_core::Error::Diarization("boom".into()));
             }
-            Ok(vec![Turn { speaker: 0, start: 0.0, end: 2.0 }])
+            Ok(vec![Turn {
+                speaker: 0,
+                start: 0.0,
+                end: 2.0,
+            }])
         }
         fn name(&self) -> String {
             "fake".into()
@@ -281,8 +319,18 @@ mod tests {
         let lib = Library::new(dir.path().join("meetings"));
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
-        let jobs = Jobs::start(lib.clone(), loader, Arc::new(move |e| sink.lock().unwrap().push(e)));
-        Setup { _dir: dir, lib, jobs, events, asr_calls }
+        let jobs = Jobs::start(
+            lib.clone(),
+            loader,
+            Arc::new(move |e| sink.lock().unwrap().push(e)),
+        );
+        Setup {
+            _dir: dir,
+            lib,
+            jobs,
+            events,
+            asr_calls,
+        }
     }
 
     /// `gate`: diarize waits for a message per job; `fail`: diarize errors; `load_fails`: first load errors.
@@ -297,7 +345,10 @@ mod tests {
             }
             Ok(LoadedEngines {
                 asr: Box::new(FakeAsr(calls.clone())),
-                diarizer: Box::new(FakeDiarizer { gate: gate.lock().unwrap().take().map(Mutex::new), fail }),
+                diarizer: Box::new(FakeDiarizer {
+                    gate: gate.lock().unwrap().take().map(Mutex::new),
+                    fail,
+                }),
                 vad: Box::new(FakeVad),
             })
         });
@@ -305,9 +356,15 @@ mod tests {
     }
 
     fn meeting(lib: &Library) -> Meta {
-        let m = lib.create("T", Source::Recorded, "wav", None, Status::Recording).unwrap();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Recording)
+            .unwrap();
         let pcm = vec![0.1f32; 16_000 * 2];
-        std::fs::write(lib.audio_path(&m), annotator_core::audio::wav_bytes_16k(&pcm)).unwrap();
+        std::fs::write(
+            lib.audio_path(&m),
+            annotator_core::audio::wav_bytes_16k(&pcm),
+        )
+        .unwrap();
         m
     }
 
@@ -318,7 +375,11 @@ mod tests {
             if m.status == status {
                 return m;
             }
-            assert!(start.elapsed() < Duration::from_secs(10), "stuck in {:?}", m.status);
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "stuck in {:?}",
+                m.status
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -328,7 +389,10 @@ mod tests {
         let s = setup(None, false, false);
         let m = meeting(&s.lib);
         let queued = s.jobs.enqueue(&m.id, Some(2)).unwrap();
-        assert_eq!((queued.status, queued.num_speakers), (Status::Queued, Some(2)));
+        assert_eq!(
+            (queued.status, queued.num_speakers),
+            (Status::Queued, Some(2))
+        );
         let done = wait_for(&s.lib, &m.id, Status::Ready);
         assert!((done.duration_s - 2.0).abs() < 0.01);
         let t = s.lib.load_transcript(&m.id).unwrap().unwrap();
@@ -337,7 +401,10 @@ mod tests {
         let start = Instant::now();
         let events = loop {
             let events = s.events.lock().unwrap();
-            if events.iter().any(|e| matches!(e, JobEvent::Updated { meta } if meta.status == Status::Ready)) {
+            if events
+                .iter()
+                .any(|e| matches!(e, JobEvent::Updated { meta } if meta.status == Status::Ready))
+            {
                 break events;
             }
             drop(events);
@@ -351,11 +418,16 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(statuses, vec![Status::Queued, Status::Transcribing, Status::Ready]);
+        assert_eq!(
+            statuses,
+            vec![Status::Queued, Status::Transcribing, Status::Ready]
+        );
         let clips: Vec<(usize, usize)> = events
             .iter()
             .filter_map(|e| match e {
-                JobEvent::Progress { stage, done, total, .. } if stage == "transcribe" && *total > 0 => Some((*done, *total)),
+                JobEvent::Progress {
+                    stage, done, total, ..
+                } if stage == "transcribe" && *total > 0 => Some((*done, *total)),
                 _ => None,
             })
             .collect();
@@ -456,7 +528,14 @@ mod tests {
             } else {
                 Box::new(FakeAsr(calls.clone()))
             };
-            Ok(LoadedEngines { asr, diarizer: Box::new(FakeDiarizer { gate: None, fail: false }), vad: Box::new(FakeVad) })
+            Ok(LoadedEngines {
+                asr,
+                diarizer: Box::new(FakeDiarizer {
+                    gate: None,
+                    fail: false,
+                }),
+                vad: Box::new(FakeVad),
+            })
         });
         let s = start(loader, asr_calls);
         let a = meeting(&s.lib);

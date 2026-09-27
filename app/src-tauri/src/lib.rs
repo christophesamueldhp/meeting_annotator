@@ -31,9 +31,8 @@ pub fn run() {
                     progress @ JobEvent::Progress { .. } => handle.emit(JOB_PROGRESS, progress),
                 };
             });
-            let loader: jobs::Loader = Box::new(|| {
-                setup::load_engines(&ModelStore::new(ModelStore::default_dir())?)
-            });
+            let loader: jobs::Loader =
+                Box::new(|| setup::load_engines(&ModelStore::new(ModelStore::default_dir())?));
             app.manage(AppState {
                 jobs: Jobs::start(library.clone(), loader, notify),
                 library,

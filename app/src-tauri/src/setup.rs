@@ -30,10 +30,15 @@ pub struct DownloadProgress {
 }
 
 fn required() -> Vec<&'static ModelFile> {
-    [config::default_final_model(), "silero-vad", "pyannote-seg-3.0", "campplus-zh-en"]
-        .into_iter()
-        .map(|key| ModelStore::find(key).expect("registered model"))
-        .collect()
+    [
+        config::default_final_model(),
+        "silero-vad",
+        "pyannote-seg-3.0",
+        "campplus-zh-en",
+    ]
+    .into_iter()
+    .map(|key| ModelStore::find(key).expect("registered model"))
+    .collect()
 }
 
 fn label(key: &str) -> &'static str {
@@ -48,7 +53,10 @@ pub fn missing(store: &ModelStore) -> Vec<MissingModel> {
     required()
         .into_iter()
         .filter(|m| !store.is_ready(m))
-        .map(|m| MissingModel { key: m.key.to_string(), label: label(m.key).to_string() })
+        .map(|m| MissingModel {
+            key: m.key.to_string(),
+            label: label(m.key).to_string(),
+        })
         .collect()
 }
 
@@ -106,7 +114,12 @@ mod tests {
         let keys: Vec<_> = missing.iter().map(|m| m.key.as_str()).collect();
         assert_eq!(
             keys,
-            [config::default_final_model(), "silero-vad", "pyannote-seg-3.0", "campplus-zh-en"]
+            [
+                config::default_final_model(),
+                "silero-vad",
+                "pyannote-seg-3.0",
+                "campplus-zh-en"
+            ]
         );
         assert_eq!(missing[0].label, "Speech recognition");
         assert_eq!(missing[1].label, "Voice detection");
@@ -118,7 +131,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vad = ModelStore::find("silero-vad").unwrap();
         std::fs::write(dir.path().join(vad.file), b"x").unwrap();
-        std::fs::write(dir.path().join(format!("{}.verified", vad.file)), vad.sha256).unwrap();
+        std::fs::write(
+            dir.path().join(format!("{}.verified", vad.file)),
+            vad.sha256,
+        )
+        .unwrap();
         let store = ModelStore::new(dir.path()).unwrap();
         assert!(missing(&store).iter().all(|m| m.key != "silero-vad"));
         assert_eq!(missing(&store).len(), 3);

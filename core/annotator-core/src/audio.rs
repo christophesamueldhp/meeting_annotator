@@ -125,8 +125,14 @@ impl StreamResampler {
             None
         } else {
             Some(
-                Fft::<f32>::new(from as usize, SAMPLE_RATE as usize, 1024, 1, FixedSync::Input)
-                    .map_err(|e| resample_err(from, &e))?,
+                Fft::<f32>::new(
+                    from as usize,
+                    SAMPLE_RATE as usize,
+                    1024,
+                    1,
+                    FixedSync::Input,
+                )
+                .map_err(|e| resample_err(from, &e))?,
             )
         };
         let skip = resampler.as_ref().map_or(0, |r| r.output_delay());
@@ -150,7 +156,12 @@ impl StreamResampler {
         let mut used = 0;
         while self.pending.len() - used >= resampler.input_frames_next() {
             let n = resampler.input_frames_next();
-            raw.extend(process_chunk(resampler, &self.pending[used..used + n], None, self.from)?);
+            raw.extend(process_chunk(
+                resampler,
+                &self.pending[used..used + n],
+                None,
+                self.from,
+            )?);
             used += n;
         }
         self.pending.drain(..used);
@@ -382,7 +393,13 @@ mod tests {
         let mut out = r.push(&input).unwrap();
         out.extend(r.finish().unwrap());
         assert_eq!(out, input);
-        assert!(StreamResampler::new(48_000).unwrap().finish().unwrap().is_empty());
+        assert!(
+            StreamResampler::new(48_000)
+                .unwrap()
+                .finish()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

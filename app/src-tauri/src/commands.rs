@@ -2,8 +2,8 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use annotator_core::models::ModelStore;
@@ -60,9 +60,17 @@ pub struct RecordingStarted {
 fn detail(lib: &Library, id: &str) -> anyhow::Result<MeetingDetail> {
     let meta = lib.load(id)?;
     let transcript = lib.load_transcript(id)?;
-    let speakers = transcript.as_ref().map(|t| library::speakers(&meta, t)).unwrap_or_default();
+    let speakers = transcript
+        .as_ref()
+        .map(|t| library::speakers(&meta, t))
+        .unwrap_or_default();
     let audio_path = lib.audio_path(&meta).to_string_lossy().into_owned();
-    Ok(MeetingDetail { meta, transcript, speakers, audio_path })
+    Ok(MeetingDetail {
+        meta,
+        transcript,
+        speakers,
+        audio_path,
+    })
 }
 
 fn set_title(app: &AppHandle, title: &str) {
@@ -72,7 +80,12 @@ fn set_title(app: &AppHandle, title: &str) {
 }
 
 fn is_recording(state: &AppState, id: &str) -> bool {
-    state.recording.lock().unwrap().as_ref().is_some_and(|(rec_id, _)| rec_id == id)
+    state
+        .recording
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|(rec_id, _)| rec_id == id)
 }
 
 #[tauri::command]
@@ -97,7 +110,9 @@ pub fn download_models(app: AppHandle, state: State<AppState>) {
             Ok(()) => app.emit(SETUP_DONE, ()),
             Err(e) => app.emit(SETUP_ERROR, err(e)),
         };
-        app.state::<AppState>().downloading.store(false, Ordering::SeqCst);
+        app.state::<AppState>()
+            .downloading
+            .store(false, Ordering::SeqCst);
     });
 }
 
@@ -149,7 +164,11 @@ pub fn start_recording(
 }
 
 /// Stops the recording, saves it and queues the final pass.
-pub fn stop(app: &AppHandle, state: &AppState, num_speakers: Option<usize>) -> anyhow::Result<Option<Meta>> {
+pub fn stop(
+    app: &AppHandle,
+    state: &AppState,
+    num_speakers: Option<usize>,
+) -> anyhow::Result<Option<Meta>> {
     let Some((id, recorder)) = state.recording.lock().unwrap().take() else {
         return Ok(None);
     };
@@ -198,7 +217,11 @@ pub fn save_on_exit(state: &AppState) -> anyhow::Result<()> {
 }
 
 #[tauri::command]
-pub fn stop_recording(app: AppHandle, state: State<AppState>, num_speakers: Option<usize>) -> Res<Option<Meta>> {
+pub fn stop_recording(
+    app: AppHandle,
+    state: State<AppState>,
+    num_speakers: Option<usize>,
+) -> Res<Option<Meta>> {
     stop(&app, &state, num_speakers).map_err(err)
 }
 
@@ -209,10 +232,15 @@ pub fn import_audio(state: State<AppState>, path: String) -> Res<Meta> {
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .ok_or("The file has no extension, so its format is unknown.")?;
-    let title = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let title = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let name = src.file_name().map(|s| s.to_string_lossy().into_owned());
     let lib = &state.library;
-    let meta = lib.create(&title, Source::Imported, &ext, name, Status::Queued).map_err(err)?;
+    let meta = lib
+        .create(&title, Source::Imported, &ext, name, Status::Queued)
+        .map_err(err)?;
     if let Err(e) = fs::copy(src, lib.audio_path(&meta)) {
         let _ = lib.delete(&meta.id);
         return Err(format!("Could not copy {path}: {e}"));
@@ -243,13 +271,26 @@ pub fn rename_meeting(state: State<AppState>, id: String, title: String) -> Res<
 }
 
 #[tauri::command]
-pub fn rename_speaker(state: State<AppState>, id: String, label: String, name: String) -> Res<MeetingDetail> {
-    state.library.rename_speaker(&id, &label, &name).map_err(err)?;
+pub fn rename_speaker(
+    state: State<AppState>,
+    id: String,
+    label: String,
+    name: String,
+) -> Res<MeetingDetail> {
+    state
+        .library
+        .rename_speaker(&id, &label, &name)
+        .map_err(err)?;
     detail(&state.library, &id).map_err(err)
 }
 
 #[tauri::command]
-pub fn move_segment(state: State<AppState>, id: String, index: usize, label: Option<String>) -> Res<MeetingDetail> {
+pub fn move_segment(
+    state: State<AppState>,
+    id: String,
+    index: usize,
+    label: Option<String>,
+) -> Res<MeetingDetail> {
     state
         .library
         .edit_transcript(&id, |t| library::move_segment(t, index, label.as_deref()))
@@ -258,8 +299,16 @@ pub fn move_segment(state: State<AppState>, id: String, index: usize, label: Opt
 }
 
 #[tauri::command]
-pub fn edit_segment_text(state: State<AppState>, id: String, index: usize, text: String) -> Res<MeetingDetail> {
-    state.library.edit_transcript(&id, |t| library::set_text(t, index, &text)).map_err(err)?;
+pub fn edit_segment_text(
+    state: State<AppState>,
+    id: String,
+    index: usize,
+    text: String,
+) -> Res<MeetingDetail> {
+    state
+        .library
+        .edit_transcript(&id, |t| library::set_text(t, index, &text))
+        .map_err(err)?;
     detail(&state.library, &id).map_err(err)
 }
 
