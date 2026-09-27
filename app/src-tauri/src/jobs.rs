@@ -1,6 +1,8 @@
 //! Final-pass queue: one worker thread; engines are loaded on first use and kept.
 
+use std::any::Any;
 use std::collections::HashSet;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -9,7 +11,7 @@ use annotator_core::asr::AsrEngine;
 use annotator_core::diarize::Diarizer;
 use annotator_core::pipeline::{self, CancelToken, Engines, Event, Inputs, Options};
 use annotator_core::vad::VoiceDetector;
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 
 use crate::library::{Library, Meta, Status};
@@ -65,41 +67,43 @@ impl Jobs {
 
     /// Marks the meeting queued and adds it to the queue.
     pub fn enqueue(&self, id: &str, num_speakers: Option<usize>) -> Result<Meta> {
-        {
+        let meta = {
             let mut shared = self.shared.lock().unwrap();
             if shared.pending.contains(id) || is_running(&shared, id) {
                 bail!("This meeting is already being transcribed.");
             }
+            let meta = self.library.update(id, |m| {
+                m.status = Status::Queued;
+                m.error = None;
+                m.num_speakers = num_speakers;
+            })?;
             shared.pending.insert(id.to_string());
-        }
-        let updated = self.library.update(id, |m| {
-            m.status = Status::Queued;
-            m.error = None;
-            m.num_speakers = num_speakers;
-        });
-        let meta = match updated {
-            Ok(meta) => meta,
-            Err(e) => {
-                self.shared.lock().unwrap().pending.remove(id);
-                return Err(e);
+            if let Err(e) = self.tx.send(id.to_string()) {
+                shared.pending.remove(id);
+                return Err(e.into());
             }
+            meta
         };
         (self.notify)(JobEvent::Updated { meta: meta.clone() });
-        self.tx.send(id.to_string())?;
         Ok(meta)
     }
 
     /// Stops the running job at its next checkpoint, or drops a queued one right away.
     pub fn cancel(&self, id: &str) -> Result<()> {
-        let mut shared = self.shared.lock().unwrap();
-        if let Some((running, token)) = &shared.running
-            && running == id
-        {
-            token.cancel();
-        } else if shared.pending.remove(id) {
-            let meta = self.library.update(id, |m| m.status = Status::Cancelled)?;
-            (self.notify)(JobEvent::Updated { meta });
-        }
+        let meta = {
+            let mut shared = self.shared.lock().unwrap();
+            if let Some((running, token)) = &shared.running
+                && running == id
+            {
+                token.cancel();
+                return Ok(());
+            }
+            if !shared.pending.remove(id) {
+                return Ok(());
+            }
+            self.library.update(id, |m| m.status = Status::Cancelled)?
+        };
+        (self.notify)(JobEvent::Updated { meta });
         Ok(())
     }
 
@@ -112,6 +116,14 @@ impl Jobs {
 
 fn is_running(shared: &Shared, id: &str) -> bool {
     shared.running.as_ref().is_some_and(|(running, _)| running == id)
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic")
 }
 
 struct Worker {
@@ -132,22 +144,35 @@ impl Worker {
             }
             shared.running = Some((id.to_string(), token.clone()));
         }
-        let result = self.transcribe(id, &token);
-        self.shared.lock().unwrap().running = None;
-        let cancelled = token.is_cancelled();
-        let updated = self.library.update(id, |m| match &result {
-            _ if cancelled => m.status = Status::Cancelled,
-            Ok(duration) => {
-                m.status = Status::Ready;
-                m.duration_s = *duration;
+        let result = match panic::catch_unwind(AssertUnwindSafe(|| self.transcribe(id, &token))) {
+            Ok(result) => result,
+            Err(payload) => {
+                // The engines may be left in a broken state; reload them for the next job.
+                self.engines = None;
+                Err(anyhow!("internal error: {}", panic_message(payload.as_ref())))
             }
-            Err(e) => {
-                m.status = Status::Failed;
-                m.error = Some(format!("{e:#}"));
-            }
-        });
-        if let Ok(meta) = updated {
-            (self.notify)(JobEvent::Updated { meta });
+        };
+        // Held across the write so `is_busy` never reports idle before the final status lands.
+        let updated = {
+            let mut shared = self.shared.lock().unwrap();
+            let updated = self.library.update(id, |m| match &result {
+                Ok(duration) => {
+                    m.status = Status::Ready;
+                    m.duration_s = *duration;
+                    m.error = None;
+                }
+                Err(_) if token.is_cancelled() => m.status = Status::Cancelled,
+                Err(e) => {
+                    m.status = Status::Failed;
+                    m.error = Some(format!("{e:#}"));
+                }
+            });
+            shared.running = None;
+            updated
+        };
+        match updated {
+            Ok(meta) => (self.notify)(JobEvent::Updated { meta }),
+            Err(e) => eprintln!("meeting {id}: failed to save the final status: {e:#}"),
         }
     }
 
@@ -233,6 +258,16 @@ mod tests {
         }
     }
 
+    struct PanicAsr;
+    impl AsrEngine for PanicAsr {
+        fn transcribe(&self, _clip: &[f32], _o: &AsrOptions) -> annotator_core::Result<String> {
+            panic!("asr exploded");
+        }
+        fn name(&self) -> String {
+            "panic".into()
+        }
+    }
+
     struct Setup {
         _dir: tempfile::TempDir,
         lib: Library,
@@ -241,11 +276,17 @@ mod tests {
         asr_calls: Arc<AtomicUsize>,
     }
 
-    /// `gate`: diarize waits for a message per job; `fail`: diarize errors; `load_fails`: first load errors.
-    fn setup(gate: Option<mpsc::Receiver<()>>, fail: bool, load_fails: bool) -> Setup {
+    fn start(loader: Loader, asr_calls: Arc<AtomicUsize>) -> Setup {
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::new(dir.path().join("meetings"));
         let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let jobs = Jobs::start(lib.clone(), loader, Arc::new(move |e| sink.lock().unwrap().push(e)));
+        Setup { _dir: dir, lib, jobs, events, asr_calls }
+    }
+
+    /// `gate`: diarize waits for a message per job; `fail`: diarize errors; `load_fails`: first load errors.
+    fn setup(gate: Option<mpsc::Receiver<()>>, fail: bool, load_fails: bool) -> Setup {
         let asr_calls = Arc::new(AtomicUsize::new(0));
         let gate = Mutex::new(gate);
         let loads = AtomicUsize::new(0);
@@ -260,9 +301,7 @@ mod tests {
                 vad: Box::new(FakeVad),
             })
         });
-        let sink = events.clone();
-        let jobs = Jobs::start(lib.clone(), loader, Arc::new(move |e| sink.lock().unwrap().push(e)));
-        Setup { _dir: dir, lib, jobs, events, asr_calls }
+        start(loader, asr_calls)
     }
 
     fn meeting(lib: &Library) -> Meta {
@@ -294,7 +333,17 @@ mod tests {
         assert!((done.duration_s - 2.0).abs() < 0.01);
         let t = s.lib.load_transcript(&m.id).unwrap().unwrap();
         assert_eq!(t.segments[0].text, "rapat dimulai");
-        let events = s.events.lock().unwrap();
+        // The status is on disk before the event is sent.
+        let start = Instant::now();
+        let events = loop {
+            let events = s.events.lock().unwrap();
+            if events.iter().any(|e| matches!(e, JobEvent::Updated { meta } if meta.status == Status::Ready)) {
+                break events;
+            }
+            drop(events);
+            assert!(start.elapsed() < Duration::from_secs(10), "no ready event");
+            std::thread::sleep(Duration::from_millis(10));
+        };
         let statuses: Vec<Status> = events
             .iter()
             .filter_map(|e| match e {
@@ -322,9 +371,13 @@ mod tests {
         assert!(s.jobs.enqueue(&m.id, None).is_err());
         assert!(s.jobs.is_busy(&m.id));
         tx.send(()).unwrap();
-        wait_for(&s.lib, &m.id, Status::Ready);
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(!s.jobs.is_busy(&m.id));
+        // Not busy must imply the final status is already written.
+        let start = Instant::now();
+        while s.jobs.is_busy(&m.id) {
+            assert!(start.elapsed() < Duration::from_secs(10), "still busy");
+            std::thread::yield_now();
+        }
+        assert_eq!(s.lib.load(&m.id).unwrap().status, Status::Ready);
     }
 
     #[test]
@@ -347,15 +400,72 @@ mod tests {
         let s = setup(Some(rx), false, false);
         let first = meeting(&s.lib);
         let second = meeting(&s.lib);
+        let third = meeting(&s.lib);
         s.jobs.enqueue(&first.id, None).unwrap();
         s.jobs.enqueue(&second.id, None).unwrap();
+        s.jobs.enqueue(&third.id, None).unwrap();
         wait_for(&s.lib, &first.id, Status::Transcribing);
         s.jobs.cancel(&second.id).unwrap();
         assert_eq!(s.lib.load(&second.id).unwrap().status, Status::Cancelled);
         tx.send(()).unwrap();
-        wait_for(&s.lib, &first.id, Status::Ready);
-        std::thread::sleep(Duration::from_millis(100));
+        tx.send(()).unwrap();
+        // FIFO: the third being done means the second entry was consumed and skipped.
+        wait_for(&s.lib, &third.id, Status::Ready);
+        assert_eq!(s.lib.load(&first.id).unwrap().status, Status::Ready);
         assert_eq!(s.lib.load(&second.id).unwrap().status, Status::Cancelled);
+        assert_eq!(s.asr_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn requeue_after_cancel_runs_once() {
+        let (tx, rx) = mpsc::channel();
+        let s = setup(Some(rx), false, false);
+        let first = meeting(&s.lib);
+        let second = meeting(&s.lib);
+        let third = meeting(&s.lib);
+        s.jobs.enqueue(&first.id, None).unwrap();
+        wait_for(&s.lib, &first.id, Status::Transcribing);
+        s.jobs.enqueue(&second.id, None).unwrap();
+        s.jobs.cancel(&second.id).unwrap();
+        s.jobs.enqueue(&second.id, None).unwrap();
+        s.jobs.enqueue(&third.id, None).unwrap();
+        for _ in 0..3 {
+            tx.send(()).unwrap();
+        }
+        wait_for(&s.lib, &third.id, Status::Ready);
+        assert_eq!(s.lib.load(&second.id).unwrap().status, Status::Ready);
+        assert_eq!(s.asr_calls.load(Ordering::SeqCst), 3);
+        let second_ready = s
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, JobEvent::Updated { meta } if meta.id == second.id && meta.status == Status::Ready))
+            .count();
+        assert_eq!(second_ready, 1);
+    }
+
+    #[test]
+    fn panic_fails_the_job_and_the_next_job_reloads_engines() {
+        let asr_calls = Arc::new(AtomicUsize::new(0));
+        let calls = asr_calls.clone();
+        let loads = AtomicUsize::new(0);
+        let loader: Loader = Box::new(move || {
+            let asr: Box<dyn AsrEngine> = if loads.fetch_add(1, Ordering::SeqCst) == 0 {
+                Box::new(PanicAsr)
+            } else {
+                Box::new(FakeAsr(calls.clone()))
+            };
+            Ok(LoadedEngines { asr, diarizer: Box::new(FakeDiarizer { gate: None, fail: false }), vad: Box::new(FakeVad) })
+        });
+        let s = start(loader, asr_calls);
+        let a = meeting(&s.lib);
+        let b = meeting(&s.lib);
+        s.jobs.enqueue(&a.id, None).unwrap();
+        let failed = wait_for(&s.lib, &a.id, Status::Failed);
+        assert!(failed.error.unwrap().starts_with("internal error: "));
+        s.jobs.enqueue(&b.id, None).unwrap();
+        wait_for(&s.lib, &b.id, Status::Ready);
         assert_eq!(s.asr_calls.load(Ordering::SeqCst), 1);
     }
 
