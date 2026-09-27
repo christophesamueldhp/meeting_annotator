@@ -18,6 +18,7 @@ use crate::library::{Library, Meta, Status};
 
 pub struct LoadedEngines {
     pub asr: Box<dyn AsrEngine>,
+    pub concurrency: usize,
     pub diarizer: Box<dyn Diarizer>,
     pub vad: Box<dyn VoiceDetector>,
 }
@@ -249,6 +250,7 @@ impl Worker {
             },
             &Options {
                 num_speakers: meta.num_speakers,
+                concurrency: engines.concurrency,
                 ..Options::default()
             },
             token,
@@ -365,6 +367,7 @@ mod tests {
             }
             Ok(LoadedEngines {
                 asr: Box::new(FakeAsr(calls.clone())),
+                concurrency: 1,
                 diarizer: Box::new(FakeDiarizer {
                     gate: gate.lock().unwrap().take().map(Mutex::new),
                     fail,
@@ -550,6 +553,7 @@ mod tests {
             };
             Ok(LoadedEngines {
                 asr,
+                concurrency: 1,
                 diarizer: Box::new(FakeDiarizer {
                     gate: None,
                     fail: false,

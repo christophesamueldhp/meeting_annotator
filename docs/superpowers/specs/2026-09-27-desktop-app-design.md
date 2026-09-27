@@ -30,7 +30,7 @@ Out of scope:
 - **Sub-project 3:** LLM notes, retention and consent settings, signing and notarization, auto-update, bundling models in the installer.
 - **Later:**
   - Windows
-  - cloud or remote ASR in the app. OpenRouter stays a developer tool via the CLI. A self-hosted inference server is planned as a later engine.
+  - a self-hosted inference server as the app's ASR engine, replacing OpenRouter (§3)
   - microphone device selection (the app uses the macOS default input and shows its name)
   - a language picker (the app uses the core default, `id`)
   - search across meetings
@@ -42,13 +42,14 @@ Out of scope:
 | Split | Sub-project 2 is split into 2a (this spec) and 2b (system audio, dual track, live draft) |
 | Layout | Sidebar (Record, Import, meeting list) plus a detail pane (layout A) |
 | UI language | English; all UI strings in one module |
-| Engine | Local Whisper only (`config::default_final_model()`), in-process via `annotator-core` |
+| Engine | OpenRouter (default open-weight model) when `OPENROUTER_API_KEY` is set, read from the environment or `.env` found from the working directory (developer phase until the self-hosted server exists); local Whisper (`config::default_final_model()`) otherwise, in-process via `annotator-core`. VAD and diarization always run locally |
+| Privacy | With OpenRouter the meeting audio leaves the device |
 | Storage | One folder per meeting with JSON files; no database |
 | Editing | Rename speaker, move segment, edit text, play from timestamp |
 | Final pass | Automatic on Stop or import; cancellable; "Transcribe again" re-runs it |
-| Models | Downloaded in-app on first launch (about 1.1 GB) |
+| Models | Downloaded in-app on first launch: VAD and diarization (about 35 MB), plus Whisper (about 1.1 GB) only when OpenRouter is not used |
 | Export | Markdown, JSON, DOCX |
-| New dependencies (approved) | Rust: `tauri` 2, `tauri-plugin-dialog`, `cpal`, `hound`, `docx-rs`. Frontend: React, TypeScript, Vite, `@tauri-apps/api`, `@tauri-apps/plugin-dialog`, `@tauri-apps/cli` |
+| New dependencies (approved) | Rust: `tauri` 2, `tauri-plugin-dialog`, `cpal`, `hound`, `docx-rs`, `dotenvy`. Frontend: React, TypeScript, Vite, `@tauri-apps/api`, `@tauri-apps/plugin-dialog`, `@tauri-apps/cli` |
 
 ## 4. Architecture
 

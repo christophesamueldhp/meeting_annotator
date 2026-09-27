@@ -94,6 +94,7 @@ dependencies = [
  "cpal",
  "dirs 6.0.0",
  "docx-rs",
+ "dotenvy",
  "hound",
  "serde",
  "serde_json",

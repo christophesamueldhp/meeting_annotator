@@ -13,7 +13,7 @@ export const S = {
   delete: "Delete",
 
   setupTitle: "Download speech models",
-  setupBody: "Transcription runs on this Mac. The models are downloaded once, about 1.1 GB in total.",
+  setupBody: "Speaker separation runs on this Mac. Its models are downloaded once.",
   download: "Download",
   retry: "Retry",
   setupHint: "If the connection drops, press Retry. The download continues where it stopped.",

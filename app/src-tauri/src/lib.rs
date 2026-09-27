@@ -16,6 +16,14 @@ use jobs::{JobEvent, Jobs};
 use library::Library;
 
 pub fn run() {
+    match dotenvy::dotenv() {
+        Ok(_) => {}
+        Err(e) if e.not_found() => {}
+        // A parse error's message quotes the whole line, which may hold the API key.
+        Err(dotenvy::Error::LineParse(_, at)) => eprintln!("reading .env failed at index {at}"),
+        Err(e) => eprintln!("reading .env failed: {e}"),
+    }
+    let asr = setup::Asr::from_env();
     let library = Library::new(Library::default_root());
     if let Err(e) = library.recover_after_crash(recorder::recover) {
         eprintln!("crash recovery failed: {e:#}");
@@ -31,12 +39,15 @@ pub fn run() {
                     progress @ JobEvent::Progress { .. } => handle.emit(JOB_PROGRESS, progress),
                 };
             });
-            let loader: jobs::Loader =
-                Box::new(|| setup::load_engines(&ModelStore::new(ModelStore::default_dir())?));
+            let loader_asr = asr.clone();
+            let loader: jobs::Loader = Box::new(move || {
+                setup::load_engines(&ModelStore::new(ModelStore::default_dir())?, &loader_asr)
+            });
             app.manage(AppState {
                 jobs: Jobs::start(library.clone(), loader, notify),
                 library,
                 store,
+                asr,
                 recording: Mutex::new(None),
                 downloading: AtomicBool::new(false),
             });

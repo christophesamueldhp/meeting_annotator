@@ -32,6 +32,7 @@ const RECORDING_TITLE: &str = "● Recording · Meeting Annotator";
 pub struct AppState {
     pub library: Library,
     pub store: ModelStore,
+    pub asr: setup::Asr,
     pub jobs: Jobs,
     pub recording: Mutex<Option<(String, Recorder)>>,
     pub downloading: AtomicBool,
@@ -90,7 +91,7 @@ fn is_recording(state: &AppState, id: &str) -> bool {
 
 #[tauri::command]
 pub fn setup_status(state: State<AppState>) -> Vec<MissingModel> {
-    setup::missing(&state.store)
+    setup::missing(&state.store, &state.asr)
 }
 
 #[tauri::command]
@@ -98,11 +99,12 @@ pub fn download_models(app: AppHandle, state: State<AppState>) {
     if state.downloading.swap(true, Ordering::SeqCst) {
         return;
     }
+    let asr = state.asr.clone();
     thread::spawn(move || {
         let result = ModelStore::new(ModelStore::default_dir())
             .map_err(anyhow::Error::from)
             .and_then(|store| {
-                setup::download_missing(&store, &|p| {
+                setup::download_missing(&store, &asr, &|p| {
                     let _ = app.emit(SETUP_PROGRESS, p);
                 })
             });
