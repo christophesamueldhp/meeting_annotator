@@ -293,7 +293,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use annotator_core::transcript::{AudioInfo, EngineInfo, Segment};
 
