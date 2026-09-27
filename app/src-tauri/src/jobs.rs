@@ -241,7 +241,7 @@ impl Worker {
         let transcript = pipeline::run(
             &Inputs {
                 main: self.library.audio_path(&meta),
-                system: None,
+                system: self.library.system_audio_path(&meta),
             },
             &Engines {
                 asr: engines.asr.as_ref(),
@@ -676,5 +676,30 @@ mod tests {
         assert!(failed.error.unwrap().contains("models missing"));
         s.jobs.enqueue(&m.id, None).unwrap();
         wait_for(&s.lib, &m.id, Status::Ready);
+    }
+
+    #[test]
+    fn online_meeting_labels_the_owner_track() {
+        let s = setup(None, false, false);
+        let m = meeting(&s.lib);
+        let m = s
+            .lib
+            .update(&m.id, |m| {
+                m.system_audio_file = Some(crate::library::SYSTEM_AUDIO.into())
+            })
+            .unwrap();
+        std::fs::write(
+            s.lib.system_audio_path(&m).unwrap(),
+            annotator_core::audio::wav_bytes_16k(&vec![0.1f32; 16_000 * 2]),
+        )
+        .unwrap();
+        s.jobs.enqueue(&m.id, None).unwrap();
+        wait_for(&s.lib, &m.id, Status::Ready);
+        let t = s.lib.load_transcript(&m.id).unwrap().unwrap();
+        // Both tracks say the same two words; echo removal ignores mic segments under three words.
+        let mut labels: Vec<&str> = t.segments.iter().map(|s| s.speaker.as_str()).collect();
+        labels.sort();
+        assert_eq!(labels, vec!["Saya", "spk0"]);
+        assert_eq!(t.audio.inputs.len(), 2);
     }
 }
