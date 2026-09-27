@@ -1,0 +1,84 @@
+pub mod commands;
+pub mod export;
+pub mod jobs;
+pub mod library;
+pub mod recorder;
+pub mod setup;
+
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+use annotator_core::models::ModelStore;
+use tauri::{Emitter, Manager, RunEvent};
+
+use commands::{AppState, JOB_PROGRESS, MEETING_UPDATED};
+use jobs::{JobEvent, Jobs};
+use library::Library;
+
+pub fn run() {
+    match dotenvy::dotenv() {
+        Ok(_) => {}
+        Err(e) if e.not_found() => {}
+        // A parse error's message quotes the whole line, which may hold the API key.
+        Err(dotenvy::Error::LineParse(_, at)) => eprintln!("reading .env failed at index {at}"),
+        Err(e) => eprintln!("reading .env failed: {e}"),
+    }
+    let asr = setup::Asr::from_env();
+    let library = Library::new(Library::default_root());
+    if let Err(e) = library.recover_after_crash(recorder::recover) {
+        eprintln!("crash recovery failed: {e:#}");
+    }
+    let store = ModelStore::new(ModelStore::default_dir()).expect("model store");
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let notify: jobs::Notify = Arc::new(move |event| {
+                let _ = match event {
+                    JobEvent::Updated { meta } => handle.emit(MEETING_UPDATED, meta),
+                    progress @ JobEvent::Progress { .. } => handle.emit(JOB_PROGRESS, progress),
+                };
+            });
+            let loader_asr = asr.clone();
+            let loader: jobs::Loader = Box::new(move || {
+                setup::load_engines(&ModelStore::new(ModelStore::default_dir())?, &loader_asr)
+            });
+            app.manage(AppState {
+                jobs: Jobs::start(library.clone(), loader, notify),
+                library,
+                store,
+                asr,
+                recording: Mutex::new(None),
+                downloading: AtomicBool::new(false),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::setup_status,
+            commands::download_models,
+            commands::list_meetings,
+            commands::get_meeting,
+            commands::start_recording,
+            commands::stop_recording,
+            commands::import_audio,
+            commands::transcribe,
+            commands::cancel_job,
+            commands::rename_meeting,
+            commands::rename_speaker,
+            commands::move_segment,
+            commands::edit_segment_text,
+            commands::delete_meeting,
+            commands::export_meeting,
+            commands::open_mic_settings,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building the app")
+        .run(|app, event| {
+            // Closing the window and Cmd+Q both end here; save a running recording first.
+            if let RunEvent::Exit = event
+                && let Err(e) = commands::save_on_exit(&app.state::<AppState>())
+            {
+                eprintln!("stopping the recording on exit failed: {e:#}");
+            }
+        });
+}

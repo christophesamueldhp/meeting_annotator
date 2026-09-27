@@ -1,0 +1,168 @@
+import { useCallback, useEffect, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { api, errorText, events, PERMISSION_DENIED, type JobProgress, type Meta, type MissingModel } from "./api";
+import { MicBlocked, RecordingElsewhere, RecordingPane } from "./components/RecordingPane";
+import { ProgressPane } from "./components/ProgressPane";
+import { SetupScreen } from "./components/SetupScreen";
+import { Sidebar } from "./components/Sidebar";
+import { StatusPane } from "./components/StatusPane";
+import { Toast } from "./components/Toast";
+import { TranscriptPane } from "./components/TranscriptPane";
+import { meetingTitle } from "./format";
+import { S } from "./strings";
+import { useEvent } from "./useEvent";
+
+const AUDIO_EXTENSIONS = ["wav", "mp3", "m4a", "aac", "mp4", "flac", "ogg"];
+
+export default function App() {
+  const [missing, setMissing] = useState<MissingModel[] | null>(null);
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const check = useCallback(() => {
+    api.setupStatus().then(setMissing).catch((e) => setSetupError(errorText(e)));
+  }, []);
+  useEffect(check, [check]);
+  if (setupError) return <p className="empty error-text">{setupError}</p>;
+  if (missing === null) return null;
+  return missing.length > 0 ? <SetupScreen missing={missing} onDone={check} /> : <Main />;
+}
+
+interface Recording {
+  id: string;
+  device: string;
+  startedAt: number;
+  speakers: number | null;
+}
+
+function Main() {
+  const [meetings, setMeetings] = useState<Meta[]>([]);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [recording, setRecording] = useState<Recording | null>(null);
+  const [progress, setProgress] = useState<Record<string, JobProgress>>({});
+  const [toast, setToast] = useState<string | null>(null);
+  const [micBlocked, setMicBlocked] = useState(false);
+  const fail = (e: unknown) => setToast(errorText(e));
+
+  useEffect(() => {
+    api.listMeetings().then(setMeetings).catch(fail);
+  }, []);
+  useEvent(events.meetingUpdated, (meta) => {
+    setMeetings((list) => upsert(list, meta));
+    if (meta.status === "queued") {
+      setProgress(({ [meta.id]: _stale, ...rest }) => rest);
+    }
+  });
+  useEvent(events.jobProgress, (p) => setProgress((all) => ({ ...all, [p.id]: p })));
+  useEvent(events.recordingError, (message) => {
+    if (message === PERMISSION_DENIED) setMicBlocked(true);
+    else setToast(message);
+    void stopRecording(recording?.speakers ?? null);
+  });
+
+  async function startRecording() {
+    setMicBlocked(false);
+    try {
+      const started = await api.startRecording(meetingTitle(new Date()));
+      setRecording({ id: started.meta.id, device: started.device, startedAt: Date.now(), speakers: null });
+      setSelected(started.meta.id);
+    } catch (e) {
+      if (errorText(e) === PERMISSION_DENIED) setMicBlocked(true);
+      else fail(e);
+    }
+  }
+
+  async function stopRecording(numSpeakers: number | null) {
+    // Clear only after the backend confirms, so the pane doesn't flash to StatusPane
+    // in between (meta.status is still "recording" until this resolves).
+    try {
+      await api.stopRecording(numSpeakers);
+    } catch (e) {
+      fail(e);
+    }
+    setRecording(null);
+  }
+
+  async function importFile() {
+    try {
+      const path = await open({ multiple: false, directory: false, filters: [{ name: S.audioFiles, extensions: AUDIO_EXTENSIONS }] });
+      if (typeof path !== "string") return;
+      setSelected((await api.importAudio(path)).id);
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  async function transcribe(id: string, numSpeakers: number | null) {
+    try {
+      await api.transcribe(id, numSpeakers);
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  async function remove(id: string) {
+    try {
+      await api.deleteMeeting(id);
+      setMeetings((list) => list.filter((m) => m.id !== id));
+      setSelected(null);
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  const meta = meetings.find((m) => m.id === selected);
+  let pane;
+  if (micBlocked) {
+    pane = <MicBlocked onOpen={() => api.openMicSettings().catch(fail)} onDismiss={() => setMicBlocked(false)} />;
+  } else if (!meta) {
+    pane = <p className="empty muted">{S.empty}</p>;
+  } else if (recording?.id === meta.id) {
+    pane = (
+      <RecordingPane
+        device={recording.device}
+        startedAt={recording.startedAt}
+        speakers={recording.speakers}
+        onSpeakersChange={(n) => setRecording((r) => r && { ...r, speakers: n })}
+        onStop={stopRecording}
+      />
+    );
+  } else if (meta.status === "recording") {
+    pane = <RecordingElsewhere key={meta.id} meta={meta} onStop={() => stopRecording(null)} />;
+  } else if (meta.status === "queued" || meta.status === "transcribing") {
+    pane = <ProgressPane meta={meta} progress={progress[meta.id]} onCancel={() => api.cancelJob(meta.id).catch(fail)} />;
+  } else if (meta.status === "ready") {
+    pane = (
+      <TranscriptPane
+        key={meta.id}
+        meta={meta}
+        onError={fail}
+        onNotice={setToast}
+        onTranscribe={(n) => transcribe(meta.id, n)}
+        onDelete={() => remove(meta.id)}
+        onRenamed={(m) => setMeetings((list) => upsert(list, m))}
+      />
+    );
+  } else {
+    pane = <StatusPane key={meta.id} meta={meta} onTranscribe={(n) => transcribe(meta.id, n)} onDelete={() => remove(meta.id)} />;
+  }
+
+  return (
+    <div className="app">
+      <Sidebar
+        meetings={meetings}
+        selected={selected}
+        recording={recording !== null}
+        progress={progress}
+        onSelect={setSelected}
+        onRecord={startRecording}
+        onImport={importFile}
+      />
+      <main className="pane">{pane}</main>
+      {toast && <Toast message={toast} onClose={() => setToast(null)} />}
+    </div>
+  );
+}
+
+/** Replaces or adds a meeting, keeping newest first (ids are creation times). */
+function upsert(list: Meta[], meta: Meta): Meta[] {
+  return [meta, ...list.filter((m) => m.id !== meta.id)].sort((a, b) => Number(b.id) - Number(a.id));
+}

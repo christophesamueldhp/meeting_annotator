@@ -1,6 +1,6 @@
 """Compares the Rust CLI (`annotator transcribe`) with the Python harness on the same data.
 
-Usage: uv run --extra report python -m meeting_eval.parity --cli ../core/target/release/annotator [--limit 200]
+Usage: uv run --extra report python -m meeting_eval.parity --cli ../target/release/annotator [--limit 200]
 """
 import argparse
 import json

@@ -1,0 +1,638 @@
+//! Meeting folders on disk: `meta.json`, the audio file and `transcript.json`.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use annotator_core::transcript::Transcript;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+const META: &str = "meta.json";
+const TRANSCRIPT: &str = "transcript.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Recording,
+    Recovered,
+    Queued,
+    Transcribing,
+    Ready,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    Recorded,
+    Imported,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Meta {
+    pub version: u32,
+    pub id: String,
+    pub title: String,
+    pub created_at: u64,
+    pub duration_s: f64,
+    pub source: Source,
+    pub original_name: Option<String>,
+    pub audio_file: String,
+    pub status: Status,
+    pub error: Option<String>,
+    pub num_speakers: Option<usize>,
+    pub speaker_names: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Speaker {
+    pub label: String,
+    pub name: String,
+}
+
+#[derive(Clone)]
+pub struct Library {
+    root: PathBuf,
+    /// Serializes reads-modify-writes across all clones (background job + Tauri commands).
+    lock: Arc<Mutex<()>>,
+}
+
+impl Library {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// `<data dir>/meeting-annotator/meetings`, next to the models directory.
+    pub fn default_root() -> PathBuf {
+        dirs::data_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("meeting-annotator")
+            .join("meetings")
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn audio_path(&self, meta: &Meta) -> PathBuf {
+        self.root.join(&meta.id).join(&meta.audio_file)
+    }
+
+    /// Meeting ids are creation times in milliseconds, so only digits are valid.
+    fn dir(&self, id: &str) -> Result<PathBuf> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("invalid meeting id {id:?}");
+        }
+        Ok(self.root.join(id))
+    }
+
+    /// Creates the folder and `meta.json`; the caller writes the audio file.
+    pub fn create(
+        &self,
+        title: &str,
+        source: Source,
+        audio_ext: &str,
+        original_name: Option<String>,
+        status: Status,
+    ) -> Result<Meta> {
+        fs::create_dir_all(&self.root)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let mut millis = now.as_millis() as u64;
+        let id = loop {
+            let id = millis.to_string();
+            match fs::create_dir(self.root.join(&id)) {
+                Ok(()) => break id,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => millis += 1,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let meta = Meta {
+            version: 1,
+            id,
+            title: title.to_string(),
+            created_at: now.as_secs(),
+            duration_s: 0.0,
+            source,
+            original_name,
+            audio_file: format!("audio.{audio_ext}"),
+            status,
+            error: None,
+            num_speakers: None,
+            speaker_names: BTreeMap::new(),
+        };
+        self.save(&meta)?;
+        Ok(meta)
+    }
+
+    /// All meetings, newest first; folders without a readable `meta.json` are skipped.
+    pub fn list(&self) -> Result<Vec<Meta>> {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return Ok(Vec::new());
+        };
+        let mut out: Vec<Meta> = entries
+            .flatten()
+            .filter_map(|e| self.load(&e.file_name().to_string_lossy()).ok())
+            .collect();
+        out.sort_by_key(|m| std::cmp::Reverse(m.id.parse::<u64>().unwrap_or(0)));
+        Ok(out)
+    }
+
+    pub fn load(&self, id: &str) -> Result<Meta> {
+        let path = self.dir(id)?.join(META);
+        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let meta: Meta =
+            serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        if Path::new(&meta.audio_file).file_name() != Some(OsStr::new(&meta.audio_file)) {
+            bail!(
+                "invalid audio_file {:?} in {}",
+                meta.audio_file,
+                path.display()
+            );
+        }
+        Ok(meta)
+    }
+
+    pub fn save(&self, meta: &Meta) -> Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        self.save_locked(meta)
+    }
+
+    fn save_locked(&self, meta: &Meta) -> Result<()> {
+        write_atomic(
+            &self.dir(&meta.id)?.join(META),
+            serde_json::to_string_pretty(meta)?.as_bytes(),
+        )
+    }
+
+    pub fn update(&self, id: &str, f: impl FnOnce(&mut Meta)) -> Result<Meta> {
+        let _guard = self.lock.lock().unwrap();
+        let mut meta = self.load(id)?;
+        f(&mut meta);
+        self.save_locked(&meta)?;
+        Ok(meta)
+    }
+
+    pub fn has_transcript(&self, id: &str) -> bool {
+        self.dir(id).is_ok_and(|d| d.join(TRANSCRIPT).exists())
+    }
+
+    pub fn load_transcript(&self, id: &str) -> Result<Option<Transcript>> {
+        let path = self.dir(id)?.join(TRANSCRIPT);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        Ok(Some(
+            serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?,
+        ))
+    }
+
+    pub fn save_transcript(&self, id: &str, t: &Transcript) -> Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        self.save_transcript_locked(id, t)
+    }
+
+    fn save_transcript_locked(&self, id: &str, t: &Transcript) -> Result<()> {
+        write_atomic(&self.dir(id)?.join(TRANSCRIPT), t.to_json().as_bytes())
+    }
+
+    /// Removes the meeting folder with its audio and all derived data.
+    pub fn delete(&self, id: &str) -> Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        fs::remove_dir_all(self.dir(id)?)?;
+        Ok(())
+    }
+
+    /// An empty name removes the custom name, so the default label shows again.
+    pub fn rename_speaker(&self, id: &str, label: &str, name: &str) -> Result<Meta> {
+        let name = name.trim();
+        self.update(id, |m| {
+            if name.is_empty() {
+                m.speaker_names.remove(label);
+            } else {
+                m.speaker_names.insert(label.to_string(), name.to_string());
+            }
+        })
+    }
+
+    /// Repairs state left by a crash: unfinished recordings become `recovered`
+    /// (or `failed` if the audio can't be repaired); interrupted jobs become `failed`,
+    /// or `ready` if a transcript from an earlier run already exists.
+    pub fn recover_after_crash(&self, repair_wav: impl Fn(&Path) -> Result<f64>) -> Result<()> {
+        for meta in self.list()? {
+            let result = match meta.status {
+                Status::Recording => {
+                    let repaired = repair_wav(&self.audio_path(&meta));
+                    self.update(&meta.id, |m| match repaired {
+                        Ok(duration) => {
+                            m.status = Status::Recovered;
+                            m.duration_s = duration;
+                        }
+                        Err(e) => {
+                            m.status = Status::Failed;
+                            m.error = Some(format!("Recording could not be recovered: {e}"));
+                        }
+                    })
+                }
+                Status::Queued | Status::Transcribing => {
+                    let has_transcript = self.has_transcript(&meta.id);
+                    self.update(&meta.id, |m| {
+                        if has_transcript {
+                            m.status = Status::Ready;
+                            m.error = Some("Interrupted; showing the previous transcript.".into());
+                        } else {
+                            m.status = Status::Failed;
+                            m.error = Some("Interrupted".into());
+                        }
+                    })
+                }
+                _ => continue,
+            };
+            if let Err(e) = result {
+                eprintln!(
+                    "recover_after_crash: failed to update meeting {}: {e:#}",
+                    meta.id
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn edit_transcript(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut Transcript) -> Result<()>,
+    ) -> Result<Transcript> {
+        let _guard = self.lock.lock().unwrap();
+        let mut t = self
+            .load_transcript(id)?
+            .context("this meeting has no transcript yet")?;
+        edit(&mut t)?;
+        self.save_transcript_locked(id, &t)?;
+        Ok(t)
+    }
+}
+
+/// Assigns a segment to `label`, or to a new speaker when `label` is `None`.
+/// `speaker_names` is consulted too, so a new speaker never reuses a label that
+/// still carries a custom name from an earlier, now-orphaned assignment.
+pub fn move_segment(
+    t: &mut Transcript,
+    index: usize,
+    label: Option<&str>,
+    speaker_names: &BTreeMap<String, String>,
+) -> Result<()> {
+    let label = label.map_or_else(|| next_label(t, speaker_names), str::to_string);
+    let seg = t.segments.get_mut(index).context("segment not found")?;
+    seg.speaker = label;
+    Ok(())
+}
+
+pub fn set_text(t: &mut Transcript, index: usize, text: &str) -> Result<()> {
+    let seg = t.segments.get_mut(index).context("segment not found")?;
+    seg.text = text.trim().to_string();
+    Ok(())
+}
+
+fn next_label(t: &Transcript, speaker_names: &BTreeMap<String, String>) -> String {
+    let max = t
+        .segments
+        .iter()
+        .map(|s| s.speaker.as_str())
+        .chain(speaker_names.keys().map(String::as_str))
+        .filter_map(|s| s.strip_prefix("spk")?.parse::<usize>().ok())
+        .max();
+    format!("spk{}", max.map_or(0, |n| n + 1))
+}
+
+/// The user's name for a pipeline label, else "Speaker N" for `spk{N-1}`, else the label.
+pub fn display_name(meta: &Meta, label: &str) -> String {
+    if let Some(name) = meta.speaker_names.get(label) {
+        return name.clone();
+    }
+    match label
+        .strip_prefix("spk")
+        .and_then(|n| n.parse::<usize>().ok())
+    {
+        Some(n) => format!("Speaker {}", n + 1),
+        None => label.to_string(),
+    }
+}
+
+/// Speakers in order of first appearance, with display names.
+pub fn speakers(meta: &Meta, t: &Transcript) -> Vec<Speaker> {
+    let mut out: Vec<Speaker> = Vec::new();
+    for seg in &t.segments {
+        if !out.iter().any(|s| s.label == seg.speaker) {
+            out.push(Speaker {
+                label: seg.speaker.clone(),
+                name: display_name(meta, &seg.speaker),
+            });
+        }
+    }
+    out
+}
+
+/// Copy of the transcript with display names in place of labels, for export.
+pub fn named(meta: &Meta, t: &Transcript) -> Transcript {
+    let mut t = t.clone();
+    for seg in &mut t.segments {
+        seg.speaker = display_name(meta, &seg.speaker);
+    }
+    t
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let mut file = File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use annotator_core::transcript::{AudioInfo, EngineInfo, Segment};
+
+    pub(crate) fn transcript(labels: &[&str]) -> Transcript {
+        Transcript {
+            version: 1,
+            audio: AudioInfo {
+                inputs: vec!["audio.wav".into()],
+                duration_s: 9.0,
+            },
+            engine: EngineInfo {
+                asr: "fake".into(),
+                diarizer: "fake".into(),
+            },
+            segments: labels
+                .iter()
+                .enumerate()
+                .map(|(i, l)| Segment {
+                    speaker: l.to_string(),
+                    start: i as f64,
+                    end: i as f64 + 1.0,
+                    text: format!("text {i}"),
+                })
+                .collect(),
+        }
+    }
+
+    fn lib() -> (tempfile::TempDir, Library) {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("meetings"));
+        (dir, lib)
+    }
+
+    #[test]
+    fn create_list_load_delete() {
+        let (_d, lib) = lib();
+        let a = lib
+            .create("First", Source::Recorded, "wav", None, Status::Recording)
+            .unwrap();
+        let b = lib
+            .create(
+                "Second",
+                Source::Imported,
+                "m4a",
+                Some("call.m4a".into()),
+                Status::Queued,
+            )
+            .unwrap();
+        assert_ne!(a.id, b.id);
+        assert_eq!(b.audio_file, "audio.m4a");
+        assert_eq!(lib.audio_path(&b), lib.root().join(&b.id).join("audio.m4a"));
+        let ids: Vec<_> = lib.list().unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![b.id.clone(), a.id.clone()]); // newest first
+        assert_eq!(lib.load(&a.id).unwrap(), a);
+        lib.delete(&a.id).unwrap();
+        assert!(!lib.root().join(&a.id).exists());
+        assert_eq!(lib.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rejects_ids_that_are_not_meeting_folders() {
+        let (_d, lib) = lib();
+        for bad in ["", "..", "../x", "12/34", "abc"] {
+            assert!(lib.load(bad).is_err(), "{bad:?}");
+            assert!(lib.delete(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn saves_atomically_and_ignores_leftover_temp_files() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Recording)
+            .unwrap();
+        std::fs::write(lib.root().join(&m.id).join("meta.json.tmp"), "{broken").unwrap();
+        let m2 = lib.update(&m.id, |m| m.title = "Renamed".into()).unwrap();
+        assert_eq!(lib.load(&m.id).unwrap(), m2);
+        assert!(!lib.root().join(&m.id).join("meta.json.tmp").exists());
+        std::fs::create_dir(lib.root().join("not-a-meeting")).unwrap();
+        assert_eq!(lib.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn transcript_roundtrip() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        assert!(lib.load_transcript(&m.id).unwrap().is_none());
+        let t = transcript(&["spk0", "spk1"]);
+        lib.save_transcript(&m.id, &t).unwrap();
+        assert_eq!(lib.load_transcript(&m.id).unwrap(), Some(t));
+    }
+
+    #[test]
+    fn speakers_use_names_then_default_labels() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let m = lib.rename_speaker(&m.id, "spk1", "  Budi ").unwrap();
+        let t = transcript(&["spk1", "spk0", "spk1"]);
+        let speakers = speakers(&m, &t);
+        assert_eq!(
+            speakers,
+            vec![
+                Speaker {
+                    label: "spk1".into(),
+                    name: "Budi".into()
+                },
+                Speaker {
+                    label: "spk0".into(),
+                    name: "Speaker 1".into()
+                },
+            ]
+        );
+        let named = named(&m, &t);
+        assert_eq!(named.segments[0].speaker, "Budi");
+        assert_eq!(named.segments[1].speaker, "Speaker 1");
+        // an empty name restores the default
+        let m = lib.rename_speaker(&m.id, "spk1", " ").unwrap();
+        assert!(m.speaker_names.is_empty());
+        assert_eq!(display_name(&m, "Saya"), "Saya");
+    }
+
+    #[test]
+    fn crash_recovery_fixes_unfinished_states() {
+        let (_d, lib) = lib();
+        let rec = lib
+            .create("R", Source::Recorded, "wav", None, Status::Recording)
+            .unwrap();
+        let bad = lib
+            .create("B", Source::Recorded, "wav", None, Status::Recording)
+            .unwrap();
+        let job = lib
+            .create("J", Source::Recorded, "wav", None, Status::Transcribing)
+            .unwrap();
+        let queued = lib
+            .create("Q", Source::Imported, "mp3", None, Status::Queued)
+            .unwrap();
+        let done = lib
+            .create("D", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let bad_path = lib.audio_path(&bad);
+        lib.recover_after_crash(|p| {
+            if p == bad_path {
+                anyhow::bail!("no audio")
+            } else {
+                Ok(12.5)
+            }
+        })
+        .unwrap();
+        let rec = lib.load(&rec.id).unwrap();
+        assert_eq!((rec.status, rec.duration_s), (Status::Recovered, 12.5));
+        let bad = lib.load(&bad.id).unwrap();
+        assert_eq!(bad.status, Status::Failed);
+        assert!(bad.error.unwrap().contains("no audio"));
+        for id in [&job.id, &queued.id] {
+            let m = lib.load(id).unwrap();
+            assert_eq!(
+                (m.status, m.error.as_deref()),
+                (Status::Failed, Some("Interrupted"))
+            );
+        }
+        assert_eq!(lib.load(&done.id).unwrap().status, Status::Ready);
+    }
+
+    #[test]
+    fn crash_recovery_keeps_an_existing_transcript_as_ready() {
+        let (_d, lib) = lib();
+        let job = lib
+            .create("J", Source::Recorded, "wav", None, Status::Transcribing)
+            .unwrap();
+        lib.save_transcript(&job.id, &transcript(&["spk0"]))
+            .unwrap();
+        lib.recover_after_crash(|_| Ok(0.0)).unwrap();
+        let m = lib.load(&job.id).unwrap();
+        assert_eq!(m.status, Status::Ready);
+        assert_eq!(
+            m.error.as_deref(),
+            Some("Interrupted; showing the previous transcript.")
+        );
+    }
+
+    #[test]
+    fn move_segment_and_edit_text_persist() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        lib.save_transcript(&m.id, &transcript(&["spk0", "spk1", "spk0"]))
+            .unwrap();
+        lib.edit_transcript(&m.id, |t| {
+            move_segment(t, 1, Some("spk0"), &BTreeMap::new())
+        })
+        .unwrap();
+        let t = lib
+            .edit_transcript(&m.id, |t| set_text(t, 2, "  diperbaiki "))
+            .unwrap();
+        assert_eq!(lib.load_transcript(&m.id).unwrap().unwrap(), t);
+        assert_eq!(t.segments[1].speaker, "spk0");
+        assert_eq!(t.segments[2].text, "diperbaiki");
+    }
+
+    #[test]
+    fn move_to_new_speaker_uses_next_free_label() {
+        let mut t = transcript(&["spk0", "spk3", "Saya"]);
+        move_segment(&mut t, 0, None, &BTreeMap::new()).unwrap();
+        assert_eq!(t.segments[0].speaker, "spk4");
+        assert!(move_segment(&mut t, 9, Some("spk0"), &BTreeMap::new()).is_err());
+        assert!(set_text(&mut t, 9, "x").is_err());
+    }
+
+    #[test]
+    fn move_to_new_speaker_skips_labels_with_a_custom_name() {
+        // spk3 has no segments left but still carries a custom name from an earlier move;
+        // a new speaker must not reuse it even though it's higher than any current label.
+        let mut t = transcript(&["spk0", "spk1"]);
+        let mut names = BTreeMap::new();
+        names.insert("spk3".to_string(), "Charlie".to_string());
+        move_segment(&mut t, 0, None, &names).unwrap();
+        assert_eq!(t.segments[0].speaker, "spk4");
+    }
+
+    #[test]
+    fn edit_without_transcript_is_an_error() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Failed)
+            .unwrap();
+        assert!(lib.edit_transcript(&m.id, |t| set_text(t, 0, "x")).is_err());
+    }
+
+    #[test]
+    fn concurrent_updates_do_not_lose_writes() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let lib = &lib;
+                let id = m.id.clone();
+                scope.spawn(move || {
+                    for i in 0..25 {
+                        let label = format!("t{t}-{i}");
+                        lib.update(&id, |m| {
+                            m.speaker_names.insert(label.clone(), label.clone());
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let m = lib.load(&m.id).unwrap();
+        assert_eq!(
+            m.speaker_names.len(),
+            200,
+            "some concurrent updates were lost"
+        );
+    }
+
+    #[test]
+    fn load_rejects_audio_file_outside_the_meeting_folder() {
+        let (_d, lib) = lib();
+        std::fs::create_dir_all(lib.root().join("1")).unwrap();
+        std::fs::write(
+            lib.root().join("1").join("meta.json"),
+            r#"{"version":1,"id":"1","title":"T","created_at":0,"duration_s":0.0,"source":"recorded","original_name":null,"audio_file":"../x.wav","status":"ready","error":null,"num_speakers":null,"speaker_names":{}}"#,
+        )
+        .unwrap();
+        assert!(lib.load("1").is_err());
+    }
+}

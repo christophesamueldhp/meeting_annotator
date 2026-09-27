@@ -107,6 +107,121 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
     Ok(out)
 }
 
+/// Resamples audio that arrives in chunks (e.g. microphone callbacks) to 16 kHz.
+/// The concatenated output equals [`resample`] over the concatenated input.
+pub struct StreamResampler {
+    resampler: Option<Fft<f32>>,
+    from: u32,
+    pending: Vec<f32>,
+    received: u64,
+    /// Output frames still to drop for the filter's startup delay.
+    skip: usize,
+    emitted: u64,
+}
+
+impl StreamResampler {
+    pub fn new(from: u32) -> Result<Self> {
+        let resampler = if from == SAMPLE_RATE {
+            None
+        } else {
+            Some(
+                Fft::<f32>::new(
+                    from as usize,
+                    SAMPLE_RATE as usize,
+                    1024,
+                    1,
+                    FixedSync::Input,
+                )
+                .map_err(|e| resample_err(from, &e))?,
+            )
+        };
+        let skip = resampler.as_ref().map_or(0, |r| r.output_delay());
+        Ok(Self {
+            resampler,
+            from,
+            pending: Vec::new(),
+            received: 0,
+            skip,
+            emitted: 0,
+        })
+    }
+
+    pub fn push(&mut self, input: &[f32]) -> Result<Vec<f32>> {
+        self.received += input.len() as u64;
+        let Some(resampler) = self.resampler.as_mut() else {
+            return Ok(input.to_vec());
+        };
+        self.pending.extend_from_slice(input);
+        let mut raw = Vec::new();
+        let mut used = 0;
+        while self.pending.len() - used >= resampler.input_frames_next() {
+            let n = resampler.input_frames_next();
+            raw.extend(process_chunk(
+                resampler,
+                &self.pending[used..used + n],
+                None,
+                self.from,
+            )?);
+            used += n;
+        }
+        self.pending.drain(..used);
+        Ok(self.take(raw))
+    }
+
+    /// Flushes the filter; call once after the last `push`.
+    pub fn finish(mut self) -> Result<Vec<f32>> {
+        let Some(mut resampler) = self.resampler.take() else {
+            return Ok(Vec::new());
+        };
+        let expected = (self.received * SAMPLE_RATE as u64).div_ceil(self.from as u64);
+        let mut rest = std::mem::take(&mut self.pending);
+        let mut out = Vec::new();
+        while self.emitted < expected {
+            // A short final chunk is zero-padded; after it, zeros flush the filter.
+            let raw = process_chunk(&mut resampler, &rest, Some(rest.len()), self.from)?;
+            rest.clear();
+            out.extend(self.take(raw));
+        }
+        let extra = (self.emitted - expected) as usize;
+        out.truncate(out.len() - extra);
+        Ok(out)
+    }
+
+    fn take(&mut self, mut raw: Vec<f32>) -> Vec<f32> {
+        let drop = self.skip.min(raw.len());
+        raw.drain(..drop);
+        self.skip -= drop;
+        self.emitted += raw.len() as u64;
+        raw
+    }
+}
+
+fn resample_err(from: u32, e: &dyn std::fmt::Display) -> Error {
+    Error::Audio(format!("resample {from}->{SAMPLE_RATE} Hz: {e}"))
+}
+
+fn process_chunk(
+    resampler: &mut Fft<f32>,
+    chunk: &[f32],
+    partial: Option<usize>,
+    from: u32,
+) -> Result<Vec<f32>> {
+    let input = InterleavedSlice::new(chunk, 1, chunk.len()).map_err(|e| resample_err(from, &e))?;
+    let mut buf = vec![0.0f32; resampler.output_frames_max()];
+    let len = buf.len();
+    let mut output =
+        InterleavedSlice::new_mut(&mut buf, 1, len).map_err(|e| resample_err(from, &e))?;
+    let indexing = Indexing {
+        partial_len: partial,
+        ..Default::default()
+    };
+    let (_, n_out) = resampler
+        .process_into_buffer(&input, &mut output, Some(&indexing))
+        .map_err(|e| resample_err(from, &e))?;
+    buf.truncate(n_out);
+    Ok(buf)
+}
+
 /// Decode and resample to 16 kHz mono.
 pub fn load_16k(path: &Path) -> Result<Vec<f32>> {
     let (pcm, rate) = decode_mono(path)?;
@@ -247,5 +362,49 @@ mod tests {
         assert_eq!(bytes.len(), 44 + 20);
         assert_eq!(&bytes[0..4], b"RIFF");
         assert_eq!(&bytes[8..12], b"WAVE");
+    }
+
+    #[test]
+    fn stream_resampler_matches_one_shot_resample() {
+        for from in [44_100u32, 48_000] {
+            let input = sine(from, 1.3);
+            let expected = resample(&input, from, SAMPLE_RATE).unwrap();
+            let mut r = StreamResampler::new(from).unwrap();
+            let mut out = Vec::new();
+            // uneven chunk sizes, like audio callbacks
+            for chunk in input.chunks(333) {
+                out.extend(r.push(chunk).unwrap());
+            }
+            out.extend(r.finish().unwrap());
+            assert_eq!(out.len(), expected.len(), "{from} Hz");
+            let max = out
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max < 1e-6, "{from} Hz: max diff {max}");
+        }
+    }
+
+    #[test]
+    fn stream_resampler_passes_16k_through_and_handles_empty_input() {
+        let input = sine(SAMPLE_RATE, 0.1);
+        let mut r = StreamResampler::new(SAMPLE_RATE).unwrap();
+        let mut out = r.push(&input).unwrap();
+        out.extend(r.finish().unwrap());
+        assert_eq!(out, input);
+        assert!(
+            StreamResampler::new(48_000)
+                .unwrap()
+                .finish()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn stream_resampler_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<StreamResampler>();
     }
 }

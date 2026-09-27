@@ -42,7 +42,7 @@ An on-device meeting annotator installed on each employee's laptop: audio → pe
                                               → word↔speaker alignment → transcript
                                               → LLM notes → export
   ```
-- **Storage:** local SQLite (metadata, transcripts) + audio files; configurable auto-delete of raw audio.
+- **Storage:** local files: one folder per meeting with JSON metadata/transcript + audio (decided in 2a; SQLite only if cross-meeting search needs it); configurable auto-delete of raw audio.
 - **Python:** retained only for the offline evaluation harness (run via `uv`); never shipped to employees.
 
 ## 5. Sub-projects (each gets its own spec → plan → implementation)
@@ -51,7 +51,8 @@ An on-device meeting annotator installed on each employee's laptop: audio → pe
 |---|---|---|
 | 0 | Evaluation & model selection | Harness, datasets, benchmark report choosing default live/final models and diarization settings per hardware tier. Spec: `2026-09-25-eval-harness-design.md`. |
 | 1 | Core pipeline (Rust library + CLI) | `annotator transcribe meeting.wav` → per-speaker transcript (JSON/Markdown). |
-| 2 | Desktop app (Tauri + React) | Dual-track capture (mic + system), crash-safe recording, live draft, final pass, speaker rename, export (Markdown/DOCX/JSON). |
+| 2a | Desktop app (Tauri + React): record, transcribe, edit, export | Mic recording (crash-safe), file import, local final pass, speaker rename/segment editing, export (Markdown/DOCX/JSON). Spec: `2026-09-27-desktop-app-design.md`. |
+| 2b | Desktop app: online meetings | System-audio capture (dual track, "Saya"), live draft. |
 | 3 | Notes & release | LLM notes (llama.cpp or OpenAI-compatible endpoint, map-reduce), retention/consent settings, model download, signing/notarization, auto-update. |
 
 The legacy backend, frontend and tests are removed when sub-project 1/2 replaces them (with user confirmation at that time).

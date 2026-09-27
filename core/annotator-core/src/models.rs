@@ -62,6 +62,9 @@ pub const MODELS: &[ModelFile] = &[
     },
 ];
 
+/// Download progress: bytes of the file on disk so far, and its full size when known.
+pub type Progress<'a> = &'a dyn Fn(u64, Option<u64>);
+
 pub struct ModelStore {
     dir: PathBuf,
     client: reqwest::blocking::Client,
@@ -115,20 +118,30 @@ impl ModelStore {
         self.ensure(Self::find(key)?)
     }
 
+    /// True when the file is downloaded and its checksum was verified.
+    pub fn is_ready(&self, m: &ModelFile) -> bool {
+        let marker = self.dir.join(format!("{}.verified", m.file));
+        self.dir.join(m.file).exists()
+            && fs::read_to_string(marker).ok().as_deref() == Some(m.sha256)
+    }
+
     pub fn ensure(&self, m: &ModelFile) -> Result<PathBuf> {
+        self.ensure_with_progress(m, &|_, _| {})
+    }
+
+    pub fn ensure_with_progress(&self, m: &ModelFile, progress: Progress) -> Result<PathBuf> {
         // Serializes concurrent downloads of the same file (parallel callers share a `.part`).
         static ENSURE_LOCK: Mutex<()> = Mutex::new(());
         let _guard = ENSURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let dest = self.dir.join(m.file);
-        let marker = self.dir.join(format!("{}.verified", m.file));
-        if dest.exists() && fs::read_to_string(&marker).ok().as_deref() == Some(m.sha256) {
+        if self.is_ready(m) {
             return Ok(dest);
         }
         fs::create_dir_all(&self.dir)?;
         if !dest.exists() {
             eprintln!("downloading {} ...", m.file);
-            self.download(m.url, &dest)?;
+            self.download(m.url, &dest, progress)?;
         }
         let digest = sha256_file(&dest)?;
         if digest != m.sha256 {
@@ -138,18 +151,18 @@ impl ModelStore {
                 m.file, m.sha256
             )));
         }
-        fs::write(&marker, m.sha256)?;
+        fs::write(self.dir.join(format!("{}.verified", m.file)), m.sha256)?;
         Ok(dest)
     }
 
-    fn download(&self, url: &str, dest: &Path) -> Result<()> {
+    fn download(&self, url: &str, dest: &Path, progress: Progress) -> Result<()> {
         let part = dest.with_file_name(format!(
             "{}.part",
             dest.file_name().and_then(|n| n.to_str()).unwrap_or("model")
         ));
         let mut last = String::new();
         for attempt in 1..=self.attempts {
-            match self.download_once(url, &part) {
+            match self.download_once(url, &part, progress) {
                 Ok(()) => {
                     fs::rename(&part, dest)?;
                     return Ok(());
@@ -170,7 +183,7 @@ impl ModelStore {
     }
 
     /// Resumes from an existing `.part` file with an HTTP Range request.
-    fn download_once(&self, url: &str, part: &Path) -> Result<()> {
+    fn download_once(&self, url: &str, part: &Path, progress: Progress) -> Result<()> {
         let have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
         let mut request = self.client.get(url);
         if have > 0 {
@@ -184,12 +197,25 @@ impl ModelStore {
         if !status.is_success() {
             return Err(Error::Model(format!("HTTP {status}")));
         }
-        let mut file = if status == StatusCode::PARTIAL_CONTENT {
+        let resumed = status == StatusCode::PARTIAL_CONTENT;
+        let mut file = if resumed {
             OpenOptions::new().append(true).open(part)?
         } else {
             File::create(part)?
         };
-        std::io::copy(&mut response, &mut file)?;
+        let mut done = if resumed { have } else { 0 };
+        let total = response.content_length().map(|n| n + done);
+        progress(done, total);
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = response.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])?;
+            done += n as u64;
+            progress(done, total);
+        }
         file.flush()?;
         Ok(())
     }
@@ -301,5 +327,28 @@ mod tests {
             assert_eq!(m.sha256.len(), 64, "{}", m.key);
             assert!(ModelStore::find(m.key).is_ok());
         }
+    }
+
+    #[test]
+    fn progress_reports_bytes_up_to_file_size_including_resume() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/m.bin").header("range", "bytes=3-");
+            then.status(206).body("lo world");
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("m.bin.part"), b"hel").unwrap();
+        let store = ModelStore::new(dir.path()).unwrap().with_attempts(1);
+        let mf = file(&server, sha(b"hello world"));
+        assert!(!store.is_ready(&mf));
+        let seen = Mutex::new(Vec::new());
+        store
+            .ensure_with_progress(&mf, &|done, total| seen.lock().unwrap().push((done, total)))
+            .unwrap();
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.first(), Some(&(3, Some(11))));
+        assert_eq!(seen.last(), Some(&(11, Some(11))));
+        assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0));
+        assert!(store.is_ready(&mf));
     }
 }

@@ -1,0 +1,113 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+
+export type Status = "recording" | "recovered" | "queued" | "transcribing" | "ready" | "failed" | "cancelled";
+
+export interface Meta {
+  version: number;
+  id: string;
+  title: string;
+  created_at: number;
+  duration_s: number;
+  source: "recorded" | "imported";
+  original_name: string | null;
+  audio_file: string;
+  status: Status;
+  error: string | null;
+  num_speakers: number | null;
+  speaker_names: Record<string, string>;
+}
+
+export interface Segment {
+  speaker: string;
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface Transcript {
+  version: number;
+  audio: { inputs: string[]; duration_s: number };
+  engine: { asr: string; diarizer: string };
+  segments: Segment[];
+}
+
+export interface Speaker {
+  label: string;
+  name: string;
+}
+
+export interface MeetingDetail {
+  meta: Meta;
+  transcript: Transcript | null;
+  speakers: Speaker[];
+  audio_path: string;
+}
+
+export interface MissingModel {
+  key: string;
+  label: string;
+}
+
+export interface DownloadProgress {
+  key: string;
+  label: string;
+  done: number;
+  total: number | null;
+}
+
+export interface JobProgress {
+  kind: "progress";
+  id: string;
+  stage: string;
+  done: number;
+  total: number;
+}
+
+export type ExportFormat = "markdown" | "json" | "docx";
+
+/** Error text `start_recording` returns when macOS blocks the microphone. */
+export const PERMISSION_DENIED = "microphone-permission-denied";
+
+export function errorText(e: unknown): string {
+  if (typeof e === "string") return e;
+  if (e instanceof Error) return e.message;
+  return String(e);
+}
+
+export const api = {
+  setupStatus: () => invoke<MissingModel[]>("setup_status"),
+  downloadModels: () => invoke<void>("download_models"),
+  listMeetings: () => invoke<Meta[]>("list_meetings"),
+  getMeeting: (id: string) => invoke<MeetingDetail>("get_meeting", { id }),
+  startRecording: (title: string) => invoke<{ meta: Meta; device: string }>("start_recording", { title }),
+  stopRecording: (numSpeakers: number | null) => invoke<Meta | null>("stop_recording", { numSpeakers }),
+  importAudio: (path: string) => invoke<Meta>("import_audio", { path }),
+  transcribe: (id: string, numSpeakers: number | null) => invoke<Meta>("transcribe", { id, numSpeakers }),
+  cancelJob: (id: string) => invoke<void>("cancel_job", { id }),
+  renameMeeting: (id: string, title: string) => invoke<Meta>("rename_meeting", { id, title }),
+  renameSpeaker: (id: string, label: string, name: string) =>
+    invoke<MeetingDetail>("rename_speaker", { id, label, name }),
+  moveSegment: (id: string, index: number, label: string | null) =>
+    invoke<MeetingDetail>("move_segment", { id, index, label }),
+  editSegmentText: (id: string, index: number, text: string) =>
+    invoke<MeetingDetail>("edit_segment_text", { id, index, text }),
+  deleteMeeting: (id: string) => invoke<void>("delete_meeting", { id }),
+  exportMeeting: (id: string, format: ExportFormat, path: string) =>
+    invoke<void>("export_meeting", { id, format, path }),
+  openMicSettings: () => invoke<void>("open_mic_settings"),
+};
+
+type Handler<T> = (value: T) => void;
+
+/** Event names match the constants in `commands.rs`. */
+export const events = {
+  meetingUpdated: (cb: Handler<Meta>) => listen<Meta>("meeting-updated", (e) => cb(e.payload)),
+  jobProgress: (cb: Handler<JobProgress>) => listen<JobProgress>("job-progress", (e) => cb(e.payload)),
+  recordingLevel: (cb: Handler<number>) => listen<number>("recording-level", (e) => cb(e.payload)),
+  recordingError: (cb: Handler<string>) => listen<string>("recording-error", (e) => cb(e.payload)),
+  setupProgress: (cb: Handler<DownloadProgress>) =>
+    listen<DownloadProgress>("setup-progress", (e) => cb(e.payload)),
+  setupDone: (cb: Handler<null>) => listen<null>("setup-done", (e) => cb(e.payload)),
+  setupError: (cb: Handler<string>) => listen<string>("setup-error", (e) => cb(e.payload)),
+};

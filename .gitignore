@@ -6,6 +6,8 @@ __pycache__/
 .superpowers/
 node_modules/
 frontend/dist/
+app/dist/
+app/src-tauri/gen/
 eval/data/
 eval/models/
-core/target/
+/target/
