@@ -1,7 +1,7 @@
 # Sub-project 2a — Desktop App: Record, Transcribe, Edit, Export
 
 **Date:** 2026-09-27
-**Status:** Approved design (not yet implemented)
+**Status:** Implemented (sub-project 2a)
 **Roadmap:** `2026-09-25-rebuild-roadmap-design.md` (§4 architecture, §5 sub-projects)
 **Builds on:** `2026-09-26-core-pipeline-design.md` (`annotator-core` library)
 
@@ -224,7 +224,14 @@ Test-first for the Rust modules:
 
 ## 7. Risks
 
-- **Memory.** The engines stay loaded while the app runs, about 1.5 GB with large-v3 q5_0. This is acceptable on Apple Silicon. Unloading them after an idle period can come later if needed.
+- **Memory.** The engines stay loaded while the app runs: about 1.5 GB with local large-v3 q5_0, much less with OpenRouter. This is acceptable on Apple Silicon. Unloading them after an idle period can come later if needed.
 - **Microphone format.** `cpal` reports device-native formats (for example 48 kHz, f32 or i16, one or more channels). The writer converts all of them, and the tests cover the conversion.
 - **Asset protocol scope.** A misconfigured scope would expose other files to the webview. The scope is limited to the meetings directory and checked in review.
 - **Editing.** Transcribe again replaces all edits, so the UI always confirms first. Keeping edits across re-runs is not planned.
+
+## 8. As built
+
+- **Recording errors.** The backend only reports `recording-error`; the UI calls `stop_recording` when it arrives (a callback can't join its own writer thread). CPU-overload xruns are not reported, so a busy machine doesn't end a recording.
+- **Re-runs.** A cancelled or failed "Transcribe again" keeps the previous transcript (status `ready` with a note in `error`); a successful re-run clears custom speaker names.
+- **Crash-safety details.** The WAV header is written at creation, so even a crash in the first second leaves a recoverable file. Job panics fail only that job. Library writes are serialized with a lock shared by the job worker and the commands.
+- **Smoke test (2026-09-27).** Recording, crash recovery, and transcription with local Whisper and with OpenRouter (MiMo-v2.5) were checked on a Mac. Not yet confirmed on real hardware: what macOS does when microphone access is off. CoreAudio may deliver silence instead of an error, in which case the "Microphone access is off" screen never appears; fixing that needs an AVFoundation permission check (a new dependency) or a silence heuristic.
