@@ -1,20 +1,23 @@
 //! Tauri command and event layer; the logic lives in the other modules.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
+use std::time::Instant;
 
 use annotator_core::models::ModelStore;
 use annotator_core::transcript::Transcript;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::export::{self, Format};
 use crate::jobs::Jobs;
 use crate::library::{self, Library, Meta, Source, Speaker, Status};
-use crate::recorder::Recorder;
+use crate::live::{self, LiveMsg};
+use crate::recorder::{Recorder, Track};
 use crate::setup::{self, MissingModel};
 
 pub const MEETING_UPDATED: &str = "meeting-updated";
@@ -22,6 +25,8 @@ pub const JOB_PROGRESS: &str = "job-progress";
 pub const RECORDING_LEVEL: &str = "recording-level";
 /// The UI must call `stop_recording` on receiving this event; the backend only reports.
 pub const RECORDING_ERROR: &str = "recording-error";
+pub const LIVE_DRAFT: &str = "live-draft";
+pub const LIVE_DRAFT_ERROR: &str = "live-draft-error";
 pub const SETUP_PROGRESS: &str = "setup-progress";
 pub const SETUP_DONE: &str = "setup-done";
 pub const SETUP_ERROR: &str = "setup-error";
@@ -34,8 +39,36 @@ pub struct AppState {
     pub store: ModelStore,
     pub asr: setup::Asr,
     pub jobs: Jobs,
-    pub recording: Mutex<Option<(String, Recorder)>>,
+    pub recording: Mutex<Option<Session>>,
     pub downloading: AtomicBool,
+}
+
+pub struct Session {
+    id: String,
+    mic: Recorder,
+    system: Option<Recorder>,
+}
+
+impl Session {
+    /// Stops both tracks. Returns the microphone duration and whether the system
+    /// track, if any, was saved.
+    fn stop(self) -> (anyhow::Result<f64>, bool) {
+        let system_kept = self.system.is_none_or(|r| r.stop().is_ok_and(|d| d > 0.0));
+        (self.mic.stop(), system_kept)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    InPerson,
+    Online,
+}
+
+#[derive(Clone, Serialize)]
+struct Level {
+    track: Track,
+    rms: f32,
 }
 
 type Res<T> = Result<T, String>;
@@ -56,6 +89,8 @@ pub struct MeetingDetail {
 pub struct RecordingStarted {
     meta: Meta,
     device: String,
+    system_device: Option<String>,
+    live: bool,
 }
 
 fn detail(lib: &Library, id: &str) -> anyhow::Result<MeetingDetail> {
@@ -65,7 +100,7 @@ fn detail(lib: &Library, id: &str) -> anyhow::Result<MeetingDetail> {
         .as_ref()
         .map(|t| library::speakers(&meta, t))
         .unwrap_or_default();
-    let audio_path = lib.audio_path(&meta).to_string_lossy().into_owned();
+    let audio_path = lib.playback_path(&meta).to_string_lossy().into_owned();
     Ok(MeetingDetail {
         meta,
         transcript,
@@ -86,7 +121,7 @@ fn is_recording(state: &AppState, id: &str) -> bool {
         .lock()
         .unwrap()
         .as_ref()
-        .is_some_and(|(rec_id, _)| rec_id == id)
+        .is_some_and(|s| s.id == id)
 }
 
 #[tauri::command]
@@ -128,11 +163,94 @@ pub fn get_meeting(state: State<AppState>, id: String) -> Res<MeetingDetail> {
     detail(&state.library, &id).map_err(err)
 }
 
+/// The API key and VAD model for the live draft; `None` with the local engine.
+fn live_config(state: &AppState) -> Option<(String, PathBuf)> {
+    match &state.asr {
+        setup::Asr::OpenRouter { api_key } => {
+            Some((api_key.clone(), state.store.path("silero-vad").ok()?))
+        }
+        setup::Asr::Local => None,
+    }
+}
+
+fn start_track(
+    app: &AppHandle,
+    track: Track,
+    path: &Path,
+    t0: Instant,
+    live: Option<&(String, PathBuf)>,
+    id: &str,
+) -> anyhow::Result<Recorder> {
+    let sender = live.map(|(api_key, vad_model)| {
+        let (tx, rx) = mpsc::channel();
+        let app = app.clone();
+        let id = id.to_string();
+        live::spawn(track, api_key.clone(), vad_model.clone(), rx, move |msg| {
+            // Draft threads outlive Stop; drop their late lines so they can't reach the next recording.
+            let current = app
+                .state::<AppState>()
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| s.id == id);
+            if !current {
+                return;
+            }
+            let _ = match msg {
+                LiveMsg::Line(line) => app.emit(LIVE_DRAFT, line),
+                LiveMsg::Error(e) => app.emit(LIVE_DRAFT_ERROR, e),
+            };
+        });
+        tx
+    });
+    let (level_app, error_app) = (app.clone(), app.clone());
+    Recorder::start(
+        track,
+        path,
+        t0,
+        sender,
+        move |rms| {
+            let _ = level_app.emit(RECORDING_LEVEL, Level { track, rms });
+        },
+        move |message| {
+            let _ = error_app.emit(RECORDING_ERROR, message);
+        },
+    )
+}
+
+/// Starts the microphone and, for online meetings, the system track, both aligned to one start instant.
+fn start_session(
+    app: &AppHandle,
+    lib: &Library,
+    meta: &Meta,
+    live: Option<&(String, PathBuf)>,
+) -> anyhow::Result<Session> {
+    let t0 = Instant::now();
+    let mic = start_track(app, Track::Mic, &lib.audio_path(meta), t0, live, &meta.id)?;
+    let system = match lib.system_audio_path(meta) {
+        Some(path) => match start_track(app, Track::System, &path, t0, live, &meta.id) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                let _ = mic.stop();
+                return Err(e);
+            }
+        },
+        None => None,
+    };
+    Ok(Session {
+        id: meta.id.clone(),
+        mic,
+        system,
+    })
+}
+
 #[tauri::command]
 pub fn start_recording(
     app: AppHandle,
     state: State<AppState>,
     title: String,
+    mode: Mode,
 ) -> Res<RecordingStarted> {
     let mut recording = state.recording.lock().unwrap();
     if recording.is_some() {
@@ -142,27 +260,31 @@ pub fn start_recording(
     let meta = lib
         .create(&title, Source::Recorded, "wav", None, Status::Recording)
         .map_err(err)?;
-    let (level_app, error_app) = (app.clone(), app.clone());
-    let recorder = match Recorder::start(
-        &lib.audio_path(&meta),
-        move |rms| {
-            let _ = level_app.emit(RECORDING_LEVEL, rms);
-        },
-        move |message| {
-            let _ = error_app.emit(RECORDING_ERROR, message);
-        },
-    ) {
-        Ok(r) => r,
+    let live = live_config(&state);
+    let started = match mode {
+        Mode::InPerson => Ok(meta.clone()),
+        Mode::Online => lib.update(&meta.id, |m| {
+            m.system_audio_file = Some(library::SYSTEM_AUDIO.into())
+        }),
+    }
+    .and_then(|meta| Ok((start_session(&app, lib, &meta, live.as_ref())?, meta)));
+    let (session, meta) = match started {
+        Ok(v) => v,
         Err(e) => {
             let _ = lib.delete(&meta.id);
             return Err(err(e));
         }
     };
-    let device = recorder.device.clone();
-    *recording = Some((meta.id.clone(), recorder));
+    let result = RecordingStarted {
+        device: session.mic.device.clone(),
+        system_device: session.system.as_ref().map(|r| r.device.clone()),
+        live: live.is_some(),
+        meta: meta.clone(),
+    };
+    *recording = Some(session);
     set_title(&app, RECORDING_TITLE);
     let _ = app.emit(MEETING_UPDATED, &meta);
-    Ok(RecordingStarted { meta, device })
+    Ok(result)
 }
 
 /// Stops the recording, saves it and queues the final pass.
@@ -171,15 +293,22 @@ pub fn stop(
     state: &AppState,
     num_speakers: Option<usize>,
 ) -> anyhow::Result<Option<Meta>> {
-    let Some((id, recorder)) = state.recording.lock().unwrap().take() else {
+    let Some(session) = state.recording.lock().unwrap().take() else {
         return Ok(None);
     };
     set_title(app, TITLE);
-    let meta = match recorder.stop() {
+    let id = session.id.clone();
+    let (mic, system_kept) = session.stop();
+    let meta = match mic {
         Ok(duration) => {
             let result = state
                 .library
-                .update(&id, |m| m.duration_s = duration)
+                .update(&id, |m| {
+                    m.duration_s = duration;
+                    if !system_kept {
+                        m.system_audio_file = None;
+                    }
+                })
                 .and_then(|_| state.jobs.enqueue(&id, num_speakers));
             match result {
                 Ok(meta) => meta,
@@ -188,6 +317,9 @@ pub fn stop(
                     if let Ok(m) = state.library.update(&id, |m| {
                         m.status = Status::Recovered;
                         m.duration_s = duration;
+                        if !system_kept {
+                            m.system_audio_file = None;
+                        }
                     }) {
                         let _ = app.emit(MEETING_UPDATED, &m);
                     }
@@ -198,6 +330,9 @@ pub fn stop(
         Err(e) => state.library.update(&id, |m| {
             m.status = Status::Failed;
             m.error = Some(format!("The recording could not be saved: {e:#}"));
+            if !system_kept {
+                m.system_audio_file = None;
+            }
         })?,
     };
     let _ = app.emit(MEETING_UPDATED, &meta);
@@ -207,13 +342,18 @@ pub fn stop(
 /// On quit: saves a running recording as `recovered` (the job queue dies with the process,
 /// so nothing is queued). If saving fails, startup crash recovery repairs the file instead.
 pub fn save_on_exit(state: &AppState) -> anyhow::Result<()> {
-    let Some((id, recorder)) = state.recording.lock().unwrap().take() else {
+    let Some(session) = state.recording.lock().unwrap().take() else {
         return Ok(());
     };
-    let duration = recorder.stop()?;
+    let id = session.id.clone();
+    let (mic, system_kept) = session.stop();
+    let duration = mic?;
     state.library.update(&id, |m| {
         m.status = Status::Recovered;
         m.duration_s = duration;
+        if !system_kept {
+            m.system_audio_file = None;
+        }
     })?;
     Ok(())
 }
@@ -344,10 +484,11 @@ pub fn export_meeting(
     export::export(&meta, &transcript, format, Path::new(&path)).map_err(err)
 }
 
-#[tauri::command]
-pub fn open_mic_settings() -> Res<()> {
+fn open_privacy_settings(anchor: &str) -> Res<()> {
     let status = std::process::Command::new("open")
-        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+        .arg(format!(
+            "x-apple.systempreferences:com.apple.preference.security?{anchor}"
+        ))
         .status()
         .map_err(|e| e.to_string())?;
     if status.success() {
@@ -355,4 +496,15 @@ pub fn open_mic_settings() -> Res<()> {
     } else {
         Err(format!("open exited with {status}"))
     }
+}
+
+#[tauri::command]
+pub fn open_mic_settings() -> Res<()> {
+    open_privacy_settings("Privacy_Microphone")
+}
+
+/// System audio recording is granted in the "Screen & System Audio Recording" pane.
+#[tauri::command]
+pub fn open_system_audio_settings() -> Res<()> {
+    open_privacy_settings("Privacy_ScreenCapture")
 }

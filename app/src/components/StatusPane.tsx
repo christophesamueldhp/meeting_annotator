@@ -22,7 +22,7 @@ export function StatusPane({ meta, onTranscribe, onDelete }: Props) {
         <h3>{title}</h3>
         {body && <p className={meta.status === "failed" ? "error-text" : "muted"}>{body}</p>}
         <div className="row-actions">
-          <SpeakersSelect value={speakers} onChange={setSpeakers} />
+          <SpeakersSelect value={speakers} onChange={setSpeakers} online={meta.system_audio_file !== null} />
           <button className="primary" onClick={() => onTranscribe(speakers)}>
             {S.transcribe}
           </button>

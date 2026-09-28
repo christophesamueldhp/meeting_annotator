@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 
 const META: &str = "meta.json";
 const TRANSCRIPT: &str = "transcript.json";
+/// File name of the system-audio track of an online meeting.
+pub const SYSTEM_AUDIO: &str = "system.wav";
+/// File name of the mixed mic+system track played back for online meetings.
+pub const PLAYBACK: &str = "playback.wav";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +48,9 @@ pub struct Meta {
     pub source: Source,
     pub original_name: Option<String>,
     pub audio_file: String,
+    /// System-audio track of an online meeting; absent in meetings saved before 2b.
+    #[serde(default)]
+    pub system_audio_file: Option<String>,
     pub status: Status,
     pub error: Option<String>,
     pub num_speakers: Option<usize>,
@@ -87,6 +94,22 @@ impl Library {
         self.root.join(&meta.id).join(&meta.audio_file)
     }
 
+    pub fn system_audio_path(&self, meta: &Meta) -> Option<PathBuf> {
+        meta.system_audio_file
+            .as_ref()
+            .map(|f| self.root.join(&meta.id).join(f))
+    }
+
+    /// The mixed mic+system track for an online meeting, once it exists; else the mic-only audio.
+    pub fn playback_path(&self, meta: &Meta) -> PathBuf {
+        let playback = self.root.join(&meta.id).join(PLAYBACK);
+        if meta.system_audio_file.is_some() && playback.exists() {
+            playback
+        } else {
+            self.audio_path(meta)
+        }
+    }
+
     /// Meeting ids are creation times in milliseconds, so only digits are valid.
     fn dir(&self, id: &str) -> Result<PathBuf> {
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
@@ -124,6 +147,7 @@ impl Library {
             source,
             original_name,
             audio_file: format!("audio.{audio_ext}"),
+            system_audio_file: None,
             status,
             error: None,
             num_speakers: None,
@@ -151,12 +175,11 @@ impl Library {
         let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         let meta: Meta =
             serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
-        if Path::new(&meta.audio_file).file_name() != Some(OsStr::new(&meta.audio_file)) {
-            bail!(
-                "invalid audio_file {:?} in {}",
-                meta.audio_file,
-                path.display()
-            );
+        let names = std::iter::once(&meta.audio_file).chain(&meta.system_audio_file);
+        for name in names {
+            if Path::new(name).file_name() != Some(OsStr::new(name)) {
+                bail!("invalid audio file {name:?} in {}", path.display());
+            }
         }
         Ok(meta)
     }
@@ -232,14 +255,23 @@ impl Library {
             let result = match meta.status {
                 Status::Recording => {
                     let repaired = repair_wav(&self.audio_path(&meta));
-                    self.update(&meta.id, |m| match repaired {
-                        Ok(duration) => {
-                            m.status = Status::Recovered;
-                            m.duration_s = duration;
+                    let system_ok = self
+                        .system_audio_path(&meta)
+                        .map(|p| repair_wav(&p).is_ok_and(|d| d > 0.0));
+                    self.update(&meta.id, |m| {
+                        // A broken or empty system track loses only the remote side; keep the microphone.
+                        if system_ok == Some(false) {
+                            m.system_audio_file = None;
                         }
-                        Err(e) => {
-                            m.status = Status::Failed;
-                            m.error = Some(format!("Recording could not be recovered: {e}"));
+                        match repaired {
+                            Ok(duration) => {
+                                m.status = Status::Recovered;
+                                m.duration_s = duration;
+                            }
+                            Err(e) => {
+                                m.status = Status::Failed;
+                                m.error = Some(format!("Recording could not be recovered: {e}"));
+                            }
                         }
                     })
                 }
@@ -634,5 +666,96 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(lib.load("1").is_err());
+    }
+
+    const OLD_META: &str = r#"{"version":1,"id":"1","title":"T","created_at":0,"duration_s":0.0,"source":"recorded","original_name":null,"audio_file":"audio.wav","status":"ready","error":null,"num_speakers":null,"speaker_names":{}}"#;
+
+    #[test]
+    fn playback_path_falls_back_to_audio_path_until_playback_wav_exists() {
+        let (_d, lib) = lib();
+        let in_person = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        assert_eq!(lib.playback_path(&in_person), lib.audio_path(&in_person));
+
+        let online = lib
+            .update(&in_person.id, |m| {
+                m.system_audio_file = Some(SYSTEM_AUDIO.into())
+            })
+            .unwrap();
+        assert_eq!(lib.playback_path(&online), lib.audio_path(&online));
+
+        std::fs::write(lib.root().join(&online.id).join(PLAYBACK), b"").unwrap();
+        assert_eq!(
+            lib.playback_path(&online),
+            lib.root().join(&online.id).join(PLAYBACK)
+        );
+    }
+
+    #[test]
+    fn meta_without_system_audio_file_loads() {
+        let (_d, lib) = lib();
+        std::fs::create_dir_all(lib.root().join("1")).unwrap();
+        std::fs::write(lib.root().join("1").join("meta.json"), OLD_META).unwrap();
+        let m = lib.load("1").unwrap();
+        assert_eq!(m.system_audio_file, None);
+        assert_eq!(lib.system_audio_path(&m), None);
+    }
+
+    #[test]
+    fn load_rejects_system_audio_file_outside_the_meeting_folder() {
+        let (_d, lib) = lib();
+        std::fs::create_dir_all(lib.root().join("1")).unwrap();
+        let meta = OLD_META.replace(
+            r#""audio_file":"audio.wav","#,
+            r#""audio_file":"audio.wav","system_audio_file":"../x.wav","#,
+        );
+        std::fs::write(lib.root().join("1").join("meta.json"), meta).unwrap();
+        assert!(lib.load("1").is_err());
+    }
+
+    #[test]
+    fn crash_recovery_repairs_both_tracks_and_drops_a_broken_system_track() {
+        let (_d, lib) = lib();
+        let online = |title: &str| {
+            let m = lib
+                .create(title, Source::Recorded, "wav", None, Status::Recording)
+                .unwrap();
+            lib.update(&m.id, |m| m.system_audio_file = Some(SYSTEM_AUDIO.into()))
+                .unwrap()
+        };
+        let good = online("G");
+        let broken = online("B");
+        let empty = online("E");
+        assert_eq!(
+            lib.system_audio_path(&good),
+            Some(lib.root().join(&good.id).join("system.wav"))
+        );
+        let broken_system = lib.system_audio_path(&broken).unwrap();
+        let empty_system = lib.system_audio_path(&empty).unwrap();
+        let repaired = Mutex::new(Vec::new());
+        lib.recover_after_crash(|p| {
+            repaired.lock().unwrap().push(p.to_path_buf());
+            if p == broken_system {
+                anyhow::bail!("torn")
+            }
+            if p == empty_system {
+                return Ok(0.0);
+            }
+            Ok(3.0)
+        })
+        .unwrap();
+        let good = lib.load(&good.id).unwrap();
+        assert_eq!((good.status, good.duration_s), (Status::Recovered, 3.0));
+        assert_eq!(good.system_audio_file.as_deref(), Some(SYSTEM_AUDIO));
+        // A broken system track loses only the remote side; the microphone is kept.
+        let broken = lib.load(&broken.id).unwrap();
+        assert_eq!(broken.status, Status::Recovered);
+        assert_eq!(broken.system_audio_file, None);
+        // A system track that repaired to zero samples (denied capture) is dropped too.
+        let empty = lib.load(&empty.id).unwrap();
+        assert_eq!(empty.status, Status::Recovered);
+        assert_eq!(empty.system_audio_file, None);
+        assert_eq!(repaired.into_inner().unwrap().len(), 6);
     }
 }

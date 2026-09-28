@@ -1,15 +1,23 @@
 import { S } from "../strings";
 
-const COUNTS = [2, 3, 4, 5, 6, 7, 8, 9, 10];
+const COUNTS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+
+interface Props {
+  value: number | null;
+  onChange: (n: number | null) => void;
+  /** Online meetings count only the remote participants, so one is a valid answer. */
+  online?: boolean;
+}
 
 /** `null` means automatic speaker count. */
-export function SpeakersSelect({ value, onChange }: { value: number | null; onChange: (n: number | null) => void }) {
+export function SpeakersSelect({ value, onChange, online = false }: Props) {
+  const counts = online ? COUNTS : COUNTS.slice(1);
   return (
     <label className="speakers-select">
-      {S.speakers}
+      {online ? S.otherParticipants : S.speakers}
       <select value={value ?? ""} onChange={(e) => onChange(e.target.value ? Number(e.target.value) : null)}>
         <option value="">{S.auto}</option>
-        {COUNTS.map((n) => (
+        {counts.map((n) => (
           <option key={n} value={n}>
             {n}
           </option>

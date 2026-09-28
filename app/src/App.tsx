@@ -1,7 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, errorText, events, PERMISSION_DENIED, type JobProgress, type Meta, type MissingModel } from "./api";
-import { MicBlocked, RecordingElsewhere, RecordingPane } from "./components/RecordingPane";
+import {
+  api,
+  errorText,
+  events,
+  PERMISSION_DENIED,
+  SYSTEM_PERMISSION_DENIED,
+  type JobProgress,
+  type Meta,
+  type MissingModel,
+  type RecordingMode,
+} from "./api";
+import { MicBlocked, RecordingElsewhere, RecordingPane, SystemAudioBlocked } from "./components/RecordingPane";
 import { ProgressPane } from "./components/ProgressPane";
 import { SetupScreen } from "./components/SetupScreen";
 import { Sidebar } from "./components/Sidebar";
@@ -13,6 +23,15 @@ import { S } from "./strings";
 import { useEvent } from "./useEvent";
 
 const AUDIO_EXTENSIONS = ["wav", "mp3", "m4a", "aac", "mp4", "flac", "ogg"];
+const MODE_KEY = "recording-mode";
+
+function loadMode(): RecordingMode {
+  try {
+    return localStorage.getItem(MODE_KEY) === "online" ? "online" : "in-person";
+  } catch {
+    return "in-person";
+  }
+}
 
 export default function App() {
   const [missing, setMissing] = useState<MissingModel[] | null>(null);
@@ -29,6 +48,8 @@ export default function App() {
 interface Recording {
   id: string;
   device: string;
+  systemDevice: string | null;
+  live: boolean;
   startedAt: number;
   speakers: number | null;
 }
@@ -40,6 +61,23 @@ function Main() {
   const [progress, setProgress] = useState<Record<string, JobProgress>>({});
   const [toast, setToast] = useState<string | null>(null);
   const [micBlocked, setMicBlocked] = useState(false);
+  const [systemBlocked, setSystemBlocked] = useState(false);
+  const [mode, setMode] = useState<RecordingMode>(loadMode);
+  function changeMode(next: RecordingMode) {
+    setMode(next);
+    try {
+      localStorage.setItem(MODE_KEY, next);
+    } catch {
+      // storage unavailable; the choice lasts for this session only
+    }
+  }
+  /** Shows the matching permission pane; false for other errors. */
+  function blocked(message: string): boolean {
+    if (message === PERMISSION_DENIED) setMicBlocked(true);
+    else if (message === SYSTEM_PERMISSION_DENIED) setSystemBlocked(true);
+    else return false;
+    return true;
+  }
   const fail = (e: unknown) => setToast(errorText(e));
 
   useEffect(() => {
@@ -53,20 +91,26 @@ function Main() {
   });
   useEvent(events.jobProgress, (p) => setProgress((all) => ({ ...all, [p.id]: p })));
   useEvent(events.recordingError, (message) => {
-    if (message === PERMISSION_DENIED) setMicBlocked(true);
-    else setToast(message);
+    if (!blocked(message)) setToast(message);
     void stopRecording(recording?.speakers ?? null);
   });
 
-  async function startRecording() {
+  async function startRecording(recordMode: RecordingMode) {
     setMicBlocked(false);
+    setSystemBlocked(false);
     try {
-      const started = await api.startRecording(meetingTitle(new Date()));
-      setRecording({ id: started.meta.id, device: started.device, startedAt: Date.now(), speakers: null });
+      const started = await api.startRecording(meetingTitle(new Date()), recordMode);
+      setRecording({
+        id: started.meta.id,
+        device: started.device,
+        systemDevice: started.system_device,
+        live: started.live,
+        startedAt: Date.now(),
+        speakers: null,
+      });
       setSelected(started.meta.id);
     } catch (e) {
-      if (errorText(e) === PERMISSION_DENIED) setMicBlocked(true);
-      else fail(e);
+      if (!blocked(errorText(e))) fail(e);
     }
   }
 
@@ -74,7 +118,10 @@ function Main() {
     // Clear only after the backend confirms, so the pane doesn't flash to StatusPane
     // in between (meta.status is still "recording" until this resolves).
     try {
-      await api.stopRecording(numSpeakers);
+      const meta = await api.stopRecording(numSpeakers);
+      if (recording?.systemDevice && meta?.system_audio_file === null) {
+        setToast(S.systemAudioMissing);
+      }
     } catch (e) {
       fail(e);
     }
@@ -113,12 +160,22 @@ function Main() {
   let pane;
   if (micBlocked) {
     pane = <MicBlocked onOpen={() => api.openMicSettings().catch(fail)} onDismiss={() => setMicBlocked(false)} />;
+  } else if (systemBlocked) {
+    pane = (
+      <SystemAudioBlocked
+        onOpen={() => api.openSystemAudioSettings().catch(fail)}
+        onMicOnly={() => startRecording("in-person")}
+        onDismiss={() => setSystemBlocked(false)}
+      />
+    );
   } else if (!meta) {
     pane = <p className="empty muted">{S.empty}</p>;
   } else if (recording?.id === meta.id) {
     pane = (
       <RecordingPane
         device={recording.device}
+        systemDevice={recording.systemDevice}
+        live={recording.live}
         startedAt={recording.startedAt}
         speakers={recording.speakers}
         onSpeakersChange={(n) => setRecording((r) => r && { ...r, speakers: n })}
@@ -151,9 +208,11 @@ function Main() {
         meetings={meetings}
         selected={selected}
         recording={recording !== null}
+        mode={mode}
         progress={progress}
         onSelect={setSelected}
-        onRecord={startRecording}
+        onModeChange={changeMode}
+        onRecord={() => startRecording(mode)}
         onImport={importFile}
       />
       <main className="pane">{pane}</main>

@@ -165,7 +165,7 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
           }}
           onCancel={() => setDialog(null)}
         >
-          <SpeakersSelect value={speakers} onChange={setSpeakers} />
+          <SpeakersSelect value={speakers} onChange={setSpeakers} online={meta.system_audio_file !== null} />
         </Confirm>
       )}
       {dialog === "delete" && (

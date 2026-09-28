@@ -1,4 +1,4 @@
-import type { JobProgress, Meta } from "../api";
+import type { JobProgress, Meta, RecordingMode } from "../api";
 import { formatDate, formatDuration } from "../format";
 import { S } from "../strings";
 
@@ -6,18 +6,38 @@ interface Props {
   meetings: Meta[];
   selected: string | null;
   recording: boolean;
+  mode: RecordingMode;
   progress: Record<string, JobProgress>;
   onSelect: (id: string) => void;
+  onModeChange: (mode: RecordingMode) => void;
   onRecord: () => void;
   onImport: () => void;
 }
 
-export function Sidebar({ meetings, selected, recording, progress, onSelect, onRecord, onImport }: Props) {
+const MODES: { mode: RecordingMode; label: string }[] = [
+  { mode: "in-person", label: S.inPerson },
+  { mode: "online", label: S.online },
+];
+
+export function Sidebar({ meetings, selected, recording, mode, progress, onSelect, onModeChange, onRecord, onImport }: Props) {
   return (
     <aside className="sidebar">
       <button className="record" onClick={onRecord} disabled={recording}>
         {recording ? S.recording : S.record}
       </button>
+      <div className="segmented" role="group" aria-label={S.recordingMode}>
+        {MODES.map((m) => (
+          <button
+            key={m.mode}
+            aria-pressed={mode === m.mode}
+            className={mode === m.mode ? "on" : undefined}
+            disabled={recording}
+            onClick={() => onModeChange(m.mode)}
+          >
+            {m.label}
+          </button>
+        ))}
+      </div>
       <button className="secondary" onClick={onImport}>
         {S.importFile}
       </button>

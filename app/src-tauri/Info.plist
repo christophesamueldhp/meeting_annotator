@@ -4,5 +4,7 @@
 <dict>
     <key>NSMicrophoneUsageDescription</key>
     <string>Meeting Annotator records meeting audio from your microphone to transcribe it on this Mac.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Meeting Annotator records the other participants of an online meeting from your Mac's sound output to transcribe it.</string>
 </dict>
 </plist>
