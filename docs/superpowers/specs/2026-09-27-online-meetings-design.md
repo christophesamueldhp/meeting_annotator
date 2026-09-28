@@ -1,7 +1,7 @@
 # Sub-project 2b — Desktop App: Online Meetings and Live Draft
 
 **Date:** 2026-09-27
-**Status:** Approved design
+**Status:** Implemented (sub-project 2b)
 **Roadmap:** `2026-09-25-rebuild-roadmap-design.md` (§3 online meetings, §4 pipeline, §5 sub-projects)
 **Builds on:** `2026-09-27-desktop-app-design.md` (sub-project 2a app)
 
@@ -153,3 +153,18 @@ Manual smoke test on a Mac:
 - **Silent denial.** macOS may deliver silence instead of an error when system-audio permission is denied, as suspected for the microphone in 2a. Then SystemAudioBlocked never appears and the system track is silent. Smoke test step 3 checks this; a fix would need a permission API (new dependency) or a silence heuristic.
 - **cpal loopback maturity.** The process-tap backend is recent (fixes in the 0.18 changelog for silent capture and aggregate device collisions). If it misbehaves, the fallback is a direct Core Audio tap through `objc2-core-audio`, which would be a new dependency to approve.
 - **Latency and cost.** OpenRouter adds a few seconds per draft line and doubles per-meeting usage; acceptable in the developer phase.
+
+## 8. As built
+
+- **Output devices with a microphone.** cpal 0.18.2 creates the process tap only for output-only devices; on a device that also has an input (USB headsets, AirPods) it would record that microphone. Online therefore refuses such an output device with a message asking to switch the sound output (§5). Recording with those devices needs a direct Core Audio tap (`objc2-core-audio`, a new dependency).
+- **Silent permission denial, confirmed.** A blocked microphone delivers audio that is exactly zero; a blocked system-audio tap delivers no callbacks at all. The recorder treats about 2 s of exact-zero microphone audio, or no system-audio callback within about 3 s, as a denied permission: it reports `microphone-permission-denied` / `system-audio-permission-denied` as a `recording-error`, so the UI stops the recording and shows the matching "access is off" pane.
+- **Empty system track.** A system track with no audio is dropped at Stop and in crash recovery, so the final pass runs on the microphone alone and the UI says so. Before this fix, such a meeting failed with "system.wav: no audio decoded".
+- **Playback.** After the final pass of an online meeting, `playback.wav` (both tracks summed) is written and played, so remote speakers' segments are audible.
+- **Live draft.** Uses no retry backoff, so "Live draft unavailable" appears quickly; late draft events after Stop are dropped.
+- **Where permissions attach.** macOS grants audio permissions to the responsible app. Started from a terminal (`npm run tauri dev`), that is the terminal, whose `Info.plist` lacks `NSAudioCaptureUsageDescription`, so system audio is silently denied. System audio must be tested with the bundled app (`npx tauri build --debug --bundles app`, then `open` it). An app opened from Finder also reads `.env` from `~/Library/Application Support/meeting-annotator/.env` (developer phase).
+- **Smoke test (2026-09-28).**
+  - Checked on disk:
+    - In person recording transcribed via OpenRouter.
+    - The bundled app captured system audio (RMS about 1000) next to the microphone; `playback.wav` was written and the meeting reached `ready`.
+  - Reported by the user as passing, not re-checked on disk: the remaining steps, i.e. draft labels, echo, the Wi-Fi-off draft note and recovery after quitting.
+- **Local ASR models removed** from this machine (the app uses OpenRouter). The Whisper engine code stays, for the planned self-hosted server; `ModelStore` downloads the models again if the local engine is used.
