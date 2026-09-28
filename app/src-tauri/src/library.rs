@@ -257,9 +257,9 @@ impl Library {
                     let repaired = repair_wav(&self.audio_path(&meta));
                     let system_ok = self
                         .system_audio_path(&meta)
-                        .map(|p| repair_wav(&p).is_ok());
+                        .map(|p| repair_wav(&p).is_ok_and(|d| d > 0.0));
                     self.update(&meta.id, |m| {
-                        // A broken system track loses only the remote side; keep the microphone.
+                        // A broken or empty system track loses only the remote side; keep the microphone.
                         if system_ok == Some(false) {
                             m.system_audio_file = None;
                         }
@@ -726,16 +726,21 @@ pub(crate) mod tests {
         };
         let good = online("G");
         let broken = online("B");
+        let empty = online("E");
         assert_eq!(
             lib.system_audio_path(&good),
             Some(lib.root().join(&good.id).join("system.wav"))
         );
         let broken_system = lib.system_audio_path(&broken).unwrap();
+        let empty_system = lib.system_audio_path(&empty).unwrap();
         let repaired = Mutex::new(Vec::new());
         lib.recover_after_crash(|p| {
             repaired.lock().unwrap().push(p.to_path_buf());
             if p == broken_system {
                 anyhow::bail!("torn")
+            }
+            if p == empty_system {
+                return Ok(0.0);
             }
             Ok(3.0)
         })
@@ -747,6 +752,10 @@ pub(crate) mod tests {
         let broken = lib.load(&broken.id).unwrap();
         assert_eq!(broken.status, Status::Recovered);
         assert_eq!(broken.system_audio_file, None);
-        assert_eq!(repaired.into_inner().unwrap().len(), 4);
+        // A system track that repaired to zero samples (denied capture) is dropped too.
+        let empty = lib.load(&empty.id).unwrap();
+        assert_eq!(empty.status, Status::Recovered);
+        assert_eq!(empty.system_audio_file, None);
+        assert_eq!(repaired.into_inner().unwrap().len(), 6);
     }
 }

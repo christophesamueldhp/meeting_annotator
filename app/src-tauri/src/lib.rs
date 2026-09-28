@@ -17,7 +17,16 @@ use jobs::{JobEvent, Jobs};
 use library::Library;
 
 pub fn run() {
-    match dotenvy::dotenv() {
+    // dotenvy::dotenv() searches the working directory and its parents; an app launched from
+    // Finder starts in "/", so it never finds a .env there. Fall back to the app's data dir.
+    let dotenv = dotenvy::dotenv().map(|_| ()).or_else(|e| {
+        if e.not_found() {
+            dotenvy::from_path(Library::default_root().with_file_name(".env"))
+        } else {
+            Err(e)
+        }
+    });
+    match dotenv {
         Ok(_) => {}
         Err(e) if e.not_found() => {}
         // A parse error's message quotes the whole line, which may hold the API key.

@@ -42,6 +42,7 @@ export const S = {
   systemBlockedBody:
     "Allow Meeting Annotator to record system audio in System Settings, then press Record again. Or record only your microphone.",
   micOnly: "Continue with mic only",
+  systemAudioMissing: "System audio wasn't recorded, so this meeting is transcribed from the microphone only.",
 
   queued: "Waiting for the previous transcription to finish.",
   stages: {

@@ -118,7 +118,10 @@ function Main() {
     // Clear only after the backend confirms, so the pane doesn't flash to StatusPane
     // in between (meta.status is still "recording" until this resolves).
     try {
-      await api.stopRecording(numSpeakers);
+      const meta = await api.stopRecording(numSpeakers);
+      if (recording?.systemDevice && meta?.system_audio_file === null) {
+        setToast(S.systemAudioMissing);
+      }
     } catch (e) {
       fail(e);
     }
