@@ -52,6 +52,7 @@ export const S = {
     decode: "Reading audio",
     vad: "Finding speech",
     diarize: "Finding speakers",
+    echo: "Removing echo",
     transcribe: "Transcribing speech",
   } as Record<string, string>,
   clips: (done: number, total: number) => `${done} of ${total} clips`,
