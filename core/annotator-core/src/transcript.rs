@@ -35,6 +35,10 @@ impl Transcript {
         serde_json::to_string_pretty(self).expect("transcript is always serializable")
     }
 
+    pub fn from_json(text: &str) -> serde_json::Result<Self> {
+        serde_json::from_str(text)
+    }
+
     /// Consecutive segments of the same speaker are grouped under one heading.
     pub fn to_markdown(&self) -> String {
         let mut out = String::new();
@@ -129,5 +133,11 @@ mod tests {
         assert_eq!(v["engine"]["asr"], "local:x");
         let back: Transcript = serde_json::from_str(&t.to_json()).unwrap();
         assert_eq!(back, t);
+    }
+
+    #[test]
+    fn json_roundtrips() {
+        let t = transcript(vec![seg("spk0", 0.0, 1.0, "halo")]);
+        assert_eq!(Transcript::from_json(&t.to_json()).unwrap(), t);
     }
 }

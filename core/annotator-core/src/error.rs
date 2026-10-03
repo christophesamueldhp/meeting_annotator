@@ -12,6 +12,8 @@ pub enum Error {
     Diarization(String),
     #[error("openrouter: {0}")]
     OpenRouter(String),
+    #[error("notes: {0}")]
+    Notes(String),
     #[error("cancelled")]
     Cancelled,
     #[error(transparent)]
