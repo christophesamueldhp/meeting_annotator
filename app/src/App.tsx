@@ -171,7 +171,7 @@ function Main() {
       />
     );
   } else if (!meta) {
-    pane = <p className="empty muted">{S.empty}</p>;
+    pane = <p className="empty lead">{S.empty}</p>;
   } else if (recording?.id === meta.id) {
     pane = (
       <RecordingPane

@@ -5,6 +5,7 @@ import { api, type ExportFormat, type MeetingDetail, type Meta, type Speaker } f
 import { formatTimestamp } from "../format";
 import { S } from "../strings";
 import { Confirm } from "./Confirm";
+import { InlineInput } from "./InlineInput";
 import { NotesPanel } from "./NotesPanel";
 import { PaneHeader } from "./PaneHeader";
 import { SpeakersSelect } from "./SpeakersSelect";
@@ -213,30 +214,6 @@ function SpeakerChips({ speakers, onRename }: { speakers: Speaker[]; onRename: (
         ),
       )}
     </div>
-  );
-}
-
-/** Enter or blur saves, Escape restores; `onDone` fires once. */
-function InlineInput({ initial, className, onDone }: { initial: string; className: string; onDone: (value: string) => void }) {
-  const [value, setValue] = useState(initial);
-  const finished = useRef(false);
-  const finish = (v: string) => {
-    if (finished.current) return;
-    finished.current = true;
-    onDone(v);
-  };
-  return (
-    <input
-      className={className}
-      autoFocus
-      value={value}
-      onChange={(e) => setValue(e.target.value)}
-      onBlur={() => finish(value)}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") finish(value);
-        if (e.key === "Escape") finish(initial);
-      }}
-    />
   );
 }
 

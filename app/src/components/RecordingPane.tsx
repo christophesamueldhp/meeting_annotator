@@ -3,6 +3,7 @@ import { events, type DraftLine, type Meta, type Track } from "../api";
 import { formatClock } from "../format";
 import { S } from "../strings";
 import { useEvent } from "../useEvent";
+import { Icon } from "./Icon";
 import { PaneHeader } from "./PaneHeader";
 import { SpeakersSelect } from "./SpeakersSelect";
 
@@ -103,28 +104,37 @@ function Meter({ label, level, device }: { label: string | null; level: number; 
 /** A meeting stuck showing `recording` that isn't this session's active recording, e.g. after a webview reload. */
 export function RecordingElsewhere({ meta, onStop }: { meta: Meta; onStop: () => void }) {
   return (
-    <div className="pane-body status">
+    <div className="pane-body">
       <PaneHeader meta={meta} />
-      <p className="muted">{S.recordingElsewhere}</p>
-      <button className="record" onClick={onStop}>
-        {S.stop}
-      </button>
+      <div className="status">
+        <p className="muted">{S.recordingElsewhere}</p>
+        <div className="actions-row">
+          <button className="btn btn-primary" onClick={onStop}>
+            <span className="stop-mark">
+              <Icon name="stop" size={14} />
+            </span>
+            {S.stop}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
 
 export function MicBlocked({ onOpen, onDismiss }: { onOpen: () => void; onDismiss: () => void }) {
   return (
-    <div className="pane-body status">
-      <h3>{S.micBlockedTitle}</h3>
-      <p className="muted">{S.micBlockedBody}</p>
-      <div className="row-actions">
-        <button className="primary" onClick={onOpen}>
-          {S.openSettings}
-        </button>
-        <button className="secondary" onClick={onDismiss}>
-          {S.dismiss}
-        </button>
+    <div className="pane-body">
+      <div className="status">
+        <h2 className="section-title">{S.micBlockedTitle}</h2>
+        <p className="muted">{S.micBlockedBody}</p>
+        <div className="actions-row">
+          <button className="btn btn-primary" onClick={onOpen}>
+            {S.openSettings}
+          </button>
+          <button className="btn btn-secondary" onClick={onDismiss}>
+            {S.dismiss}
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -140,19 +150,21 @@ export function SystemAudioBlocked({
   onDismiss: () => void;
 }) {
   return (
-    <div className="pane-body status">
-      <h3>{S.systemBlockedTitle}</h3>
-      <p className="muted">{S.systemBlockedBody}</p>
-      <div className="row-actions">
-        <button className="primary" onClick={onOpen}>
-          {S.openSettings}
-        </button>
-        <button className="secondary" onClick={onMicOnly}>
-          {S.micOnly}
-        </button>
-        <button className="secondary" onClick={onDismiss}>
-          {S.dismiss}
-        </button>
+    <div className="pane-body">
+      <div className="status">
+        <h2 className="section-title">{S.systemBlockedTitle}</h2>
+        <p className="muted">{S.systemBlockedBody}</p>
+        <div className="actions-row">
+          <button className="btn btn-primary" onClick={onOpen}>
+            {S.openSettings}
+          </button>
+          <button className="btn btn-secondary" onClick={onMicOnly}>
+            {S.micOnly}
+          </button>
+          <button className="btn btn-secondary" onClick={onDismiss}>
+            {S.dismiss}
+          </button>
+        </div>
       </div>
     </div>
   );

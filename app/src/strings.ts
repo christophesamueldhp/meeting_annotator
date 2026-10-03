@@ -1,8 +1,8 @@
 import type { Status } from "./api";
 
 export const S = {
-  record: "● Record",
-  recording: "Recording…",
+  record: "Record",
+  recording: "Recording",
   importFile: "Import file…",
   audioFiles: "Audio",
   meetings: "Meetings",
@@ -26,7 +26,7 @@ export const S = {
 
   speakers: "Speakers",
   auto: "Auto",
-  stop: "■ Stop",
+  stop: "Stop",
   notice: "Let everyone in the meeting know it is being recorded.",
   micBlockedTitle: "Microphone access is off",
   micBlockedBody: "Allow Meeting Annotator to use the microphone in System Settings, then press Record again.",
@@ -39,7 +39,7 @@ export const S = {
   system: "System",
   owner: "Saya",
   others: "Others",
-  draftCaption: "Draft — the final transcript is made after Stop.",
+  draftCaption: "Live draft. The final transcript is made after you stop.",
   draftUnavailable: "Live draft unavailable. The recording continues.",
   systemBlockedTitle: "System audio access is off",
   systemBlockedBody:
@@ -69,12 +69,12 @@ export const S = {
   recordingElsewhere: "This meeting is still recording.",
   transcribe: "Transcribe",
 
-  exportMenu: "Export ▾",
+  exportMenu: "Export",
   exportMarkdown: "Markdown",
   exportWord: "Word",
   exportJson: "JSON",
   exported: (path: string) => `Saved ${path}`,
-  moreMenu: "⋯",
+  moreMenu: "More actions",
   renameMeeting: "Rename meeting",
   transcribeAgain: "Transcribe again",
   newSpeaker: "New speaker…",
@@ -98,9 +98,21 @@ export const S = {
     id: { summary: "Ringkasan", decisions: "Keputusan", actions: "Action item", topics: "Topik" },
     en: { summary: "Summary", decisions: "Decisions", actions: "Action items", topics: "Topics" },
   },
+  notesEmpty: "Summary, decisions and action items from this transcript.",
+  regenerateNotesLabel: "Regenerate notes",
+  transcript: "Transcript",
+  play: "Play",
+  pause: "Pause",
+  playbackPosition: "Playback position",
+  ofTotal: (total: string) => ` of ${total}`,
+  timeOf: (time: string, total: string) => `${time} of ${total}`,
+  whoSpoke: "Who spoke when",
+  whoIsTalking: "Who is talking",
+  renameSpeaker: "Rename speaker",
+  speakerCount: (n: number) => (n === 1 ? "1 speaker" : `${n} speakers`),
 
   pills: {
-    recording: "REC",
+    recording: "Live",
     queued: "Queued",
     failed: "Failed",
     cancelled: "Cancelled",

@@ -18,16 +18,16 @@ export function ProgressPane({ meta, progress, onCancel }: Props) {
         {queued ? (
           <p>{S.queued}</p>
         ) : (
-          <div className="row">
-            <span>{S.stages[progress?.stage ?? "load"] ?? progress?.stage}</span>
-            {clips && <span className="muted">{S.clips(clips.done, clips.total)}</span>}
+          <div className="progress-row">
+            <span className="stage">{S.stages[progress?.stage ?? "load"] ?? progress?.stage}</span>
+            {clips && <span className="muted num">{S.clips(clips.done, clips.total)}</span>}
           </div>
         )}
         <div className={clips ? "track" : "track indeterminate"}>
           <div style={clips ? { width: `${(100 * clips.done) / clips.total}%` } : undefined} />
         </div>
         {!queued && <p className="muted">{S.keepWorking}</p>}
-        <button className="secondary" onClick={onCancel}>
+        <button className="btn btn-secondary" onClick={onCancel}>
           {S.cancel}
         </button>
       </div>

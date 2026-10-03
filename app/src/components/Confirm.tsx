@@ -27,15 +27,15 @@ export function Confirm({ title, body, confirmLabel, danger, children, onConfirm
   return (
     <div className="overlay" role="dialog" aria-modal="true" aria-label={title}>
       <div className="dialog">
-        <h3>{title}</h3>
+        <h2 className="section-title">{title}</h2>
         <p className="muted">{body}</p>
         {children}
         <div className="dialog-actions">
-          <button className="secondary" onClick={onCancel} autoFocus={danger}>
+          <button className="btn btn-secondary" onClick={onCancel} autoFocus={danger}>
             {S.cancel}
           </button>
           <button
-            className={danger ? "danger" : "primary"}
+            className={danger ? "btn btn-danger" : "btn btn-primary"}
             onClick={() => {
               setBusy(true);
               onConfirm();

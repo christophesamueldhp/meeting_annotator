@@ -27,15 +27,15 @@ export function SetupScreen({ missing, onDone }: { missing: MissingModel[]; onDo
   return (
     <div className="setup">
       <h1>{S.setupTitle}</h1>
-      <p className="muted">{S.setupBody}</p>
+      <p className="lead">{S.setupBody}</p>
       <ul className="downloads">
         {missing.map((m) => {
           const p = progress[m.key];
           return (
             <li key={m.key}>
-              <div className="row">
+              <div className="download-row">
                 <span>{m.label}</span>
-                <span className="muted">{describe(p)}</span>
+                <span className="muted num">{describe(p)}</span>
               </div>
               <div className="track">
                 <div style={{ width: `${p?.total ? (100 * p.done) / p.total : 0}%` }} />
@@ -45,10 +45,10 @@ export function SetupScreen({ missing, onDone }: { missing: MissingModel[]; onDo
         })}
       </ul>
       {error && <p className="error-text">{error}</p>}
-      <button className="primary" disabled={busy} onClick={start}>
+      <button className="btn btn-primary" disabled={busy} onClick={start}>
         {error ? S.retry : S.download}
       </button>
-      <p className="muted small">{S.setupHint}</p>
+      <p className="hint">{S.setupHint}</p>
     </div>
   );
 }
