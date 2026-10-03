@@ -1,7 +1,7 @@
 # App UI Redesign ("Ribbon")
 
 **Date:** 2026-10-03
-**Status:** Approved (2026-10-03), implementation planned in `plans/2026-10-03-ui-redesign.md`
+**Status:** Implemented (checked in the app 2026-10-04), plan `plans/2026-10-03-ui-redesign.md`
 **Builds on:** `2026-09-27-desktop-app-design.md` (panes, library, commands), `2026-09-27-online-meetings-design.md` (two tracks, live draft), `2026-10-03-meeting-notes-design.md` (notes panel)
 **Canvas (reference only):** https://claude.ai/artifact/PR9VNSQ5kVgTNYse96vCva, row C (light) and the dark row. This spec is the source of truth; the canvas files are not in the repo.
 
@@ -49,7 +49,8 @@ Defined once as CSS custom properties on `:root`, redefined under `@media (prefe
 |---|---|---|---|
 | `--bg` | `#FFFFFF` | `#121418` | main pane, dialog (light) |
 | `--panel` | `#F4F5F7` | `#1A1D22` | sidebar, lane tracks, current segment, notes empty hint |
-| `--well` | `#E7E9ED` | `#121418` | segmented control ground, sidebar strip track, progress track |
+| `--well` | `#E7E9ED` | `#121418` | segmented control ground, disabled Record button, meeting hover |
+| `--trough` | `#E7E9ED` | `#2A2F36` | sidebar strip track, progress track, unlit signal bars, unknown owner circle (dark `--well` equals `--bg`, so tracks need their own token) |
 | `--raised` | `#FFFFFF` | `#22262C` | selected meeting, selected segment of a control, menus, dialog (dark), secondary buttons |
 | `--line` | `#E1E4E9` | `#2E333A` | control borders, ring around the selected meeting |
 | `--divider` | `#E7E9ED` | `#2A2F36` | rules between header, notes and transcript |
@@ -163,7 +164,7 @@ Meetings are grouped under 12/600 `--muted` headers: **Today**, **Yesterday**, *
 
 Each meeting is one button, 10px radius, two lines:
 1. Title, 14px, ellipsis; 700 when selected.
-2. Left: time of day ("14:05") for Today and Yesterday, else the date ("2 Oct"); middle: the strip (4px tall, `--well` track, flexible width); right: a status text.
+2. Left: time of day ("14:05") for Today and Yesterday, else the date ("2 Oct"); middle: the strip (4px tall, `--trough` track, flexible width); right: a status text.
 
 The selected meeting gets `--raised` fill and a 1px `--line` ring. While recording, the Record button turns into a disabled "Recording" button on `--well` with a red dot.
 
@@ -196,7 +197,7 @@ Shares are each speaker's summed segment time over all segment time, rounded; th
 - notes present: an icon button "Regenerate notes" (same confirmation as today when edited);
 - generating: the button is disabled; the first time it reads "Generating notes…", on regenerate that line shows in place of the body, which is hidden (as today).
 
-Body: the summary as a lead paragraph (16px) without a visible heading (its placeholder still names it); "Keputusan"/"Decisions", "Action item"/"Action items" and topics as 13/700 `--muted` headings over 15px content. Each action item shows a 24px circle with the owner's initial in that speaker's colour when the owner matches a speaker name (case-insensitive), else `--well` with `--muted` initial; then the task, then owner and due as one 13px `--muted` line of two editable fields (placeholders "owner", "due"). Topic titles are 15/700 over their points. All fields stay editable in place with the current Enter/Escape/blur rules. Exports are unchanged.
+Body: the summary as a lead paragraph (16px) without a visible heading (its placeholder still names it); "Keputusan"/"Decisions", "Action item"/"Action items" and topics as 13/700 `--muted` headings over 15px content. Each action item shows a 24px circle with the owner's initial in that speaker's colour when the owner matches a speaker name (case-insensitive), else `--trough` with `--muted` initial; then the task, then owner and due as one 13px `--muted` line of two editable fields (placeholders "owner", "due"). Topic titles are 15/700 over their points. All fields stay editable in place with the current Enter/Escape/blur rules. Exports are unchanged.
 
 **Transcript column.** "Transcript" (18/800), then one row per segment: a 48px time column and the content. Row padding 10/12, 12px radius. Content: a speaker line (8px dot in the speaker colour, then the speaker `<select>` styled as 13/700 text with "New speaker…" kept) and the editable text (15px, `--text`). The segment at the playhead (the last one whose start ≤ current time) gets `--panel` fill and a 700 `--ink` time. Clicking a time plays from there. Text editing rules are unchanged.
 
@@ -221,7 +222,7 @@ Live draft. The final transcript is made after you stop.
 - **Activity lanes.** Online: "Saya" (mic device) and "Others" (system device); in person: one lane "Mic" with the device. Label column 168px (name 14/700, device 12 `--muted`, ellipsis), a 22px track, and five signal bars (heights 6–18px) on the right.
   - Data: the existing `recording-level` event (every 100 ms per track). Samples are bucketed per whole second since the recording started; a second is active when its loudest sample has RMS ≥ `ACTIVE_RMS = 0.02`. Consecutive active seconds merge into one span.
   - The track always shows the whole recording so far: a span's left and width are its start and length over the elapsed seconds.
-  - Signal bars: lit count = `ceil(min(1, rms × 4) × 5)` of the latest sample (the scale the old meter used), in the lane colour; unlit bars `--well`.
+  - Signal bars: lit count = `ceil(min(1, rms × 4) × 5)` of the latest sample (the scale the old meter used), in the lane colour; unlit bars `--trough`.
   - Works with `live` false; it only needs level events.
 - The "No system audio yet" hint and its Open System Settings link, and the recording notice, stay as today.
 - Live draft (only when `live`): caption, then rows with an 8px dot (index 0 for mic, 1 for system) and 13/700 name ("Saya"/"Others"; no dot or name in person) above 15px text. The failure caption stays.
@@ -231,7 +232,7 @@ Live draft. The final transcript is made after you stop.
 All use the meeting header (title 32/800 and meta) where they show a meeting.
 
 - **No meeting selected:** the text "Record a meeting or import an audio file to get started." as a 16px `--muted` lead paragraph at the top of the main pane.
-- **Progress (`queued`/`transcribing`):** stage name (15/600) and clip count (`--muted`) on one row, a 6px `--well` track with an `--inverse` fill (indeterminate animation kept), "You can keep using the app…" (`--muted`), and Cancel (secondary). Max width 520px.
+- **Progress (`queued`/`transcribing`):** stage name (15/600) and clip count (`--muted`) on one row, a 6px `--trough` track with an `--inverse` fill (indeterminate animation kept), "You can keep using the app…" (`--muted`), and Cancel (secondary). Max width 520px.
 - **Status (`failed`, `cancelled`, `recovered`):** heading 18/800, body (`--record-text` for failed, else `--muted`), then speakers select, Transcribe (primary) and Delete (secondary).
 - **Recording elsewhere:** `--muted` line and Stop (primary with the red square).
 - **Microphone / system audio blocked:** heading 18/800, body `--muted`, Open System Settings (primary), Continue with mic only (secondary, system case), Dismiss (secondary).
@@ -270,7 +271,7 @@ pub fn speaker_strip(t: &Transcript, buckets: usize) -> Vec<Option<u8>>
 `commands.rs`:
 
 ```rust
-pub const STRIP_BUCKETS: usize = 48;
+const STRIP_BUCKETS: usize = 48;
 
 #[tauri::command(async)]
 pub fn meeting_strips(state: State<'_, AppState>) -> Res<HashMap<String, Vec<Option<u8>>>>
@@ -331,3 +332,23 @@ Recording modes and permission panes; import; transcription progress and cancel;
 - The canvas faded older live-draft lines; the app keeps them at full contrast (fading cost contrast for little gain).
 - The canvas showed four speakers with fixed sample data; the app handles any count and cycles eight colours.
 - The canvas showed no empty-notes, progress, status, setup, dialog or toast states; §5.5 defines them in the same system.
+
+## 11. As built
+
+Built on branch `feat/ui-redesign` (plan tasks 1–8, each with a spec and a code-quality review, then a whole-branch review). Automated checks at the end: 73 app + 89 core + 1 CLI Rust tests, clippy clean, 19 Node tests, `tsc` clean, Vite build with the bundled font.
+
+**Manual check (2026-10-04, debug build of `383d041`).** The user went through §9 steps 1–8 in light and dark mode and reported everything fine: font offline, sidebar groups and strips, lanes with play/seek/keyboard and the highlighted segment, speaker rename and segment moves updating lanes and strips, notes generate/edit/regenerate/export, recording in person and online, and stacking at the minimum window width. `ACTIVE_RMS` stays 0.02.
+
+**Differences from the plan, found in review:**
+- Token `--trough` added (§4.1): in dark mode `--well` equals `--bg`, so the progress track, strips, signal bars and unknown-owner circle were invisible.
+- Progress bars carry `role="progressbar"` with values; the confirm dialog is labelled by its heading.
+- Lane spans are clipped to the track; strip run widths come from whole bucket counts; time of day has one formatter (`formatTime`).
+- Strip answers that arrive out of order are ignored; a deleted meeting's strip is dropped; strips refresh only after a successful segment move.
+- Transcript rows are memoised components and lanes are memoised, so playback (≈4 updates/s) doesn't re-render every row; on the recording page the activity lanes and the draft list are memoised and `addSample` keeps the array when nothing changed (≈20 level events/s).
+- The sidebar strip has no 1px gaps between runs (the gaps pushed the end of long meetings out of view).
+- No segment is highlighted until playback has started.
+- The Stop square uses `--record` on primary buttons (contrast on the light dark-mode button).
+- `STRIP_BUCKETS` is private.
+- Node's ICU abbreviates September as "Sept" (`formatDate`, unchanged); tests avoid September dates.
+
+**Left as is:** menus close only when an item is picked (as before); audio `play()` errors stay silent (as before); avatar initials on the lighter speaker colours are below 4.5:1 but decorative (the owner name is shown as text).
