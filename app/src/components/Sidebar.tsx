@@ -1,6 +1,9 @@
 import type { JobProgress, Meta, RecordingMode } from "../api";
-import { formatDate, formatDuration } from "../format";
+import { formatDuration } from "../format";
+import { groupMeetings, timeLabel } from "../lib/groups";
+import { speakerColor, stripRuns, type Strip } from "../lib/timeline";
 import { S } from "../strings";
+import { Icon } from "./Icon";
 
 interface Props {
   meetings: Meta[];
@@ -8,6 +11,7 @@ interface Props {
   recording: boolean;
   mode: RecordingMode;
   progress: Record<string, JobProgress>;
+  strips: Record<string, Strip>;
   onSelect: (id: string) => void;
   onModeChange: (mode: RecordingMode) => void;
   onRecord: () => void;
@@ -19,57 +23,84 @@ const MODES: { mode: RecordingMode; label: string }[] = [
   { mode: "online", label: S.online },
 ];
 
-export function Sidebar({ meetings, selected, recording, mode, progress, onSelect, onModeChange, onRecord, onImport }: Props) {
+export function Sidebar({ meetings, selected, recording, mode, progress, strips, onSelect, onModeChange, onRecord, onImport }: Props) {
+  const now = new Date();
   return (
     <aside className="sidebar">
-      <button className="record" onClick={onRecord} disabled={recording}>
-        {recording ? S.recording : S.record}
-      </button>
-      <div className="segmented" role="group" aria-label={S.recordingMode}>
-        {MODES.map((m) => (
-          <button
-            key={m.mode}
-            aria-pressed={mode === m.mode}
-            className={mode === m.mode ? "on" : undefined}
-            disabled={recording}
-            onClick={() => onModeChange(m.mode)}
-          >
-            {m.label}
-          </button>
-        ))}
-      </div>
-      <button className="secondary" onClick={onImport}>
-        {S.importFile}
-      </button>
-      <h2 className="label">{S.meetings}</h2>
-      {meetings.length === 0 && <p className="muted">{S.noMeetings}</p>}
-      <ul className="meetings">
-        {meetings.map((m) => (
-          <li key={m.id}>
-            <button
-              className={m.id === selected ? "meeting selected" : "meeting"}
-              aria-current={m.id === selected ? "true" : undefined}
-              onClick={() => onSelect(m.id)}
-            >
-              <span className="meeting-title">{m.title}</span>
-              <span className="meeting-sub">
-                {formatDate(m.created_at)}
-                {m.duration_s > 0 && ` · ${formatDuration(m.duration_s)}`}
-              </span>
-              <Pill meta={m} progress={progress[m.id]} />
+      <div className="sidebar-actions">
+        <button className="record-btn" onClick={onRecord} disabled={recording}>
+          <Icon name="record" />
+          {recording ? S.recording : S.record}
+        </button>
+        <div className="segmented" role="group" aria-label={S.recordingMode}>
+          {MODES.map((m) => (
+            <button key={m.mode} aria-pressed={mode === m.mode} disabled={recording} onClick={() => onModeChange(m.mode)}>
+              {m.label}
             </button>
-          </li>
+          ))}
+        </div>
+        <button className="import-btn" onClick={onImport}>
+          <Icon name="import" />
+          {S.importFile}
+        </button>
+      </div>
+      <nav className="groups" aria-label={S.meetings}>
+        {meetings.length === 0 && <p className="no-meetings">{S.noMeetings}</p>}
+        {groupMeetings(meetings, now).map((group) => (
+          <section key={group.label} className="group">
+            <h2>{group.label}</h2>
+            {group.items.map((m) => (
+              <button
+                key={m.id}
+                className="meeting"
+                aria-current={m.id === selected ? "true" : undefined}
+                onClick={() => onSelect(m.id)}
+              >
+                <span className="meeting-title">{m.title}</span>
+                <span className="meeting-sub">
+                  <span className="meeting-time">{timeLabel(m.created_at, now)}</span>
+                  <MeetingStrip meta={m} progress={progress[m.id]} strip={strips[m.id]} />
+                  <StatusText meta={m} progress={progress[m.id]} />
+                </span>
+              </button>
+            ))}
+          </section>
         ))}
-      </ul>
+      </nav>
     </aside>
   );
 }
 
-function Pill({ meta, progress }: { meta: Meta; progress: JobProgress | undefined }) {
-  if (meta.status === "transcribing") {
-    const text = progress && progress.total > 0 ? `${Math.floor((100 * progress.done) / progress.total)}%` : "…";
-    return <span className="pill pill-transcribing">{text}</span>;
+const percent = (p: JobProgress | undefined) => (p && p.total > 0 ? (100 * p.done) / p.total : null);
+
+function MeetingStrip({ meta, progress, strip }: { meta: Meta; progress: JobProgress | undefined; strip: Strip | undefined }) {
+  let parts: { width: number; color: string }[] = [];
+  if (meta.status === "recording") parts = [{ width: 100, color: "var(--record-mark)" }];
+  else if (meta.status === "transcribing") parts = [{ width: percent(progress) ?? 0, color: "var(--inverse)" }];
+  else if (meta.status === "ready" && strip)
+    parts = stripRuns(strip).map((r) => ({ width: r.width, color: r.index === null ? "transparent" : speakerColor(r.index) }));
+  return (
+    <span className="strip" aria-hidden="true">
+      {parts.map((p, i) => (
+        <span key={i} style={{ width: `${p.width}%`, background: p.color }} />
+      ))}
+    </span>
+  );
+}
+
+function StatusText({ meta, progress }: { meta: Meta; progress: JobProgress | undefined }) {
+  switch (meta.status) {
+    case "ready":
+      return <span className="meeting-status">{meta.duration_s > 0 ? formatDuration(meta.duration_s) : ""}</span>;
+    case "transcribing": {
+      const p = percent(progress);
+      return <span className="meeting-status">{p === null ? "…" : `${Math.floor(p)}%`}</span>;
+    }
+    case "recording":
+      return <span className="meeting-status live">{S.pills.recording}</span>;
+    case "failed":
+      return <span className="meeting-status alert">{S.pills.failed}</span>;
+    default:
+      return <span className="meeting-status">{S.pills[meta.status]}</span>;
   }
-  const text = S.pills[meta.status];
-  return text ? <span className={`pill pill-${meta.status}`}>{text}</span> : null;
 }

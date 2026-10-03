@@ -19,6 +19,7 @@ import { StatusPane } from "./components/StatusPane";
 import { Toast } from "./components/Toast";
 import { TranscriptPane } from "./components/TranscriptPane";
 import { meetingTitle } from "./format";
+import type { Strip } from "./lib/timeline";
 import { S } from "./strings";
 import { useEvent } from "./useEvent";
 
@@ -63,6 +64,7 @@ function Main() {
   const [micBlocked, setMicBlocked] = useState(false);
   const [systemBlocked, setSystemBlocked] = useState(false);
   const [mode, setMode] = useState<RecordingMode>(loadMode);
+  const [strips, setStrips] = useState<Record<string, Strip>>({});
   function changeMode(next: RecordingMode) {
     setMode(next);
     try {
@@ -79,15 +81,21 @@ function Main() {
     return true;
   }
   const fail = (e: unknown) => setToast(errorText(e));
+  // Strips change when a transcript is (re)made or a segment moves to another speaker.
+  const loadStrips = () => {
+    api.meetingStrips().then(setStrips).catch(fail);
+  };
 
   useEffect(() => {
     api.listMeetings().then(setMeetings).catch(fail);
-  }, []);
+    loadStrips();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEvent(events.meetingUpdated, (meta) => {
     setMeetings((list) => upsert(list, meta));
     if (meta.status === "queued") {
       setProgress(({ [meta.id]: _stale, ...rest }) => rest);
     }
+    if (meta.status === "ready") loadStrips();
   });
   useEvent(events.jobProgress, (p) => setProgress((all) => ({ ...all, [p.id]: p })));
   useEvent(events.recordingError, (message) => {
@@ -213,6 +221,7 @@ function Main() {
         recording={recording !== null}
         mode={mode}
         progress={progress}
+        strips={strips}
         onSelect={setSelected}
         onModeChange={changeMode}
         onRecord={() => startRecording(mode)}
