@@ -207,6 +207,7 @@ function Main() {
         onTranscribe={(n) => transcribe(meta.id, n)}
         onDelete={() => remove(meta.id)}
         onRenamed={(m) => setMeetings((list) => upsert(list, m))}
+        onSegmentsChanged={loadStrips}
       />
     );
   } else {
