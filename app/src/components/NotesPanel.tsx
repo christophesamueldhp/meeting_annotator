@@ -1,17 +1,21 @@
 import { useRef, useState } from "react";
-import { api, type Notes, type NotesLang, type StoredNotes } from "../api";
+import { api, type Notes, type NotesLang, type Speaker, type StoredNotes } from "../api";
+import { ownerIndex, speakerColor } from "../lib/timeline";
 import { S } from "../strings";
 import { Confirm } from "./Confirm";
+import { Icon } from "./Icon";
 
 interface Props {
   id: string;
   stored: StoredNotes | null;
+  /** Owners named like a speaker get that speaker's colour. */
+  speakers: Speaker[];
   onError: (e: unknown) => void;
   onChange: (stored: StoredNotes) => void;
 }
 
 /** Generate, show and edit a meeting's notes (meeting-notes spec §4.4). */
-export function NotesPanel({ id, stored, onError, onChange }: Props) {
+export function NotesPanel({ id, stored, speakers, onError, onChange }: Props) {
   const [lang, setLang] = useState<NotesLang>(stored?.notes.lang ?? "id");
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
@@ -39,24 +43,34 @@ export function NotesPanel({ id, stored, onError, onChange }: Props) {
   };
 
   return (
-    <section className="notes">
-      <div className="row">
-        <h3>{S.notes}</h3>
-        <div className="row-actions">
+    <section className="notes" aria-label={S.notes}>
+      <div className="section-head">
+        <h2 className="section-title">{S.notes}</h2>
+        <div className="section-tools">
           <select aria-label={S.notesLanguage} value={lang} disabled={busy} onChange={(e) => setLang(e.target.value as NotesLang)}>
             <option value="id">{S.notesLangs.id}</option>
             <option value="en">{S.notesLangs.en}</option>
           </select>
-          <button
-            className={stored ? "secondary" : "primary"}
-            disabled={busy}
-            onClick={() => (stored?.edited || saving.current > 0 ? setConfirming(true) : generate())}
-          >
-            {busy ? S.generatingNotes : stored ? S.regenerateNotes : S.generateNotes}
-          </button>
+          {stored ? (
+            <button
+              className="icon-btn small"
+              aria-label={S.regenerateNotesLabel}
+              title={S.regenerateNotesLabel}
+              disabled={busy}
+              onClick={() => (stored.edited || saving.current > 0 ? setConfirming(true) : generate())}
+            >
+              <Icon name="regenerate" size={14} />
+            </button>
+          ) : (
+            <button className="btn btn-primary" disabled={busy} onClick={generate}>
+              {busy ? S.generatingNotes : S.generateNotes}
+            </button>
+          )}
         </div>
       </div>
-      {stored && !busy && <NotesBody notes={stored.notes} onSave={save} />}
+      {!stored && !busy && <p className="notes-hint">{S.notesEmpty}</p>}
+      {stored && busy && <p className="notes-hint">{S.generatingNotes}</p>}
+      {stored && !busy && <NotesBody notes={stored.notes} names={speakers.map((s) => s.name)} onSave={save} />}
       {confirming && (
         <Confirm
           title={S.confirmRegenerateTitle}
@@ -75,16 +89,19 @@ function replaced<T>(list: T[], i: number, value: T | null): T[] {
   return value === null ? list.filter((_, j) => j !== i) : list.map((x, j) => (j === i ? value : x));
 }
 
-function NotesBody({ notes, onSave }: { notes: Notes; onSave: (notes: Notes) => void }) {
+const initial = (owner: string | null) => (owner?.trim()[0] ?? "").toUpperCase();
+
+function NotesBody({ notes, names, onSave }: { notes: Notes; names: string[]; onSave: (notes: Notes) => void }) {
   const h = S.notesHeadings[notes.lang];
   return (
-    <div className="notes-body">
-      <h4>{h.summary}</h4>
-      <Editable text={notes.summary} placeholder={h.summary} onSave={(summary) => onSave({ ...notes, summary })} />
+    <>
+      <p className="notes-lead">
+        <Editable text={notes.summary} placeholder={h.summary} onSave={(summary) => onSave({ ...notes, summary })} />
+      </p>
 
       {notes.decisions.length > 0 && (
-        <>
-          <h4>{h.decisions}</h4>
+        <div className="notes-block">
+          <h3>{h.decisions}</h3>
           <ul>
             {notes.decisions.map((d, i) => (
               <li key={i}>
@@ -92,41 +109,48 @@ function NotesBody({ notes, onSave }: { notes: Notes; onSave: (notes: Notes) => 
               </li>
             ))}
           </ul>
-        </>
+        </div>
       )}
 
       {notes.action_items.length > 0 && (
-        <>
-          <h4>{h.actions}</h4>
-          <ul>
+        <div className="notes-block">
+          <h3>{h.actions}</h3>
+          <ul className="action-items">
             {notes.action_items.map((a, i) => {
               const set = (item: typeof a | null) => onSave({ ...notes, action_items: replaced(notes.action_items, i, item) });
+              const who = ownerIndex(a.owner, names);
               return (
-                <li key={i}>
-                  <Editable text={a.task} onSave={(task) => set(task ? { ...a, task } : null)} />
-                  <span className="action-meta">
-                    {" — "}
-                    <Editable text={a.owner ?? ""} placeholder={S.notesOwner} onSave={(owner) => set({ ...a, owner: owner || null })} />
-                    {", "}
-                    <Editable text={a.due ?? ""} placeholder={S.notesDue} onSave={(due) => set({ ...a, due: due || null })} />
+                <li key={i} className="action-item">
+                  <span
+                    className={who === null ? "avatar unknown" : "avatar"}
+                    style={who === null ? undefined : { background: speakerColor(who) }}
+                    aria-hidden="true"
+                  >
+                    {initial(a.owner)}
+                  </span>
+                  <span className="action-body">
+                    <Editable text={a.task} onSave={(task) => set(task ? { ...a, task } : null)} />
+                    <span className="action-meta">
+                      <Editable text={a.owner ?? ""} placeholder={S.notesOwner} onSave={(owner) => set({ ...a, owner: owner || null })} />
+                      {", "}
+                      <Editable text={a.due ?? ""} placeholder={S.notesDue} onSave={(due) => set({ ...a, due: due || null })} />
+                    </span>
                   </span>
                 </li>
               );
             })}
           </ul>
-        </>
+        </div>
       )}
 
       {notes.topics.length > 0 && (
-        <>
-          <h4>{h.topics}</h4>
+        <div className="notes-block">
+          <h3>{h.topics}</h3>
           {notes.topics.map((t, i) => {
             const set = (topic: typeof t | null) => onSave({ ...notes, topics: replaced(notes.topics, i, topic) });
             return (
               <div key={i} className="notes-topic">
-                <strong>
-                  <Editable text={t.title} onSave={(title) => set(title ? { ...t, title } : null)} />
-                </strong>
+                <Editable className="topic-title" text={t.title} onSave={(title) => set(title ? { ...t, title } : null)} />
                 <ul>
                   {t.points.map((p, j) => (
                     <li key={j}>
@@ -137,19 +161,19 @@ function NotesBody({ notes, onSave }: { notes: Notes; onSave: (notes: Notes) => 
               </div>
             );
           })}
-        </>
+        </div>
       )}
-    </div>
+    </>
   );
 }
 
 /** Text edited in place: Enter or blur saves the trimmed text, Escape restores it. */
-function Editable({ text, placeholder, onSave }: { text: string; placeholder?: string; onSave: (text: string) => void }) {
+function Editable({ text, placeholder, className, onSave }: { text: string; placeholder?: string; className?: string; onSave: (text: string) => void }) {
   return (
     <span
       // Keyed on the text so an outside change remounts the node instead of fighting the edit.
       key={text}
-      className="editable"
+      className={className ? `editable ${className}` : "editable"}
       contentEditable="plaintext-only"
       suppressContentEditableWarning
       spellCheck={false}

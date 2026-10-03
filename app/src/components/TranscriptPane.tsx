@@ -154,6 +154,7 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
         <NotesPanel
           id={id}
           stored={detail.notes}
+          speakers={detail.speakers}
           onError={onError}
           onChange={(notes) => setDetail((d) => d && { ...d, notes })}
         />
