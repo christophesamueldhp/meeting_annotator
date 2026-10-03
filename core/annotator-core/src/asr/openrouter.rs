@@ -144,13 +144,24 @@ impl OpenRouterEngine {
                     retry_after,
                 });
             }
-            let prompt_tokens = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-            let completion_tokens = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+            // Chat replies report prompt/completion tokens, transcriptions input/output tokens.
+            let tokens = |chat: &str, stt: &str| {
+                v["usage"][chat]
+                    .as_u64()
+                    .or_else(|| v["usage"][stt].as_u64())
+                    .unwrap_or(0)
+            };
+            let prompt_tokens = tokens("prompt_tokens", "input_tokens");
+            let completion_tokens = tokens("completion_tokens", "output_tokens");
             return v
                 .pointer(text_at)
                 .and_then(Value::as_str)
                 .map(|s| Attempt::Done {
-                    text: clean_output(s),
+                    text: if self.is_transcription() {
+                        s.trim().to_owned()
+                    } else {
+                        clean_output(s)
+                    },
                     prompt_tokens,
                     completion_tokens,
                 })
@@ -236,7 +247,8 @@ pub fn request_body(model: &str, prompt: &str, wav: &[u8]) -> Value {
     })
 }
 
-/// Body for `/audio/transcriptions`; the glossary goes in Whisper's `prompt`, as in the local engine.
+/// Body for `/audio/transcriptions`. There is no glossary: OpenRouter ignores a `prompt` here
+/// (checked 2026-10-03), and `provider.options` would tie it to one provider.
 pub fn transcription_body(model: &str, opts: &AsrOptions, wav: &[u8]) -> Value {
     let mut body = json!({
         "model": model,
@@ -245,9 +257,6 @@ pub fn transcription_body(model: &str, opts: &AsrOptions, wav: &[u8]) -> Value {
     });
     if opts.lang != Lang::Auto {
         body["language"] = opts.lang.code().into();
-    }
-    if !opts.glossary.is_empty() {
-        body["prompt"] = opts.glossary.join(", ").into();
     }
     body
 }
@@ -357,30 +366,35 @@ mod tests {
                 .header("authorization", "Bearer test-key")
                 .json_body_includes(r#"{"model":"openai/whisper-large-v3","language":"id"}"#)
                 .json_body_includes(r#"{"input_audio":{"format":"wav"}}"#);
-            then.status(200)
-                .json_body(serde_json::json!({"text": " halo semua", "usage": {"seconds": 0.1}}));
+            then.status(200).json_body(serde_json::json!({
+                "text": " \"Halo,\" katanya. ",
+                "usage": {"seconds": 0.1, "input_tokens": 12, "output_tokens": 3}
+            }));
         });
-        let text = OpenRouterEngine::new(FINAL_MODEL, "test-key")
+        let engine = OpenRouterEngine::new(FINAL_MODEL, "test-key")
             .unwrap()
-            .with_base_url(&server.base_url())
+            .with_base_url(&server.base_url());
+        let text = engine
             .transcribe(&[0.0; 1600], &AsrOptions::default())
             .unwrap();
-        assert_eq!(text, "halo semua");
+        // Whisper output is plain text: only trimmed, unlike chat replies.
+        assert_eq!(text, "\"Halo,\" katanya.");
+        assert_eq!(engine.usage().prompt_tokens, 12);
+        assert_eq!(engine.usage().completion_tokens, 3);
         m.assert();
     }
 
     #[test]
-    fn transcription_body_sends_the_glossary_as_prompt_and_omits_auto_language() {
+    fn transcription_body_omits_auto_language_and_the_glossary() {
         let opts = AsrOptions {
             lang: Lang::Auto,
             glossary: vec!["Rizky".into(), "OKR".into()],
         };
         let body = transcription_body(FINAL_MODEL, &opts, b"RIFF");
-        assert_eq!(body["prompt"], "Rizky, OKR");
         assert!(body.get("language").is_none());
+        assert!(body.get("prompt").is_none());
         let body = transcription_body(FINAL_MODEL, &AsrOptions::default(), b"RIFF");
         assert_eq!(body["language"], "id");
-        assert!(body.get("prompt").is_none());
     }
 
     #[test]

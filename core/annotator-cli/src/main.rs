@@ -54,7 +54,7 @@ struct AsrArgs {
     /// Spoken language: id, en or auto
     #[arg(long, default_value = "id")]
     lang: String,
-    /// File with one name/term per line to bias recognition
+    /// File with one name/term per line to bias recognition (not used by OpenRouter Whisper models)
     #[arg(long)]
     glossary: Option<PathBuf>,
     /// Parallel requests (OpenRouter engine only)
