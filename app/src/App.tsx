@@ -180,6 +180,7 @@ function Main() {
         speakers={recording.speakers}
         onSpeakersChange={(n) => setRecording((r) => r && { ...r, speakers: n })}
         onStop={stopRecording}
+        onOpenSystemSettings={() => api.openSystemAudioSettings().catch(fail)}
       />
     );
   } else if (meta.status === "recording") {

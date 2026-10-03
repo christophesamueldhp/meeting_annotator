@@ -14,14 +14,28 @@ interface Props {
   speakers: number | null;
   onSpeakersChange: (n: number | null) => void;
   onStop: (numSpeakers: number | null) => void;
+  onOpenSystemSettings: () => void;
 }
 
-export function RecordingPane({ device, systemDevice, live, startedAt, speakers, onSpeakersChange, onStop }: Props) {
+/** A silent system track can't be told apart from a denied one, so only hint after a while. */
+const NO_SYSTEM_AUDIO_HINT_MS = 5000;
+
+export function RecordingPane({
+  device,
+  systemDevice,
+  live,
+  startedAt,
+  speakers,
+  onSpeakersChange,
+  onStop,
+  onOpenSystemSettings,
+}: Props) {
   const online = systemDevice !== null;
   const [now, setNow] = useState(Date.now());
   const [levels, setLevels] = useState<Record<Track, number>>({ mic: 0, system: 0 });
   const [lines, setLines] = useState<DraftLine[]>([]);
   const [draftFailing, setDraftFailing] = useState(false);
+  const [systemHeard, setSystemHeard] = useState(false);
   const list = useRef<HTMLUListElement>(null);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 500);
@@ -30,7 +44,10 @@ export function RecordingPane({ device, systemDevice, live, startedAt, speakers,
   useEffect(() => {
     if (list.current) list.current.scrollTop = list.current.scrollHeight;
   }, [lines]);
-  useEvent(events.recordingLevel, ({ track, rms }) => setLevels((l) => ({ ...l, [track]: rms })));
+  useEvent(events.recordingLevel, ({ track, rms }) => {
+    if (track === "system" && rms > 0) setSystemHeard(true); // a tap switched off in Settings sends exact zeros
+    setLevels((l) => ({ ...l, [track]: rms }));
+  });
   useEvent(events.liveDraft, (line) => {
     setDraftFailing(false);
     setLines((all) => [...all, line]);
@@ -41,6 +58,14 @@ export function RecordingPane({ device, systemDevice, live, startedAt, speakers,
       <div className="timer">{formatClock((now - startedAt) / 1000)}</div>
       <Meter label={online ? S.mic : null} level={levels.mic} device={device} />
       {systemDevice !== null && <Meter label={S.system} level={levels.system} device={systemDevice} />}
+      {online && !systemHeard && now - startedAt > NO_SYSTEM_AUDIO_HINT_MS && (
+        <p className="notice">
+          {S.noSystemAudioYet}{" "}
+          <button className="link" onClick={onOpenSystemSettings}>
+            {S.openSettings}
+          </button>
+        </p>
+      )}
       <SpeakersSelect value={speakers} onChange={onSpeakersChange} online={online} />
       <button className="record" onClick={() => onStop(speakers)}>
         {S.stop}
