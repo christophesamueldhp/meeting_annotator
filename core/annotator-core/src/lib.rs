@@ -8,6 +8,7 @@ pub mod error;
 pub mod filters;
 pub mod live;
 pub mod models;
+pub mod openrouter;
 pub mod pipeline;
 pub mod transcript;
 pub mod turns;

@@ -1,5 +1,4 @@
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::thread::sleep;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -8,9 +7,10 @@ use serde_json::{Value, json};
 
 use super::{AsrEngine, AsrOptions, Lang};
 use crate::audio::{SAMPLE_RATE, wav_bytes_16k};
+use crate::openrouter::Client;
+pub use crate::openrouter::{DEFAULT_BASE_URL, MAX_ATTEMPTS};
 use crate::{Error, Result};
 
-pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 /// Open-weight, audio-capable models on OpenRouter (checked 2026-09-26). Changing this list is a code change.
 pub const ALLOWED_MODELS: &[&str] = &[
     "xiaomi/mimo-v2.5",
@@ -23,18 +23,11 @@ pub const TRANSCRIPTION_MODELS: &[&str] =
     &["openai/whisper-large-v3", "openai/whisper-large-v3-turbo"];
 pub const FINAL_MODEL: &str = "openai/whisper-large-v3";
 pub const LIVE_MODEL: &str = "openai/whisper-large-v3-turbo";
-pub const MAX_ATTEMPTS: u32 = 4;
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 pub struct OpenRouterEngine {
-    client: reqwest::blocking::Client,
-    base_url: String,
-    api_key: String,
+    client: Client,
     model: String,
-    backoff: Duration,
     audio_samples_sent: AtomicUsize,
-    prompt_tokens: AtomicU64,
-    completion_tokens: AtomicU64,
 }
 
 /// Accumulated usage of an `OpenRouterEngine`, for reporting (see spec §4.3).
@@ -54,163 +47,37 @@ impl OpenRouterEngine {
                 ALLOWED_MODELS.join(", ")
             )));
         }
-        if api_key.trim().is_empty() {
-            return Err(Error::OpenRouter(
-                "OPENROUTER_API_KEY is not set (see .env.example)".into(),
-            ));
-        }
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|e| Error::OpenRouter(e.to_string()))?;
         Ok(Self {
-            client,
-            base_url: DEFAULT_BASE_URL.into(),
-            api_key: api_key.trim().into(),
+            client: Client::new(api_key, Duration::from_secs(60))?,
             model: model.into(),
-            backoff: Duration::from_secs(2),
             audio_samples_sent: AtomicUsize::new(0),
-            prompt_tokens: AtomicU64::new(0),
-            completion_tokens: AtomicU64::new(0),
         })
     }
 
     /// Overrides the API base URL; only meant for pointing tests at a mock server.
     pub fn with_base_url(mut self, url: &str) -> Self {
-        self.base_url = url.trim_end_matches('/').into();
+        self.client = self.client.with_base_url(url);
         self
     }
 
     pub fn with_backoff(mut self, backoff: Duration) -> Self {
-        self.backoff = backoff;
+        self.client = self.client.with_backoff(backoff);
         self
     }
 
     pub fn usage(&self) -> Usage {
+        let (prompt_tokens, completion_tokens) = self.client.tokens();
         Usage {
             audio_seconds: self.audio_samples_sent.load(Ordering::Relaxed) as f64
                 / SAMPLE_RATE as f64,
-            prompt_tokens: self.prompt_tokens.load(Ordering::Relaxed),
-            completion_tokens: self.completion_tokens.load(Ordering::Relaxed),
+            prompt_tokens,
+            completion_tokens,
         }
     }
 
     fn is_transcription(&self) -> bool {
         TRANSCRIPTION_MODELS.contains(&self.model.as_str())
     }
-
-    fn attempt(&self, body: &Value) -> Result<Attempt> {
-        let (path, text_at) = if self.is_transcription() {
-            ("audio/transcriptions", "/text")
-        } else {
-            ("chat/completions", "/choices/0/message/content")
-        };
-        let sent = self
-            .client
-            .post(format!("{}/{path}", self.base_url))
-            .bearer_auth(&self.api_key)
-            .header("X-Title", "meeting-annotator")
-            .json(body)
-            .send();
-        let response = match sent {
-            Ok(r) => r,
-            Err(e) if e.is_timeout() || e.is_connect() || e.is_request() => {
-                return Ok(Attempt::Retry {
-                    message: e.to_string(),
-                    retry_after: None,
-                });
-            }
-            Err(e) => return Err(Error::OpenRouter(e.to_string())),
-        };
-        let status = response.status();
-        let retry_after = retry_after_header(&response, status);
-        let parsed: reqwest::Result<Value> = response.json();
-        if status.is_success() {
-            let v = match parsed {
-                Ok(v) => v,
-                Err(e) => {
-                    return Ok(Attempt::Retry {
-                        message: format!("undecodable response: {e}"),
-                        retry_after,
-                    });
-                }
-            };
-            // OpenRouter can return HTTP 200 with only an `error` object when a provider fails
-            // after it already sent response headers.
-            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-                let message = err["message"].as_str().unwrap_or("unknown error");
-                return Ok(Attempt::Retry {
-                    message: format!("200 with error body: {message}"),
-                    retry_after,
-                });
-            }
-            // Chat replies report prompt/completion tokens, transcriptions input/output tokens.
-            let tokens = |chat: &str, stt: &str| {
-                v["usage"][chat]
-                    .as_u64()
-                    .or_else(|| v["usage"][stt].as_u64())
-                    .unwrap_or(0)
-            };
-            let prompt_tokens = tokens("prompt_tokens", "input_tokens");
-            let completion_tokens = tokens("completion_tokens", "output_tokens");
-            return v
-                .pointer(text_at)
-                .and_then(Value::as_str)
-                .map(|s| Attempt::Done {
-                    text: if self.is_transcription() {
-                        s.trim().to_owned()
-                    } else {
-                        clean_output(s)
-                    },
-                    prompt_tokens,
-                    completion_tokens,
-                })
-                .ok_or_else(|| Error::OpenRouter(format!("response without text: {v}")));
-        }
-        let v = parsed.unwrap_or(Value::Null);
-        let message = format!(
-            "HTTP {status}: {}",
-            v["error"]["message"].as_str().unwrap_or("")
-        );
-        if status.as_u16() == 429 || status.as_u16() == 408 || status.is_server_error() {
-            Ok(Attempt::Retry {
-                message,
-                retry_after,
-            })
-        } else {
-            Err(Error::OpenRouter(message)) // 400/401/402/403: retrying cannot help
-        }
-    }
-}
-
-/// `Retry-After` (integer seconds) on 429/503, capped so a bad header can't stall us for long.
-fn retry_after_header(
-    response: &reqwest::blocking::Response,
-    status: reqwest::StatusCode,
-) -> Option<Duration> {
-    if status.as_u16() != 429 && status.as_u16() != 503 {
-        return None;
-    }
-    let secs: u64 = response
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .parse()
-        .ok()?;
-    Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
-}
-
-enum Attempt {
-    Done {
-        text: String,
-        prompt_tokens: u64,
-        completion_tokens: u64,
-    },
-    Retry {
-        message: String,
-        retry_after: Option<Duration>,
-    },
 }
 
 pub fn instruction(opts: &AsrOptions) -> String {
@@ -286,41 +153,21 @@ impl AsrEngine for OpenRouterEngine {
         self.audio_samples_sent
             .fetch_add(clip.len(), Ordering::Relaxed);
         let wav = wav_bytes_16k(clip);
-        let body = if self.is_transcription() {
-            transcription_body(&self.model, opts, &wav)
+        if self.is_transcription() {
+            let body = transcription_body(&self.model, opts, &wav);
+            Ok(self
+                .client
+                .call("audio/transcriptions", "/text", &body)?
+                .trim()
+                .to_owned())
         } else {
-            request_body(&self.model, &instruction(opts), &wav)
-        };
-        let mut last = String::new();
-        let mut wait = None;
-        for attempt in 0..MAX_ATTEMPTS {
-            if attempt > 0 {
-                sleep(wait.take().unwrap_or(self.backoff * 2u32.pow(attempt - 1)));
-            }
-            match self.attempt(&body)? {
-                Attempt::Done {
-                    text,
-                    prompt_tokens,
-                    completion_tokens,
-                } => {
-                    self.prompt_tokens
-                        .fetch_add(prompt_tokens, Ordering::Relaxed);
-                    self.completion_tokens
-                        .fetch_add(completion_tokens, Ordering::Relaxed);
-                    return Ok(text);
-                }
-                Attempt::Retry {
-                    message,
-                    retry_after,
-                } => {
-                    last = message;
-                    wait = retry_after;
-                }
-            }
+            let body = request_body(&self.model, &instruction(opts), &wav);
+            Ok(clean_output(&self.client.call(
+                "chat/completions",
+                "/choices/0/message/content",
+                &body,
+            )?))
         }
-        Err(Error::OpenRouter(format!(
-            "gave up after {MAX_ATTEMPTS} attempts: {last}"
-        )))
     }
 
     fn name(&self) -> String {
