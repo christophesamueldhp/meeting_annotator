@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   api,
@@ -82,8 +82,14 @@ function Main() {
   }
   const fail = (e: unknown) => setToast(errorText(e));
   // Strips change when a transcript is (re)made or a segment moves to another speaker.
+  const stripRequest = useRef(0);
   const loadStrips = () => {
-    api.meetingStrips().then(setStrips).catch(fail);
+    // An earlier, slower request must not overwrite a newer answer.
+    const request = ++stripRequest.current;
+    api
+      .meetingStrips()
+      .then((s) => request === stripRequest.current && setStrips(s))
+      .catch(fail);
   };
 
   useEffect(() => {
@@ -160,6 +166,7 @@ function Main() {
     try {
       await api.deleteMeeting(id);
       setMeetings((list) => list.filter((m) => m.id !== id));
+      setStrips(({ [id]: _gone, ...rest }) => rest);
       setSelected(null);
     } catch (e) {
       fail(e);
