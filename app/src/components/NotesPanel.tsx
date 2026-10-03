@@ -1,6 +1,6 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type Notes, type NotesLang, type Speaker, type StoredNotes } from "../api";
-import { ownerIndex, speakerColor } from "../lib/timeline";
+import { ownerIndex, speakerColor, speakerInk } from "../lib/timeline";
 import { S } from "../strings";
 import { Confirm } from "./Confirm";
 import { Icon } from "./Icon";
@@ -10,14 +10,17 @@ interface Props {
   stored: StoredNotes | null;
   /** Owners named like a speaker get that speaker's colour. */
   speakers: Speaker[];
+  /** The backend is generating notes for this meeting, e.g. from before the pane was reopened. */
+  generating: boolean;
   onError: (e: unknown) => void;
   onChange: (stored: StoredNotes) => void;
 }
 
 /** Generate, show and edit a meeting's notes (meeting-notes spec §4.4). */
-export function NotesPanel({ id, stored, speakers, onError, onChange }: Props) {
+export function NotesPanel({ id, stored, speakers, generating, onError, onChange }: Props) {
   const [lang, setLang] = useState<NotesLang>(stored?.notes.lang ?? "id");
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(generating);
+  useEffect(() => setBusy(generating), [generating]);
   const [confirming, setConfirming] = useState(false);
   // Saves still in flight count as edits, so Regenerate right after an edit still asks first.
   const saving = useRef(0);
@@ -123,7 +126,7 @@ function NotesBody({ notes, names, onSave }: { notes: Notes; names: string[]; on
                 <li key={i} className="action-item">
                   <span
                     className={who === null ? "avatar unknown" : "avatar"}
-                    style={who === null ? undefined : { background: speakerColor(who) }}
+                    style={who === null ? undefined : { background: speakerColor(who), color: speakerInk(who) }}
                     aria-hidden="true"
                   >
                     {initial(a.owner)}

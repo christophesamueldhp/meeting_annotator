@@ -33,6 +33,8 @@ const TICK_STEPS_S = [60, 300, 600, 1800, 3600];
 const MAX_TICK_GAPS = 5;
 
 export const speakerColor = (index: number) => `var(--spk-${index % PALETTE_SIZE})`;
+/** Text colour that stays readable on `speakerColor(index)`. */
+export const speakerInk = (index: number) => `var(--on-spk-${index % PALETTE_SIZE})`;
 
 export function meetingLength(segments: TimedSegment[], duration: number): number {
   return duration > 0 ? duration : segments.reduce((max, s) => Math.max(max, s.end), 0);

@@ -74,6 +74,7 @@ export const S = {
   exportWord: "Word",
   exportJson: "JSON",
   exported: (path: string) => `Saved ${path}`,
+  audioUnavailable: "The audio of this meeting can't be played.",
   moreMenu: "More actions",
   renameMeeting: "Rename meeting",
   transcribeAgain: "Transcribe again",
