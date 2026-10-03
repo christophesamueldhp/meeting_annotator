@@ -61,7 +61,7 @@ Defined once as CSS custom properties on `:root`, redefined under `@media (prefe
 | `--on-inverse` | `#FFFFFF` | `#121418` | text and icons on `--inverse` |
 | `--playhead` | `#15171C` | `#FFFFFF` | playhead across the lanes |
 | `--dialog` | `#FFFFFF` | `#22262C` | dialog ground |
-| `--on-speaker` | `#FFFFFF` | `#121418` | initial inside an owner circle |
+| `--on-spk-0` … `--on-spk-7` | white; `#15171C` on 1, 5, 6 | `#121418` | initial inside an owner circle, per speaker colour (≥ 4.5:1) |
 | `--float` | `0 8px 24px rgb(0 0 0 / 0.12)` | `… / 0.4` | shadow of menus and dialogs |
 | `--record` | `#D1343C` | `#D1343C` | Record button fill (white text, 4.7:1) |
 | `--record-mark` | `#D1343C` | `#F0565C` | recording dots, the live strip, the square in Stop |
@@ -351,4 +351,4 @@ Built on branch `feat/ui-redesign` (plan tasks 1–8, each with a spec and a cod
 - `STRIP_BUCKETS` is private.
 - Node's ICU abbreviates September as "Sept" (`formatDate`, unchanged); tests avoid September dates.
 
-**Left as is:** menus close only when an item is picked (as before); audio `play()` errors stay silent (as before); avatar initials on the lighter speaker colours are below 4.5:1 but decorative (the owner name is shown as text).
+**Follow-up fixes (2026-10-04):** menus also close on Escape and on a click outside; an audio `play()` failure other than an abort shows a toast; owner initials use a text colour per speaker colour (`speakerInk`, dark on orange, olive and sky).
