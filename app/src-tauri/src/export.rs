@@ -1,8 +1,9 @@
-//! Transcript export with the user's speaker names: Markdown, JSON and Word.
+//! Transcript and notes export with the user's speaker names: Markdown, JSON and Word.
 
 use std::fs::{self, File};
 use std::path::Path;
 
+use annotator_core::notes::Notes;
 use annotator_core::transcript::{Transcript, format_timestamp};
 use anyhow::{Context, Result, anyhow};
 use docx_rs::{Docx, Paragraph, Run};
@@ -18,17 +19,34 @@ pub enum Format {
     Docx,
 }
 
-pub fn export(meta: &Meta, t: &Transcript, format: Format, path: &Path) -> Result<()> {
+pub fn export(
+    meta: &Meta,
+    t: &Transcript,
+    notes: Option<&Notes>,
+    format: Format,
+    path: &Path,
+) -> Result<()> {
     let t = named(meta, t);
     match format {
-        Format::Markdown => fs::write(path, format!("# {}\n\n{}", meta.title, t.to_markdown()))
-            .with_context(|| format!("write {}", path.display()))?,
+        Format::Markdown => {
+            let body = match notes {
+                Some(n) => format!("{}\n## Transcript\n\n{}", n.to_markdown(), t.to_markdown()),
+                None => t.to_markdown(),
+            };
+            fs::write(path, format!("# {}\n\n{body}", meta.title))
+                .with_context(|| format!("write {}", path.display()))?
+        }
         Format::Json => {
-            fs::write(path, t.to_json()).with_context(|| format!("write {}", path.display()))?
+            let mut v = serde_json::to_value(&t)?;
+            if let Some(n) = notes {
+                v["notes"] = serde_json::to_value(n)?;
+            }
+            fs::write(path, serde_json::to_string_pretty(&v)?)
+                .with_context(|| format!("write {}", path.display()))?
         }
         Format::Docx => {
             let file = File::create(path).with_context(|| format!("write {}", path.display()))?;
-            docx(&meta.title, &t)
+            docx(&meta.title, &t, notes)
                 .build()
                 .pack(file)
                 .map_err(|e| anyhow!("write {}: {e}", path.display()))?
@@ -37,10 +55,51 @@ pub fn export(meta: &Meta, t: &Transcript, format: Format, path: &Path) -> Resul
     Ok(())
 }
 
+fn heading(text: &str) -> Paragraph {
+    Paragraph::new().add_run(Run::new().add_text(text).bold().size(26))
+}
+
+fn bullet(text: &str) -> Paragraph {
+    Paragraph::new().add_run(Run::new().add_text(format!("• {text}")))
+}
+
+/// The same sections as `Notes::to_markdown`.
+fn notes_paragraphs(mut doc: Docx, n: &Notes) -> Docx {
+    let [summary, decisions, actions, topics] = n.headings();
+    doc = doc
+        .add_paragraph(heading(summary))
+        .add_paragraph(Paragraph::new().add_run(Run::new().add_text(n.summary.trim())));
+    if !n.decisions.is_empty() {
+        doc = doc.add_paragraph(heading(decisions));
+        for d in &n.decisions {
+            doc = doc.add_paragraph(bullet(d));
+        }
+    }
+    if !n.action_items.is_empty() {
+        doc = doc.add_paragraph(heading(actions));
+        for a in &n.action_items {
+            doc = doc.add_paragraph(bullet(&a.line()));
+        }
+    }
+    if !n.topics.is_empty() {
+        doc = doc.add_paragraph(heading(topics));
+        for t in &n.topics {
+            doc = doc.add_paragraph(Paragraph::new().add_run(Run::new().add_text(&t.title).bold()));
+            for p in &t.points {
+                doc = doc.add_paragraph(bullet(p));
+            }
+        }
+    }
+    doc
+}
+
 /// Same grouping as `Transcript::to_markdown`: consecutive segments of one speaker share a paragraph.
-fn docx(title: &str, t: &Transcript) -> Docx {
+fn docx(title: &str, t: &Transcript, notes: Option<&Notes>) -> Docx {
     let mut doc = Docx::new()
         .add_paragraph(Paragraph::new().add_run(Run::new().add_text(title).bold().size(32)));
+    if let Some(n) = notes {
+        doc = notes_paragraphs(doc, n).add_paragraph(heading("Transcript"));
+    }
     let mut i = 0;
     while i < t.segments.len() {
         let first = &t.segments[i];
@@ -88,7 +147,7 @@ mod tests {
     fn markdown_has_title_and_names() {
         let (dir, m, t) = setup();
         let path = dir.path().join("out.md");
-        export(&m, &t, Format::Markdown, &path).unwrap();
+        export(&m, &t, None, Format::Markdown, &path).unwrap();
         let md = std::fs::read_to_string(path).unwrap();
         assert!(
             md.starts_with("# Weekly sync\n\n**Budi** [00:00]\n\ntext 0 text 1"),
@@ -101,7 +160,7 @@ mod tests {
     fn json_uses_names() {
         let (dir, m, t) = setup();
         let path = dir.path().join("out.json");
-        export(&m, &t, Format::Json, &path).unwrap();
+        export(&m, &t, None, Format::Json, &path).unwrap();
         let back: Transcript =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let names: Vec<_> = back.segments.iter().map(|s| s.speaker.as_str()).collect();
@@ -112,7 +171,7 @@ mod tests {
     fn docx_write_error_has_path_context() {
         let (dir, m, t) = setup();
         let path = dir.path().join("missing-dir").join("out.docx");
-        let err = export(&m, &t, Format::Docx, &path).unwrap_err();
+        let err = export(&m, &t, None, Format::Docx, &path).unwrap_err();
         assert!(
             err.to_string()
                 .contains(&format!("write {}", path.display())),
@@ -124,7 +183,7 @@ mod tests {
     fn docx_contains_title_names_and_text() {
         let (dir, m, t) = setup();
         let path = dir.path().join("out.docx");
-        export(&m, &t, Format::Docx, &path).unwrap();
+        export(&m, &t, None, Format::Docx, &path).unwrap();
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
         let mut xml = String::new();
         zip.by_name("word/document.xml")
@@ -137,6 +196,77 @@ mod tests {
             "text 0 text 1",
             "Speaker 2 [00:02]",
             "text 2",
+        ] {
+            assert!(xml.contains(needle), "missing {needle:?}");
+        }
+    }
+
+    fn notes() -> annotator_core::notes::Notes {
+        use annotator_core::notes::{ActionItem, Notes, NotesLang};
+        Notes {
+            lang: NotesLang::Id,
+            summary: "Tim sepakat.".into(),
+            decisions: vec!["Mulai November".into()],
+            action_items: vec![ActionItem {
+                task: "Kirim deck".into(),
+                owner: Some("Budi".into()),
+                due: None,
+            }],
+            topics: vec![],
+        }
+    }
+
+    #[test]
+    fn markdown_puts_notes_before_the_transcript() {
+        let (dir, m, t) = setup();
+        let path = dir.path().join("out.md");
+        export(&m, &t, Some(&notes()), Format::Markdown, &path).unwrap();
+        let md = std::fs::read_to_string(path).unwrap();
+        assert!(
+            md.starts_with("# Weekly sync\n\n## Ringkasan\n\nTim sepakat.\n"),
+            "{md}"
+        );
+        let (notes_at, transcript_at) = (
+            md.find("- Kirim deck — Budi").unwrap(),
+            md.find("## Transcript\n\n**Budi**").unwrap(),
+        );
+        assert!(notes_at < transcript_at, "{md}");
+    }
+
+    #[test]
+    fn json_has_a_notes_object_only_with_notes() {
+        let (dir, m, t) = setup();
+        let path = dir.path().join("out.json");
+        export(&m, &t, Some(&notes()), Format::Json, &path).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["notes"]["summary"], "Tim sepakat.");
+        assert_eq!(v["segments"][0]["speaker"], "Budi");
+        export(&m, &t, None, Format::Json, &path).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(v.get("notes").is_none());
+    }
+
+    #[test]
+    fn docx_contains_the_notes() {
+        let (dir, m, t) = setup();
+        let path = dir.path().join("out.docx");
+        export(&m, &t, Some(&notes()), Format::Docx, &path).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut xml = String::new();
+        zip.by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        for needle in [
+            "Ringkasan",
+            "Tim sepakat.",
+            "Keputusan",
+            "• Mulai November",
+            "• Kirim deck — Budi",
+            "Transcript",
+            "Budi [00:00]",
         ] {
             assert!(xml.contains(needle), "missing {needle:?}");
         }

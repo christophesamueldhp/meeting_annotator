@@ -498,7 +498,15 @@ pub fn export_meeting(
         .load_transcript(&id)
         .map_err(err)?
         .ok_or("This meeting has no transcript yet.")?;
-    export::export(&meta, &transcript, format, Path::new(&path)).map_err(err)
+    let notes = state.library.load_notes(&id).map_err(err)?;
+    export::export(
+        &meta,
+        &transcript,
+        notes.as_ref().map(|n| &n.notes),
+        format,
+        Path::new(&path),
+    )
+    .map_err(err)
 }
 
 fn open_privacy_settings(anchor: &str) -> Res<()> {
