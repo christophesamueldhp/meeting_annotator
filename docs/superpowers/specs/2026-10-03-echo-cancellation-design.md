@@ -1,7 +1,7 @@
 # Echo Cancellation for Online Meetings
 
 **Date:** 2026-10-03
-**Status:** Implemented (in-app and long-recording checks pending, §7)
+**Status:** Implemented (long-recording check pending, §7)
 **Builds on:** `2026-09-27-online-meetings-design.md` (sub-project 2b dual-track final pass)
 
 ## 1. Purpose
@@ -146,4 +146,5 @@ The recording stays in the app's meetings folder and is never committed.
 
   `mix` WER under `full` fell from 36.4 % to 27.3 % (sentence 3 now reads "Tolong kirim update tag sebelum meeting jam 3 sore nanti"). Throwaway variants measured before the change: padding clips by 0.5 s and merging gaps up to 2 s gained at most 2 points but doubled the inserted words; a merge gap of 1.5-2 s alone made no difference. `full` stays the default because with `aec` the VAD takes residual echo for owner speech. `off` rows are unchanged (raw mic for both).
 - **Defaults chosen (§6.4):** echo `full` (lowest WER, more than 1 point below `aec`); language stays `id` (`auto` never lowered the `mix` WER: 22.7 / 31.8 / 36.4 % per echo mode, identical to `id`). One recording of one speaker; re-measure when more scripted recordings exist.
-- **Postponed (user decision 2026-10-03):** the in-app check of an Online meeting through laptop speakers, the 10-minute drift check (§5) and the Wi-Fi-off check of 2b. The permission-off check passed: meeting `1791007919581` kept only the mic (`system.wav` without samples) and was transcribed with `spk0`, not `Saya`.
+- **In-app check (2026-10-03, debug bundle of a57f448):** an Online meeting through laptop speakers (meeting `1791010533624`, 75 s) put all video speech under `spk0`/`spk1` and only the owner under `Saya`; Stop stayed responsive and the "Removing echo" stage showed. The tracks lined up within 100 ms at each video restart. Double talk (meeting `1791010882956`, 13 s): the owner's sentence came out as "Tolong kirim laporan keuangan sebelum rapat jam 3 sore, saya rasa gitu. / 2 orang di tim" with no echo under `Saya`; "kita perlu menambah" and "gudang" were lost because the suppressor hid them from VAD. Microphone permission off: the "access is off" pane appeared and the mic worked again once re-enabled, but the zero-filled 2 s recording stayed in the library as an empty meeting (fixed the same day: such a recording is now deleted at Stop).
+- **Postponed (user decision 2026-10-03):** the 10-minute drift check (§5) and the Wi-Fi-off check of 2b. The permission-off check passed: meeting `1791007919581` kept only the mic (`system.wav` without samples) and was transcribed with `spk0`, not `Saya`.
