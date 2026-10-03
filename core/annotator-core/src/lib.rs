@@ -1,3 +1,4 @@
+pub mod aec;
 pub mod asr;
 pub mod audio;
 pub mod config;

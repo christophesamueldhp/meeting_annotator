@@ -14,6 +14,7 @@ base64 = "0.22"
 sha2 = "0.10"
 thiserror = "2"
 dirs = "6"
+sonora = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.16", features = ["metal"] }
