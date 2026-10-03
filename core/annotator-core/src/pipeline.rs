@@ -128,12 +128,21 @@ pub fn run(
             mic.resize(len, 0.0);
             system.resize(len, 0.0);
             warn_if_too_long(audio::seconds(len), on_event);
-            if opts.echo != EchoCancel::Off {
+            let cleaned = if opts.echo == EchoCancel::Off {
+                None
+            } else {
                 on_event(Event::Stage("echo"));
-                mic = aec::cancel_echo(&mic, &system, opts.echo, cancel)?;
-            }
+                Some(aec::cancel_echo(&mic, &system, opts.echo, cancel)?)
+            };
             let from_system = diarized_segments(&system, engines, opts, cancel, on_event)?;
-            let from_mic = owner_segments(&mic, engines, opts, cancel, on_event)?;
+            let from_mic = owner_segments(
+                cleaned.as_deref().unwrap_or(&mic),
+                &mic,
+                engines,
+                opts,
+                cancel,
+                on_event,
+            )?;
             (
                 dual::merge(dual::remove_echo(from_mic, &from_system), from_system),
                 audio::seconds(len),
@@ -190,15 +199,18 @@ fn diarized_segments(
     )
 }
 
+/// Finds the owner's speech in `speech_pcm` (the mic after AEC) but transcribes `asr_pcm` (the raw
+/// mic): AEC also suppresses the owner while the far end talks, which costs Whisper words.
 fn owner_segments(
-    pcm: &[f32],
+    speech_pcm: &[f32],
+    asr_pcm: &[f32],
     engines: &Engines,
     opts: &Options,
     cancel: &CancelToken,
     on_event: OnEvent,
 ) -> Result<Vec<Segment>> {
     on_event(Event::Stage("vad"));
-    let speech = engines.vad.regions(pcm)?;
+    let speech = engines.vad.regions(speech_pcm)?;
     cancel.check()?;
     let turns: Vec<Turn> = speech
         .iter()
@@ -208,9 +220,14 @@ fn owner_segments(
             end: s.end,
         })
         .collect();
-    let clips = build_clips(&turns, &speech, audio::seconds(pcm.len()), &opts.clips);
+    let clips = build_clips(
+        &turns,
+        &speech,
+        audio::seconds(speech_pcm.len()),
+        &opts.clips,
+    );
     transcribe(
-        pcm,
+        asr_pcm,
         &clips,
         |_| OWNER_LABEL.to_owned(),
         engines.asr,
@@ -471,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn dual_track_cancels_echo_before_transcribing_the_mic() {
+    fn echo_stage_runs_only_on_dual_track_with_echo_cancel_on() {
         let dir = tempfile::tempdir().unwrap();
         let dual = Inputs {
             main: wav(dir.path(), "mic.wav", 0.1, 10),
@@ -507,6 +524,46 @@ mod tests {
         assert!(!stages(&dual, EchoCancel::Off).contains(&"echo"));
         assert!(!stages(&single, EchoCancel::Aec).contains(&"echo"));
         assert_eq!(Options::default().echo, EchoCancel::Full);
+    }
+
+    /// Finds speech only in audio without a DC offset, i.e. after the high-pass filter of AEC.
+    struct CleanedOnlyVad;
+    impl VoiceDetector for CleanedOnlyVad {
+        fn regions(&self, pcm: &[f32]) -> Result<Vec<Speech>> {
+            let mean = pcm.iter().sum::<f32>() / pcm.len().max(1) as f32;
+            Ok(if mean.abs() < 0.05 {
+                vec![sp(1.0, 3.0)]
+            } else {
+                vec![]
+            })
+        }
+    }
+
+    #[test]
+    fn dual_track_finds_owner_speech_after_aec_but_transcribes_the_raw_mic() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = Inputs {
+            main: wav(dir.path(), "mic.wav", 0.1, 10),
+            system: Some(wav(dir.path(), "sys.wav", 0.3, 10)),
+        };
+        let asr = FakeAsr(|clip| {
+            Ok(format!(
+                "{:.2}",
+                clip.iter().sum::<f32>() / clip.len() as f32
+            ))
+        });
+        let diarizer = FakeDiarizer(vec![]);
+        let engines = Engines {
+            asr: &asr,
+            diarizer: &diarizer,
+            vad: &CleanedOnlyVad,
+        };
+        let opts = Options {
+            echo: EchoCancel::Aec,
+            ..Options::default()
+        };
+        let t = run(&inputs, &engines, &opts, &CancelToken::default(), &|_| {}).unwrap();
+        assert_eq!(spans(&t), vec![("Saya".into(), 0.8, 3.2, "0.10".into())]);
     }
 
     #[test]

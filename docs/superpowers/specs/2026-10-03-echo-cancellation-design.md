@@ -8,7 +8,7 @@
 
 In an online meeting on a laptop without headphones, the microphone also picks up the remote participants from the laptop speakers. The 2b final pass removes this echo only at text level (`dual.rs`): a mic segment is dropped when it overlaps system speech and repeats its words. Echo that ASR transcribes differently slips through (smoke test 2026-10-03: "Hai awy Madiun" for "Ngawi, Madiun" labelled `Saya`), and the owner's words spoken over a remote speaker can't be separated at all.
 
-The app already records the remote side cleanly as `system.wav`, which is exactly the reference an acoustic echo canceller needs. This work cancels the echo from the microphone track before the final pass transcribes it.
+The app already records the remote side cleanly as `system.wav`, which is exactly the reference an acoustic echo canceller needs. This work cancels the echo from the microphone track before the final pass looks for the owner's speech in it (as built, Whisper still transcribes the raw mic, §8).
 
 A spike on meeting `1791001848701` with WebRTC AEC3 (LiveKit's `AudioProcessingModule` from Python) lowered the echo by about 20 dB (mic RMS during remote speech ~500 → ~50) and left the owner's speech within 1 dB; the leaked `Saya` echo segment disappeared from the final transcript.
 
@@ -53,7 +53,7 @@ pub fn cancel_echo(mic: &[f32], reference: &[f32], mode: EchoCancel, cancel: &Ca
 ### 4.2 Pipeline
 
 - `pipeline::Options` gains `echo: EchoCancel`. Its default is the mode chosen in §6 (`Full`, see §8).
-- In the dual-track branch of `pipeline::run`, after both tracks are loaded and padded to the same length, the pipeline emits `Event::Stage("echo")` and replaces `mic` with `cancel_echo(&mic, &system, opts.echo, cancel)?` before `owner_segments`. When `opts.echo` is `Off`, neither the stage event nor the call happens.
+- In the dual-track branch of `pipeline::run`, after both tracks are loaded and padded to the same length, the pipeline emits `Event::Stage("echo")` and computes `cancel_echo(&mic, &system, opts.echo, cancel)?`. `owner_segments` finds speech (VAD, clip boundaries) in the cleaned mic but transcribes the raw mic (§8, "Raw mic for ASR"). When `opts.echo` is `Off`, neither the stage event nor the call happens.
 - `dual::remove_echo` stays where it is.
 
 ### 4.3 CLI and app
@@ -135,5 +135,15 @@ The recording stays in the app's meetings folder and is never committed.
   | full | auto | 35.7 / 33.9 / 35.7 % | 1-2 |
 
   Without AEC, the 15 s of video speech before sentence 1 is transcribed a second time as `Saya` (the text-level filter catches it only in some runs, since OpenRouter's output varies). With AEC that leak is gone; a residual "Terima kasih." (Whisper's silence hallucination) remains once or twice. Numbers in the script ("dua belas persen", "dua", "tiga") come back as digits in every variant, which adds about 6 errors to every row.
+- **Raw mic for ASR (2026-10-03):** since AEC cuts the owner during double talk, the owner path now runs VAD on the cleaned mic and Whisper on the raw mic. Clip boundaries still come from the cleaned mic, so stretches with only far-end speech are never sent. Three runs of `meeting_eval.echo` on the same recording:
+
+  | echo | lang | WER (3 runs) | inserted words |
+  |---|---|---|---|
+  | aec | id | 35.7 % (all runs) | 6 |
+  | aec | auto | 35.7 / 32.1 / 35.7 % | 5-6 |
+  | full | id | 28.6 / 30.4 / 28.6 % | 2-3 |
+  | full | auto | 28.6 % (all runs) | 2 |
+
+  `mix` WER under `full` fell from 36.4 % to 27.3 % (sentence 3 now reads "Tolong kirim update tag sebelum meeting jam 3 sore nanti"). Throwaway variants measured before the change: padding clips by 0.5 s and merging gaps up to 2 s gained at most 2 points but doubled the inserted words; a merge gap of 1.5-2 s alone made no difference. `full` stays the default because with `aec` the VAD takes residual echo for owner speech. `off` rows are unchanged (raw mic for both).
 - **Defaults chosen (§6.4):** echo `full` (lowest WER, more than 1 point below `aec`); language stays `id` (`auto` never lowered the `mix` WER: 22.7 / 31.8 / 36.4 % per echo mode, identical to `id`). One recording of one speaker; re-measure when more scripted recordings exist.
 - **Postponed (user decision 2026-10-03):** the in-app check of an Online meeting through laptop speakers, the 10-minute drift check (§5) and the Wi-Fi-off check of 2b. The permission-off check passed: meeting `1791007919581` kept only the mic (`system.wav` without samples) and was transcribed with `spk0`, not `Saya`.
