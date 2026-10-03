@@ -1,5 +1,7 @@
 //! Meeting notes from a transcript with an LLM (spec 2026-10-03-meeting-notes-design.md).
 
+pub mod openrouter;
+
 use serde::{Deserialize, Serialize};
 
 use crate::transcript::{Segment, format_timestamp};
