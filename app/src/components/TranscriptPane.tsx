@@ -5,6 +5,7 @@ import { api, type ExportFormat, type MeetingDetail, type Meta, type Speaker } f
 import { formatTimestamp } from "../format";
 import { S } from "../strings";
 import { Confirm } from "./Confirm";
+import { NotesPanel } from "./NotesPanel";
 import { PaneHeader } from "./PaneHeader";
 import { SpeakersSelect } from "./SpeakersSelect";
 
@@ -100,6 +101,13 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
 
       <SpeakerChips speakers={detail.speakers} onRename={(label, name) => update(api.renameSpeaker(id, label, name))} />
       <audio ref={audio} className="player" controls src={convertFileSrc(detail.audio_path)} />
+
+      <NotesPanel
+        id={id}
+        stored={detail.notes}
+        onError={onError}
+        onChange={(notes) => setDetail((d) => d && { ...d, notes })}
+      />
 
       <ol className="segments">
         {transcript.segments.map((seg, i) => (

@@ -81,6 +81,20 @@ export const S = {
   confirmRetranscribeBody: "Your edits to this transcript will be replaced.",
   confirmDeleteTitle: "Delete this meeting?",
   confirmDeleteBody: "The recording and its transcript will be removed from this Mac.",
+  notes: "Notes",
+  notesLanguage: "Notes language",
+  notesLangs: { id: "Indonesian", en: "English" },
+  generateNotes: "Generate notes",
+  regenerateNotes: "Regenerate",
+  generatingNotes: "Generating notes…",
+  confirmRegenerateTitle: "Regenerate notes?",
+  confirmRegenerateBody: "Your edits to the notes will be replaced.",
+  notesOwner: "owner",
+  notesDue: "due",
+  notesHeadings: {
+    id: { summary: "Ringkasan", decisions: "Keputusan", actions: "Action item", topics: "Topik" },
+    en: { summary: "Summary", decisions: "Decisions", actions: "Action items", topics: "Topics" },
+  },
 
   pills: {
     recording: "REC",
