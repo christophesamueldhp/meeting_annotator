@@ -5,7 +5,6 @@ __pycache__/
 .DS_Store
 .superpowers/
 node_modules/
-frontend/dist/
 app/dist/
 app/src-tauri/gen/
 eval/data/
