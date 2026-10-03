@@ -451,7 +451,7 @@ pub fn speaker_strip(t: &Transcript, buckets: usize) -> Vec<Option<u8>> {
             }
             talk.iter()
                 .enumerate()
-                .filter(|(_, t)| **t > 0.0)
+                .filter(|(_, talk_s)| **talk_s > 0.0)
                 // On equal talk time the earlier speaker wins.
                 .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
                 .map(|(i, _)| u8::try_from(i).unwrap_or(u8::MAX))

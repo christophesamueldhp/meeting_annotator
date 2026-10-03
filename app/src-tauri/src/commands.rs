@@ -131,7 +131,7 @@ fn readable_notes(lib: &Library, id: &str) -> Option<StoredNotes> {
 }
 
 /// Slices per meeting in the sidebar strip.
-pub const STRIP_BUCKETS: usize = 48;
+const STRIP_BUCKETS: usize = 48;
 
 /// Sidebar strips of every finished meeting; an unreadable transcript is skipped.
 fn strips(lib: &Library) -> anyhow::Result<HashMap<String, Vec<Option<u8>>>> {
