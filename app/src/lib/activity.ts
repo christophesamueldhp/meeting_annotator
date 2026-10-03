@@ -3,14 +3,16 @@ import type { Span } from "./timeline.ts";
 /** A second counts as speech when its loudest level reaches this RMS. */
 export const ACTIVE_RMS = 0.02;
 const BARS = 5;
-/** Speech RMS is usually below 0.25, so levels are scaled up (as the old meter did). */
+/** Speech RMS is usually below 0.25, so levels are scaled up. */
 const LEVEL_GAIN = 4;
 
-/** Loudest RMS per whole second since the recording started; returns a new array. */
+/** Loudest RMS per whole second since the recording started; returns the same array when nothing changes. */
 export function addSample(buckets: number[], elapsedS: number, rms: number): number[] {
   const i = Math.floor(elapsedS);
   if (i < 0) return buckets;
-  const next = buckets.length > i ? buckets.slice() : [...buckets, ...new Array<number>(i + 1 - buckets.length).fill(0)];
+  const grows = buckets.length <= i;
+  if (!grows && rms <= buckets[i]) return buckets;
+  const next = grows ? [...buckets, ...new Array<number>(i + 1 - buckets.length).fill(0)] : buckets.slice();
   next[i] = Math.max(next[i], rms);
   return next;
 }

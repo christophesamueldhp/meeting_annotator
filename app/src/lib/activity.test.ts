@@ -10,6 +10,13 @@ test("samples keep the loudest value per whole second, without mutating", () => 
   assert.deepEqual(addSample([], -1, 0.5), []);
 });
 
+test("a sample that changes nothing returns the same array", () => {
+  const b = [0, 0.05];
+  assert.equal(addSample(b, 1.2, 0.01), b);
+  assert.notEqual(addSample(b, 1.2, 0.5), b);
+  assert.notEqual(addSample(b, 2.5, 0), b);
+});
+
 test("active seconds merge into spans over the elapsed time", () => {
   assert.deepEqual(activitySpans([0.05, 0.05, 0, 0.03], 4), [
     { left: 0, width: 50 },
