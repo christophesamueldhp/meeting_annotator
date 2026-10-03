@@ -3,7 +3,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
 use annotator_core::aec::EchoCancel;
 use annotator_core::asr::openrouter::{FINAL_MODEL, OpenRouterEngine};
@@ -14,7 +14,7 @@ use annotator_core::config;
 use annotator_core::diarize::SherpaDiarizer;
 use annotator_core::live::{LiveEvent, LiveSession};
 use annotator_core::models::{MODELS, ModelStore};
-use annotator_core::notes::openrouter::{NOTES_MODEL, OpenRouterLlm};
+use annotator_core::notes::openrouter::{NOTES_MODEL, NOTES_REASONING, OpenRouterLlm};
 use annotator_core::notes::{self, LlmEngine, NotesLang};
 use annotator_core::pipeline::{self, CancelToken, Engines, Event, Inputs, Options};
 use annotator_core::transcript::{Transcript, format_timestamp};
@@ -105,6 +105,9 @@ enum Command {
         /// OpenRouter model id (open-weight notes allowlist)
         #[arg(long)]
         model: Option<String>,
+        /// Let the model reason before answering: true or false
+        #[arg(long, default_value_t = NOTES_REASONING, action = ArgAction::Set)]
+        reasoning: bool,
         /// Output directory
         #[arg(long, default_value = ".")]
         out: PathBuf,
@@ -192,8 +195,9 @@ fn main() -> Result<()> {
             transcript,
             lang,
             model,
+            reasoning,
             out,
-        } => write_notes(&transcript, &lang, model.as_deref(), &out),
+        } => write_notes(&transcript, &lang, model.as_deref(), reasoning, &out),
         Command::Models { action } => models(&store, action),
     }
 }
@@ -333,7 +337,13 @@ fn live(store: &ModelStore, audio_path: &Path, args: &AsrArgs, speed: f64) -> Re
     Ok(())
 }
 
-fn write_notes(path: &Path, lang: &str, model: Option<&str>, out: &Path) -> Result<()> {
+fn write_notes(
+    path: &Path,
+    lang: &str,
+    model: Option<&str>,
+    reasoning: bool,
+    out: &Path,
+) -> Result<()> {
     let lang = NotesLang::parse(lang)
         .with_context(|| format!("unknown notes language '{lang}' (use id or en)"))?;
     let text =
@@ -341,7 +351,7 @@ fn write_notes(path: &Path, lang: &str, model: Option<&str>, out: &Path) -> Resu
     let transcript =
         Transcript::from_json(&text).with_context(|| format!("parsing {}", path.display()))?;
     let key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
-    let llm = OpenRouterLlm::new(model.unwrap_or(NOTES_MODEL), &key)?;
+    let llm = OpenRouterLlm::new(model.unwrap_or(NOTES_MODEL), &key)?.with_reasoning(reasoning);
     let started = Instant::now();
     let result = notes::generate(&transcript.segments, lang, &llm);
     let (prompt, completion) = llm.tokens();

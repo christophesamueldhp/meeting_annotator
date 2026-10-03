@@ -13,12 +13,17 @@ use crate::{Error, Result};
 /// code change.
 pub const NOTES_MODELS: &[&str] = &["deepseek/deepseek-v3.2", "google/gemma-4-31b-it"];
 pub const NOTES_MODEL: &str = "deepseek/deepseek-v3.2";
-/// One call writes a whole meeting's notes, which takes far longer than a speech clip.
-const TIMEOUT: Duration = Duration::from_secs(180);
+/// Reasoning finds more action items (24/26 vs 21/26 on the synthetic transcripts, notes spec §8)
+/// for about 40% more cost.
+pub const NOTES_REASONING: bool = true;
+/// One call writes a whole meeting's notes, which takes far longer than a speech clip; with
+/// reasoning a short meeting already took 161 s once.
+const TIMEOUT: Duration = Duration::from_secs(300);
 
 pub struct OpenRouterLlm {
     client: Client,
     model: String,
+    reasoning: bool,
 }
 
 impl OpenRouterLlm {
@@ -32,6 +37,7 @@ impl OpenRouterLlm {
         Ok(Self {
             client: Client::new(api_key, TIMEOUT)?,
             model: model.into(),
+            reasoning: false,
         })
     }
 
@@ -46,21 +52,31 @@ impl OpenRouterLlm {
         self
     }
 
+    /// Asks the model to think before answering (OpenRouter's unified `reasoning` switch).
+    pub fn with_reasoning(mut self, on: bool) -> Self {
+        self.reasoning = on;
+        self
+    }
+
     /// Prompt and completion tokens so far.
     pub fn tokens(&self) -> (u64, u64) {
         self.client.tokens()
     }
 }
 
-pub fn chat_body(model: &str, system: &str, user: &str) -> Value {
-    json!({
+pub fn chat_body(model: &str, system: &str, user: &str, reasoning: bool) -> Value {
+    let mut body = json!({
         "model": model,
         "temperature": 0.2,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user}
         ]
-    })
+    });
+    if reasoning {
+        body["reasoning"] = json!({"enabled": true});
+    }
+    body
 }
 
 impl LlmEngine for OpenRouterLlm {
@@ -68,7 +84,7 @@ impl LlmEngine for OpenRouterLlm {
         self.client.call(
             "chat/completions",
             "/choices/0/message/content",
-            &chat_body(&self.model, system, user),
+            &chat_body(&self.model, system, user, self.reasoning),
         )
     }
 
@@ -118,5 +134,18 @@ mod tests {
         assert_eq!(llm.tokens(), (100, 20));
         assert_eq!(llm.name(), "openrouter:deepseek/deepseek-v3.2");
         m.assert();
+    }
+
+    #[test]
+    fn reasoning_is_requested_only_when_switched_on() {
+        assert!(
+            chat_body(NOTES_MODEL, "S", "U", false)
+                .get("reasoning")
+                .is_none()
+        );
+        assert_eq!(
+            chat_body(NOTES_MODEL, "S", "U", true)["reasoning"],
+            json!({"enabled": true})
+        );
     }
 }

@@ -180,7 +180,7 @@ pub fn generate(lines: &[Line], lang: NotesLang, llm: &dyn LlmEngine) -> Result<
 | messy | id | gemma-4-31b-it | 2/2 | 3/3 | 9.4 | 0.0010 |
 | messy | id | gpt-oss-120b | 2/2 | 3/3 | 6.8 | 0.0007 |
 
-**Choice (user decision 2026-10-03).** The blind page was published, but the user chose by benchmark instead of by reading: "take the one with the best intelligence benchmark". On the Artificial Analysis Intelligence Index v4.3.2 (checked 2026-10-03): DeepSeek V3.2 (reasoning) 21, Gemma 4 31B (reasoning) 15, gpt-oss-120b (high) 12, Qwen3 235B A22B 2507 (instruct) 12. `NOTES_MODEL` is `deepseek/deepseek-v3.2`; `NOTES_MODELS` holds it and the runner-up `google/gemma-4-31b-it`. Two caveats: the index score is for DeepSeek's reasoning mode, while the notes request doesn't enable reasoning; and in this comparison DeepSeek missed one action item in two of the four runs and was the slowest and most expensive (still under $0.003 per meeting).
+**Choice (user decision 2026-10-03).** The blind page was published, but the user chose by benchmark instead of by reading: "take the one with the best intelligence benchmark". On the Artificial Analysis Intelligence Index v4.3.2 (checked 2026-10-03): DeepSeek V3.2 (reasoning) 21, Gemma 4 31B (reasoning) 15, gpt-oss-120b (high) 12, Qwen3 235B A22B 2507 (instruct) 12. `NOTES_MODEL` is `deepseek/deepseek-v3.2`; `NOTES_MODELS` holds it and the runner-up `google/gemma-4-31b-it`. Two caveats: the index score is for DeepSeek's reasoning mode, which the notes request did not enable at first (it does since 2026-10-04, see below); and in this comparison DeepSeek missed one action item in two of the four runs and was the slowest and most expensive (still under $0.003 per meeting).
 
 **Deviations from §4 and §5 (as built):**
 - No `Line` type: `notes::generate` takes transcript segments whose `speaker` already holds the display name (the app passes `library::named`, the CLI the file as is).
@@ -190,5 +190,14 @@ pub fn generate(lines: &[Line], lang: NotesLang, llm: &dyn LlmEngine) -> Result<
 - The notes are hidden while (re)generating, so edits cannot be made and then silently overwritten.
 - Follow-up (2026-10-04): `MeetingDetail.notes_busy` says whether notes are being generated, and `generate_notes` emits `notes-done` (the meeting id) after clearing its busy mark. A pane reopened during generation shows "Generating notes…" and reloads the meeting on the event, so notes made while the user was elsewhere appear.
 - `eval/meeting_eval/notes.py` still lists the four candidates; re-running the comparison above needs them back on `NOTES_MODELS`.
+
+**Reasoning (user decision 2026-10-04).** DeepSeek V3.2 with OpenRouter's `reasoning: {"enabled": true}` against without, two runs each on the four transcript/language pairs above (8 runs per mode):
+
+| Mode | Decisions | Action items | Invented owners | Mean time | Mean cost |
+|---|---|---|---|---|---|
+| plain | 18/18 | 21/26 | 0 | 61 s | $0.0017 |
+| reasoning | 18/18 | 24/26 | 0 | 67 s | $0.0024 |
+
+Reasoning recovered the standup action items plain mode missed; sales-weekly missed one action item in both modes. Times varied from 17 to 250 s in both modes. `NOTES_REASONING` is now `true` for the app and the CLI default (`annotator notes --reasoning false` turns it off), and the notes request timeout went from 180 to 300 s because one reasoning run took 161 s.
 
 **Manual check in the app (2026-10-03, debug bundle of 6632c63):** passed, as reported by the user: notes generated in Indonesian and English (meetings `1791011232838` and `1791010533624`, model `deepseek/deepseek-v3.2`), an item edited and one cleared, Regenerate asked for confirmation after the edit, and the Markdown and Word exports showed the notes before the transcript.
