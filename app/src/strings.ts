@@ -36,7 +36,6 @@ export const S = {
   online: "Online",
   otherParticipants: "Other participants",
   mic: "Mic",
-  system: "System",
   owner: "Saya",
   others: "Others",
   draftCaption: "Live draft. The final transcript is made after you stop.",
