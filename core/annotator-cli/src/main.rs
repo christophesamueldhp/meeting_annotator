@@ -14,8 +14,10 @@ use annotator_core::config;
 use annotator_core::diarize::SherpaDiarizer;
 use annotator_core::live::{LiveEvent, LiveSession};
 use annotator_core::models::{MODELS, ModelStore};
+use annotator_core::notes::openrouter::{NOTES_MODEL, OpenRouterLlm};
+use annotator_core::notes::{self, LlmEngine, NotesLang};
 use annotator_core::pipeline::{self, CancelToken, Engines, Event, Inputs, Options};
-use annotator_core::transcript::format_timestamp;
+use annotator_core::transcript::{Transcript, format_timestamp};
 use annotator_core::turns::ClipConfig;
 use annotator_core::vad::{SileroStream, SileroVad};
 
@@ -93,6 +95,20 @@ enum Command {
         #[arg(long, default_value_t = 1.0, value_parser = parse_speed)]
         speed: f64,
     },
+    /// Write meeting notes from a transcript JSON through OpenRouter
+    Notes {
+        /// Transcript JSON written by `transcribe`
+        transcript: PathBuf,
+        /// Language of the notes: id or en
+        #[arg(long, default_value = "id")]
+        lang: String,
+        /// OpenRouter model id (open-weight notes allowlist)
+        #[arg(long)]
+        model: Option<String>,
+        /// Output directory
+        #[arg(long, default_value = ".")]
+        out: PathBuf,
+    },
     /// List or download model files
     Models {
         #[command(subcommand)]
@@ -165,6 +181,12 @@ fn main() -> Result<()> {
             &out,
         ),
         Command::Live { audio, asr, speed } => live(&store, &audio, &asr, speed),
+        Command::Notes {
+            transcript,
+            lang,
+            model,
+            out,
+        } => write_notes(&transcript, &lang, model.as_deref(), &out),
         Command::Models { action } => models(&store, action),
     }
 }
@@ -301,6 +323,39 @@ fn live(store: &ModelStore, audio_path: &Path, args: &AsrArgs, speed: f64) -> Re
     if result? {
         anyhow::bail!("live transcription had errors");
     }
+    Ok(())
+}
+
+fn write_notes(path: &Path, lang: &str, model: Option<&str>, out: &Path) -> Result<()> {
+    let lang = NotesLang::parse(lang)
+        .with_context(|| format!("unknown notes language '{lang}' (use id or en)"))?;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let transcript =
+        Transcript::from_json(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
+    let llm = OpenRouterLlm::new(model.unwrap_or(NOTES_MODEL), &key)?;
+    let started = Instant::now();
+    let result = notes::generate(&transcript.segments, lang, &llm);
+    let (prompt, completion) = llm.tokens();
+    eprintln!(
+        "OpenRouter usage: {prompt} prompt + {completion} completion tokens ({}) in {:.1} s",
+        llm.name(),
+        started.elapsed().as_secs_f64()
+    );
+    let notes = result?;
+    std::fs::create_dir_all(out)?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("transcript");
+    let (json, md) = (
+        out.join(format!("{stem}.notes.json")),
+        out.join(format!("{stem}.notes.md")),
+    );
+    std::fs::write(&json, notes.to_json())?;
+    std::fs::write(&md, notes.to_markdown())?;
+    eprintln!("wrote {} and {}", json.display(), md.display());
     Ok(())
 }
 
