@@ -1,0 +1,120 @@
+# Echo Cancellation for Online Meetings
+
+**Date:** 2026-10-03
+**Status:** Approved (design)
+**Builds on:** `2026-09-27-online-meetings-design.md` (sub-project 2b dual-track final pass)
+
+## 1. Purpose
+
+In an online meeting on a laptop without headphones, the microphone also picks up the remote participants from the laptop speakers. The 2b final pass removes this echo only at text level (`dual.rs`): a mic segment is dropped when it overlaps system speech and repeats its words. Echo that ASR transcribes differently slips through (smoke test 2026-10-03: "Hai awy Madiun" for "Ngawi, Madiun" labelled `Saya`), and the owner's words spoken over a remote speaker can't be separated at all.
+
+The app already records the remote side cleanly as `system.wav`, which is exactly the reference an acoustic echo canceller needs. This work cancels the echo from the microphone track before the final pass transcribes it.
+
+A spike on meeting `1791001848701` with WebRTC AEC3 (LiveKit's `AudioProcessingModule` from Python) lowered the echo by about 20 dB (mic RMS during remote speech ~500 → ~50) and left the owner's speech within 1 dB; the leaked `Saya` echo segment disappeared from the final transcript.
+
+## 2. Scope
+
+In scope:
+- Echo cancellation of the microphone track in the dual-track final pass, with `system.wav` as the far-end reference.
+- Optional noise suppression and automatic gain control in the same step, kept only if they measurably help (§6).
+- A scripted test recording and a measurement tool that pick the defaults for echo cancellation and for the ASR language (`id` vs `auto`).
+
+Out of scope:
+- Echo cancellation in the live draft (user decision 2026-10-03: final transcript only).
+- Single-track recordings (In person, imported files).
+- `playback.wav`: it stays the sum of the original tracks.
+- Headsets and AirPods as output devices (unchanged 2b limitation).
+
+## 3. Decisions (confirmed with the user)
+
+| Topic | Decision |
+|---|---|
+| Where AEC runs | Final pass only |
+| Library | `sonora` (pure-Rust port of WebRTC audio processing, AEC3), provided it matches the spike (§7 step 1); otherwise the C++ wrapper `webrtc-audio-processing` |
+| Text-level echo filter | Kept as a second layer after AEC |
+| Measuring success | A scripted recording made by the user (§6); kept on the user's machine, never committed |
+| ASR language | Measured on the same recording; `auto` replaces `id` only under the rule in §6 |
+
+## 4. Design
+
+### 4.1 `annotator-core`: module `aec`
+
+```rust
+pub enum EchoCancel { Off, Aec, Full }
+
+/// Removes the far-end signal `reference` from `mic`. Both are 16 kHz mono of equal length.
+pub fn cancel_echo(mic: &[f32], reference: &[f32], mode: EchoCancel, cancel: &CancelToken) -> Result<Vec<f32>>;
+```
+
+- Processes 10 ms frames (160 samples): each `reference` frame is fed as the render (far-end) stream, then the matching `mic` frame is processed as the capture stream. The output has the same length as `mic`; a final partial frame passes through unchanged.
+- `Aec` enables echo cancellation and the high-pass filter. `Full` adds noise suppression and automatic gain control. `Off` returns `mic` unchanged.
+- Checks `cancel` about every 10 s of audio.
+
+### 4.2 Pipeline
+
+- `pipeline::Options` gains `echo: EchoCancel`. Its default is the mode chosen in §6; until then it is `Aec`.
+- In the dual-track branch of `pipeline::run`, after both tracks are loaded and padded to the same length, the pipeline emits `Event::Stage("echo")` and replaces `mic` with `cancel_echo(&mic, &system, opts.echo, cancel)?` before `owner_segments`. When `opts.echo` is `Off`, neither the stage event nor the call happens.
+- `dual::remove_echo` stays where it is.
+
+### 4.3 CLI and app
+
+- CLI `transcribe` gains `--echo-cancel off|aec|full` (default: the pipeline default). It only affects runs with `--system`.
+- The app uses the pipeline default; it has no setting for it.
+- The UI's stage list gains `echo: "Removing echo"`.
+
+## 5. Edge cases
+
+| Case | Handling |
+|---|---|
+| Empty or all-zero system track | Already dropped at Stop and in crash recovery (2b fix of 2026-10-03), so the meeting is single-track and AEC doesn't run |
+| Headphones (no echo in the mic) | AEC must leave the mic essentially unchanged; covered by a test with an unrelated reference (§7) |
+| Long meetings | AEC must take at most 1 % of the audio duration (about 36 s per hour) |
+| Clock drift between microphone and output device | AEC3's delay estimator follows small drift. Risk: not yet checked on a recording longer than a few minutes; checked on a 10-minute recording before the work is merged (§7 step 5) |
+| Recovered recordings | Same dual-track path; nothing special |
+
+## 6. Measurement
+
+### 6.1 Script
+
+Committed as `eval/echo/script.txt`, one sentence per line, `id:` or `mix:` marking the class:
+
+```
+id: Selamat pagi semuanya, hari ini kita bahas laporan penjualan bulan lalu.
+id: Angka di wilayah timur naik sekitar dua belas persen dibanding kuartal sebelumnya.
+mix: Tolong kirim the updated deck sebelum meeting jam tiga sore nanti.
+id: Saya rasa kita perlu menambah dua orang lagi di tim gudang.
+mix: Next step-nya, Rina akan follow up dengan vendor soal timeline pengiriman.
+```
+
+### 6.2 Recording protocol
+
+Online mode, laptop speakers, no headphones, about 90 s:
+1. Start a YouTube video with speech, then press Record; let the video play alone for 20 s.
+2. Pause the video; read sentences 1–2 (owner speech without echo).
+3. Resume the video; read sentences 3–4 while it plays (owner speech over echo).
+4. Pause the video; read sentence 5; press Stop.
+
+The recording stays in the app's meetings folder and is never committed.
+
+### 6.3 Tool
+
+`eval/meeting_eval/echo.py`, run with `uv run python -m meeting_eval.echo --meeting <folder>`:
+- Runs the CLI on the meeting's `audio.wav` and `system.wav` for each combination of `--echo-cancel off|aec|full` and `--lang id|auto` (six runs).
+- Joins the `Saya` segments in time order and scores them against the script with `metrics.word_errors`, reporting WER overall, WER per class (`id`, `mix`), and the number of inserted words (leaked echo). Per-class WER comes from the single word alignment of the whole script against the hypothesis: each substitution or deletion counts for the sentence of its reference word, and each insertion for the sentence of the nearest preceding reference word.
+- Prints one table; the chosen numbers are recorded in this spec under "As built".
+
+### 6.4 Choosing defaults
+
+- **Echo:** the mode with the lowest overall `Saya` WER; if `Aec` is within 1 point of `Full`, `Aec` wins (simpler, no gain changes).
+- **Language:** `auto` becomes the default only if it lowers the `mix` WER and raises the `id` WER by no more than 1 point; otherwise `id` stays.
+
+## 7. Testing and rollout order
+
+1. **Library check:** run `sonora` on meeting `1791001848701` (the spike recording) through a throwaway example and compare with the spike: echo reduction of at least 15 dB during remote-only speech and under 1 dB change during owner-only speech, at no more than 1 % of the audio duration. If it falls short, switch to `webrtc-audio-processing` before continuing.
+2. **Unit tests (`aec`, synthetic audio):**
+   - Owner signal plus the reference delayed by 40 ms at 30 % gain: after `Aec`, energy in reference-only stretches drops by at least 15 dB; owner-only stretches change by less than 1 dB.
+   - Unrelated reference that never appears in the mic: output within 1 dB of the input.
+   - `Off` returns the input unchanged; output length always equals input length.
+3. **Pipeline test:** the dual-track path emits the `echo` stage and calls AEC; the single-track path doesn't.
+4. **Measurement:** the user makes the scripted recording (§6.2); the tool picks the defaults (§6.4).
+5. **Manual check in the app:** an Online meeting through laptop speakers shows no echo segments under `Saya`; a 10-minute Online meeting shows no echo returning towards its end (clock drift, §5); plus the pending 2b checks (all-zero system track, Wi-Fi off).
