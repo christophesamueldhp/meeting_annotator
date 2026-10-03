@@ -1,7 +1,7 @@
 # Echo Cancellation for Online Meetings
 
 **Date:** 2026-10-03
-**Status:** Approved (design)
+**Status:** Implemented (in-app and long-recording checks pending, §7)
 **Builds on:** `2026-09-27-online-meetings-design.md` (sub-project 2b dual-track final pass)
 
 ## 1. Purpose
@@ -52,7 +52,7 @@ pub fn cancel_echo(mic: &[f32], reference: &[f32], mode: EchoCancel, cancel: &Ca
 
 ### 4.2 Pipeline
 
-- `pipeline::Options` gains `echo: EchoCancel`. Its default is the mode chosen in §6; until then it is `Aec`.
+- `pipeline::Options` gains `echo: EchoCancel`. Its default is the mode chosen in §6 (`Full`, see §8).
 - In the dual-track branch of `pipeline::run`, after both tracks are loaded and padded to the same length, the pipeline emits `Event::Stage("echo")` and replaces `mic` with `cancel_echo(&mic, &system, opts.echo, cancel)?` before `owner_segments`. When `opts.echo` is `Off`, neither the stage event nor the call happens.
 - `dual::remove_echo` stays where it is.
 
@@ -98,9 +98,9 @@ The recording stays in the app's meetings folder and is never committed.
 
 ### 6.3 Tool
 
-`eval/meeting_eval/echo.py`, run with `uv run python -m meeting_eval.echo --meeting <folder>`:
+`eval/meeting_eval/echo.py`, run from `eval/` with `uv run python -m meeting_eval.echo --cli ../target/release/annotator --meeting <folder>` (needs `OPENROUTER_API_KEY`):
 - Runs the CLI on the meeting's `audio.wav` and `system.wav` for each combination of `--echo-cancel off|aec|full` and `--lang id|auto` (six runs).
-- Joins the `Saya` segments in time order and scores them against the script with `metrics.word_errors`, reporting WER overall, WER per class (`id`, `mix`), and the number of inserted words (leaked echo). Per-class WER comes from the single word alignment of the whole script against the hypothesis: each substitution or deletion counts for the sentence of its reference word, and each insertion for the sentence of the nearest preceding reference word.
+- Joins the `Saya` segments in time order and scores them against the script (normalized with `metrics.normalize_text`, aligned by its own Levenshtein backtrace so errors can be attributed per sentence), reporting WER overall, WER per class (`id`, `mix`), and the number of inserted words (leaked echo). Per-class WER comes from the single word alignment of the whole script against the hypothesis: each substitution or deletion counts for the sentence of its reference word, and each insertion for the sentence of the nearest preceding reference word.
 - Prints one table; the chosen numbers are recorded in this spec under "As built".
 
 ### 6.4 Choosing defaults
@@ -136,3 +136,4 @@ The recording stays in the app's meetings folder and is never committed.
 
   Without AEC, the 15 s of video speech before sentence 1 is transcribed a second time as `Saya` (the text-level filter catches it only in some runs, since OpenRouter's output varies). With AEC that leak is gone; a residual "Terima kasih." (Whisper's silence hallucination) remains once or twice. Numbers in the script ("dua belas persen", "dua", "tiga") come back as digits in every variant, which adds about 6 errors to every row.
 - **Defaults chosen (§6.4):** echo `full` (lowest WER, more than 1 point below `aec`); language stays `id` (`auto` never lowered the `mix` WER: 22.7 / 31.8 / 36.4 % per echo mode, identical to `id`). One recording of one speaker; re-measure when more scripted recordings exist.
+- **Postponed (user decision 2026-10-03):** the in-app check of an Online meeting through laptop speakers, the 10-minute drift check (§5) and the Wi-Fi-off check of 2b. The permission-off check passed: meeting `1791007919581` kept only the mic (`system.wav` without samples) and was transcribed with `spk0`, not `Saya`.
