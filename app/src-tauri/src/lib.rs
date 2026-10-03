@@ -6,6 +6,7 @@ pub mod live;
 pub mod recorder;
 pub mod setup;
 
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -60,6 +61,7 @@ pub fn run() {
                 asr,
                 recording: Mutex::new(None),
                 downloading: AtomicBool::new(false),
+                notes_busy: Mutex::new(HashSet::new()),
             });
             Ok(())
         })
@@ -79,6 +81,8 @@ pub fn run() {
             commands::edit_segment_text,
             commands::delete_meeting,
             commands::export_meeting,
+            commands::generate_notes,
+            commands::save_notes,
             commands::open_mic_settings,
             commands::open_system_audio_settings,
         ])
