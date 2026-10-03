@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::aec::{self, EchoCancel};
 use crate::asr::{AsrEngine, AsrOptions};
 use crate::audio;
 use crate::diarize::{Diarizer, Turn};
@@ -57,6 +58,8 @@ pub struct Options {
     /// Parallel ASR requests (useful for cloud engines; local Whisper serializes anyway).
     pub concurrency: usize,
     pub clips: ClipConfig,
+    /// Echo cancellation of the microphone track in dual-track runs.
+    pub echo: EchoCancel,
 }
 
 impl Default for Options {
@@ -66,6 +69,7 @@ impl Default for Options {
             num_speakers: None,
             concurrency: 1,
             clips: ClipConfig::default(),
+            echo: EchoCancel::Aec,
         }
     }
 }
@@ -124,6 +128,10 @@ pub fn run(
             mic.resize(len, 0.0);
             system.resize(len, 0.0);
             warn_if_too_long(audio::seconds(len), on_event);
+            if opts.echo != EchoCancel::Off {
+                on_event(Event::Stage("echo"));
+                mic = aec::cancel_echo(&mic, &system, opts.echo, cancel)?;
+            }
             let from_system = diarized_segments(&system, engines, opts, cancel, on_event)?;
             let from_mic = owner_segments(&mic, engines, opts, cancel, on_event)?;
             (
@@ -424,7 +432,11 @@ mod tests {
             &inputs,
             &FakeAsr(by_amplitude),
             vec![turn(0, 1.0, 3.0)],
-            &Options::default(),
+            // These fixtures are DC levels, not audio; AEC is covered by its own test.
+            &Options {
+                echo: EchoCancel::Off,
+                ..Options::default()
+            },
         )
         .unwrap();
         let labels: Vec<&str> = t.segments.iter().map(|s| s.speaker.as_str()).collect();
@@ -444,7 +456,11 @@ mod tests {
             &inputs,
             &same,
             vec![turn(0, 1.0, 3.0), turn(0, 5.0, 8.0)],
-            &Options::default(),
+            // These fixtures are DC levels, not audio; AEC is covered by its own test.
+            &Options {
+                echo: EchoCancel::Off,
+                ..Options::default()
+            },
         )
         .unwrap();
         assert!(
@@ -452,6 +468,45 @@ mod tests {
             "{:?}",
             spans(&t)
         );
+    }
+
+    #[test]
+    fn dual_track_cancels_echo_before_transcribing_the_mic() {
+        let dir = tempfile::tempdir().unwrap();
+        let dual = Inputs {
+            main: wav(dir.path(), "mic.wav", 0.1, 10),
+            system: Some(wav(dir.path(), "sys.wav", 0.3, 10)),
+        };
+        let single = Inputs {
+            main: wav(dir.path(), "m.wav", 0.1, 10),
+            system: None,
+        };
+        let stages = |inputs: &Inputs, echo: EchoCancel| {
+            let seen = Mutex::new(Vec::new());
+            let vad = FakeVad(vec![sp(1.0, 3.0)]);
+            let diarizer = FakeDiarizer(vec![turn(0, 1.0, 3.0)]);
+            let asr = FakeAsr(duration_text);
+            let engines = Engines {
+                asr: &asr,
+                diarizer: &diarizer,
+                vad: &vad,
+            };
+            let opts = Options {
+                echo,
+                ..Options::default()
+            };
+            run(inputs, &engines, &opts, &CancelToken::default(), &|e| {
+                if let Event::Stage(s) = e {
+                    seen.lock().unwrap().push(s);
+                }
+            })
+            .unwrap();
+            seen.into_inner().unwrap()
+        };
+        assert!(stages(&dual, EchoCancel::Aec).contains(&"echo"));
+        assert!(!stages(&dual, EchoCancel::Off).contains(&"echo"));
+        assert!(!stages(&single, EchoCancel::Aec).contains(&"echo"));
+        assert_eq!(Options::default().echo, EchoCancel::Aec);
     }
 
     #[test]

@@ -214,6 +214,7 @@ fn transcribe(
             EngineKind::Openrouter => args.concurrency,
         },
         clips: ClipConfig::default(),
+        echo: Options::default().echo,
     };
     let engine = asr_engine(store, args, config::default_final_model())?;
     let diarizer = SherpaDiarizer::new(
