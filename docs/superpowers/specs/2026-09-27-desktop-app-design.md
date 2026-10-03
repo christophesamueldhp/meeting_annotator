@@ -187,7 +187,7 @@ The rule is that recorded audio is never lost.
 
 | Case | Behaviour |
 |---|---|
-| Microphone permission denied | Message plus a button that opens System Settings → Privacy & Security → Microphone. `NSMicrophoneUsageDescription` is set in the app's Info.plist |
+| Microphone permission denied | Message plus a button that opens System Settings → Privacy & Security → Microphone. `NSMicrophoneUsageDescription` is set in the app's Info.plist. A recording that caught only exact zeros on the mic and kept no system audio is deleted at Stop (added 2026-10-03) |
 | No input device | Record shows an error; nothing is created |
 | Device disconnected or write error while recording | Recording stops and the audio written so far is kept. The meeting is queued for transcription with a warning |
 | App crash or force-quit while recording | On the next launch, meetings in `recording` get their WAV header repaired and become `recovered` |

@@ -291,7 +291,14 @@ pub fn start_recording(
     Ok(result)
 }
 
-/// Stops the recording, saves it and queues the final pass.
+/// True when the mic caught not one non-zero sample (a blocked microphone records only zeros)
+/// and no system audio was kept either.
+fn nothing_recorded(mic: &Path, system_heard: bool) -> bool {
+    !system_heard && !recorder::has_sound(mic)
+}
+
+/// Stops the recording, saves it and queues the final pass. A recording that holds nothing
+/// (see `nothing_recorded`) is deleted instead, and `None` is returned.
 pub fn stop(
     app: &AppHandle,
     state: &AppState,
@@ -302,7 +309,13 @@ pub fn stop(
     };
     set_title(app, TITLE);
     let id = session.id.clone();
+    let mic_path = session.mic.path().to_path_buf();
+    let had_system = session.system.is_some();
     let (mic, system_kept) = session.stop();
+    if mic.is_ok() && nothing_recorded(&mic_path, had_system && system_kept) {
+        state.library.delete(&id)?;
+        return Ok(None);
+    }
     let meta = match mic {
         Ok(duration) => {
             let result = state
@@ -511,4 +524,35 @@ pub fn open_mic_settings() -> Res<()> {
 #[tauri::command]
 pub fn open_system_audio_settings() -> Res<()> {
     open_privacy_settings("Privacy_ScreenCapture")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_wav(path: &Path, samples: &[i16]) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for &s in samples {
+            w.write_sample(s).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    #[test]
+    fn a_recording_of_only_zeros_holds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let zeros = dir.path().join("zeros.wav");
+        let speech = dir.path().join("speech.wav");
+        write_wav(&zeros, &[0; 3_200]);
+        write_wav(&speech, &[0, 120, -80, 0]);
+        assert!(nothing_recorded(&zeros, false));
+        assert!(!nothing_recorded(&zeros, true));
+        assert!(!nothing_recorded(&speech, false));
+    }
 }

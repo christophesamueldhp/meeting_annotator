@@ -119,6 +119,8 @@ function Main() {
     // in between (meta.status is still "recording" until this resolves).
     try {
       const meta = await api.stopRecording(numSpeakers);
+      // null: the backend deleted a recording that held nothing (e.g. a blocked microphone)
+      if (meta === null) setMeetings(await api.listMeetings());
       if (recording?.systemDevice && meta?.system_audio_file === null) {
         setToast(S.systemAudioMissing);
       }
