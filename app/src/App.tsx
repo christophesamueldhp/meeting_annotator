@@ -190,6 +190,7 @@ function Main() {
   } else if (recording?.id === meta.id) {
     pane = (
       <RecordingPane
+        title={meta.title}
         device={recording.device}
         systemDevice={recording.systemDevice}
         live={recording.live}
