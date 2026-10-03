@@ -70,10 +70,13 @@ def prices(models: tuple[str, ...]) -> dict[str, tuple[float, float]]:
     return {m: (float(by_id[m]["prompt"]), float(by_id[m]["completion"])) for m in models if m in by_id}
 
 
-def run(cli: Path, transcript: Path, model: str, lang: str, out: Path) -> tuple[dict, tuple[int, int, float]]:
+def run(
+    cli: Path, transcript: Path, model: str, lang: str, out: Path, reasoning: bool = True
+) -> tuple[dict, tuple[int, int, float]]:
     out.mkdir(parents=True, exist_ok=True)
     p = subprocess.run(
-        [str(cli), "notes", str(transcript), "--lang", lang, "--model", model, "--out", str(out)],
+        [str(cli), "notes", str(transcript), "--lang", lang, "--model", model, "--out", str(out)]
+        + ["--reasoning", "true" if reasoning else "false"],
         capture_output=True, text=True,
     )
     if p.returncode != 0:

@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Instant;
 
 use annotator_core::models::ModelStore;
-use annotator_core::notes::openrouter::{NOTES_MODEL, OpenRouterLlm};
+use annotator_core::notes::openrouter::{NOTES_MODEL, NOTES_REASONING, OpenRouterLlm};
 use annotator_core::notes::{self, LlmEngine, Notes, NotesLang};
 use annotator_core::transcript::Transcript;
 use serde::{Deserialize, Serialize};
@@ -638,7 +638,7 @@ pub async fn generate_notes(
     let (api_key, library, job_id) = (api_key.clone(), state.library.clone(), id.clone());
     // The OpenRouter client is blocking; on an async worker it panics in debug builds.
     let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<StoredNotes> {
-        let llm = OpenRouterLlm::new(NOTES_MODEL, &api_key)?;
+        let llm = OpenRouterLlm::new(NOTES_MODEL, &api_key)?.with_reasoning(NOTES_REASONING);
         make_notes(&library, &job_id, lang, &llm, NOTES_MODEL)
     })
     .await;
