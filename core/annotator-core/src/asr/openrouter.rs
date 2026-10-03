@@ -18,6 +18,11 @@ pub const ALLOWED_MODELS: &[&str] = &[
     // No paid endpoint as of 2026-09-26 (HTTP 404); kept on the allowlist but not the default.
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
 ];
+/// Open-weight Whisper models on OpenRouter's `/audio/transcriptions` endpoint (checked 2026-10-03).
+pub const TRANSCRIPTION_MODELS: &[&str] =
+    &["openai/whisper-large-v3", "openai/whisper-large-v3-turbo"];
+pub const FINAL_MODEL: &str = "openai/whisper-large-v3";
+pub const LIVE_MODEL: &str = "openai/whisper-large-v3-turbo";
 pub const MAX_ATTEMPTS: u32 = 4;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
@@ -42,9 +47,10 @@ pub struct Usage {
 
 impl OpenRouterEngine {
     pub fn new(model: &str, api_key: &str) -> Result<Self> {
-        if !ALLOWED_MODELS.contains(&model) {
+        if !ALLOWED_MODELS.contains(&model) && !TRANSCRIPTION_MODELS.contains(&model) {
             return Err(Error::OpenRouter(format!(
-                "model '{model}' is not on the open-weight allowlist: {}",
+                "model '{model}' is not on the open-weight allowlist: {}, {}",
+                TRANSCRIPTION_MODELS.join(", "),
                 ALLOWED_MODELS.join(", ")
             )));
         }
@@ -89,10 +95,19 @@ impl OpenRouterEngine {
         }
     }
 
+    fn is_transcription(&self) -> bool {
+        TRANSCRIPTION_MODELS.contains(&self.model.as_str())
+    }
+
     fn attempt(&self, body: &Value) -> Result<Attempt> {
+        let (path, text_at) = if self.is_transcription() {
+            ("audio/transcriptions", "/text")
+        } else {
+            ("chat/completions", "/choices/0/message/content")
+        };
         let sent = self
             .client
-            .post(format!("{}/chat/completions", self.base_url))
+            .post(format!("{}/{path}", self.base_url))
             .bearer_auth(&self.api_key)
             .header("X-Title", "meeting-annotator")
             .json(body)
@@ -131,8 +146,9 @@ impl OpenRouterEngine {
             }
             let prompt_tokens = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
             let completion_tokens = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
-            return v["choices"][0]["message"]["content"]
-                .as_str()
+            return v
+                .pointer(text_at)
+                .and_then(Value::as_str)
                 .map(|s| Attempt::Done {
                     text: clean_output(s),
                     prompt_tokens,
@@ -220,6 +236,22 @@ pub fn request_body(model: &str, prompt: &str, wav: &[u8]) -> Value {
     })
 }
 
+/// Body for `/audio/transcriptions`; the glossary goes in Whisper's `prompt`, as in the local engine.
+pub fn transcription_body(model: &str, opts: &AsrOptions, wav: &[u8]) -> Value {
+    let mut body = json!({
+        "model": model,
+        "temperature": 0,
+        "input_audio": {"data": STANDARD.encode(wav), "format": "wav"}
+    });
+    if opts.lang != Lang::Auto {
+        body["language"] = opts.lang.code().into();
+    }
+    if !opts.glossary.is_empty() {
+        body["prompt"] = opts.glossary.join(", ").into();
+    }
+    body
+}
+
 /// Strip a leading `<think>...</think>` block (reasoning models), then wrapping quotes and a
 /// leading "Transcript:" label that chat models sometimes add.
 pub fn clean_output(text: &str) -> String {
@@ -244,7 +276,12 @@ impl AsrEngine for OpenRouterEngine {
         // Counted once per call, not per HTTP attempt: retries resend the same audio.
         self.audio_samples_sent
             .fetch_add(clip.len(), Ordering::Relaxed);
-        let body = request_body(&self.model, &instruction(opts), &wav_bytes_16k(clip));
+        let wav = wav_bytes_16k(clip);
+        let body = if self.is_transcription() {
+            transcription_body(&self.model, opts, &wav)
+        } else {
+            request_body(&self.model, &instruction(opts), &wav)
+        };
         let mut last = String::new();
         let mut wait = None;
         for attempt in 0..MAX_ATTEMPTS {
@@ -307,6 +344,43 @@ mod tests {
             Err(Error::OpenRouter(_))
         ));
         assert!(OpenRouterEngine::new(MODEL, "k").is_ok());
+        assert!(OpenRouterEngine::new(FINAL_MODEL, "k").is_ok());
+        assert!(OpenRouterEngine::new(LIVE_MODEL, "k").is_ok());
+    }
+
+    #[test]
+    fn whisper_models_use_the_transcription_endpoint() {
+        let server = MockServer::start();
+        let m = server.mock(|when, then| {
+            when.method(POST)
+                .path("/audio/transcriptions")
+                .header("authorization", "Bearer test-key")
+                .json_body_includes(r#"{"model":"openai/whisper-large-v3","language":"id"}"#)
+                .json_body_includes(r#"{"input_audio":{"format":"wav"}}"#);
+            then.status(200)
+                .json_body(serde_json::json!({"text": " halo semua", "usage": {"seconds": 0.1}}));
+        });
+        let text = OpenRouterEngine::new(FINAL_MODEL, "test-key")
+            .unwrap()
+            .with_base_url(&server.base_url())
+            .transcribe(&[0.0; 1600], &AsrOptions::default())
+            .unwrap();
+        assert_eq!(text, "halo semua");
+        m.assert();
+    }
+
+    #[test]
+    fn transcription_body_sends_the_glossary_as_prompt_and_omits_auto_language() {
+        let opts = AsrOptions {
+            lang: Lang::Auto,
+            glossary: vec!["Rizky".into(), "OKR".into()],
+        };
+        let body = transcription_body(FINAL_MODEL, &opts, b"RIFF");
+        assert_eq!(body["prompt"], "Rizky, OKR");
+        assert!(body.get("language").is_none());
+        let body = transcription_body(FINAL_MODEL, &AsrOptions::default(), b"RIFF");
+        assert_eq!(body["language"], "id");
+        assert!(body.get("prompt").is_none());
     }
 
     #[test]

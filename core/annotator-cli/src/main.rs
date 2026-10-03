@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use annotator_core::asr::openrouter::{ALLOWED_MODELS, OpenRouterEngine};
+use annotator_core::asr::openrouter::{FINAL_MODEL, OpenRouterEngine};
 use annotator_core::asr::whisper::{WhisperEngine, silence_native_logs};
 use annotator_core::asr::{AsrEngine, AsrOptions, Lang};
 use annotator_core::audio;
@@ -191,7 +191,7 @@ fn asr_engine(store: &ModelStore, args: &AsrArgs, default_local: &str) -> Result
             )?)
         }
         EngineKind::Openrouter => {
-            let model = args.model.as_deref().unwrap_or(ALLOWED_MODELS[0]);
+            let model = args.model.as_deref().unwrap_or(FINAL_MODEL);
             let key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
             EngineHandle::Openrouter(OpenRouterEngine::new(model, &key)?)
         }
