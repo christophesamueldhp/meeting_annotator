@@ -1,0 +1,59 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { currentIndex, lanes, meetingLength, ownerIndex, speakerColor, stripRuns, ticks } from "./timeline.ts";
+
+const segs = [
+  { speaker: "a", start: 0, end: 10 },
+  { speaker: "b", start: 10, end: 40 },
+  { speaker: "a", start: 50, end: 60 },
+];
+
+test("lanes give each speaker its share of speech and its spans in percent", () => {
+  assert.deepEqual(lanes(segs, ["a", "b"], 100), [
+    { label: "a", index: 0, share: 40, spans: [{ left: 0, width: 10 }, { left: 50, width: 10 }] },
+    { label: "b", index: 1, share: 60, spans: [{ left: 10, width: 30 }] },
+  ]);
+});
+
+test("lanes are empty for an empty meeting", () => {
+  assert.deepEqual(lanes([], ["a"], 0), [{ label: "a", index: 0, share: 0, spans: [] }]);
+});
+
+test("meeting length falls back to the last segment end", () => {
+  assert.equal(meetingLength(segs, 0), 60);
+  assert.equal(meetingLength(segs, 75), 75);
+});
+
+test("ticks use the smallest step that gives at most six", () => {
+  assert.deepEqual(ticks(2530), [0, 600, 1200, 1800, 2400]);
+  assert.deepEqual(ticks(240), [0, 60, 120, 180, 240]);
+  assert.deepEqual(ticks(4 * 3600), [0, 3600, 7200, 10800, 14400]);
+  assert.deepEqual(ticks(0), []);
+});
+
+test("the current segment is the last one that started", () => {
+  const starts = [{ start: 2 }, { start: 5 }, { start: 9 }];
+  assert.equal(currentIndex(starts, 6), 1);
+  assert.equal(currentIndex(starts, 9), 2);
+  assert.equal(currentIndex(starts, 1), -1);
+});
+
+test("strip runs merge equal neighbours", () => {
+  assert.deepEqual(stripRuns([0, 0, null, 1]), [
+    { index: 0, width: 50 },
+    { index: null, width: 25 },
+    { index: 1, width: 25 },
+  ]);
+  assert.deepEqual(stripRuns([]), []);
+});
+
+test("owners match speaker names without case or spaces", () => {
+  assert.equal(ownerIndex("  rina ", ["Saya", "Rina"]), 1);
+  assert.equal(ownerIndex("Tono", ["Saya", "Rina"]), null);
+  assert.equal(ownerIndex(null, ["Saya"]), null);
+});
+
+test("speaker colours cycle through eight", () => {
+  assert.equal(speakerColor(1), "var(--spk-1)");
+  assert.equal(speakerColor(9), "var(--spk-1)");
+});

@@ -140,7 +140,7 @@ test("meetings group into today, yesterday, previous 7 days, then months", () =>
 test("time label is the time for today and yesterday, else the date", () => {
   assert.equal(timeLabel(at(2026, 9, 3, 14, 5), now), "14:05");
   assert.equal(timeLabel(at(2026, 9, 2, 9, 30), now), "09:30");
-  assert.equal(timeLabel(at(2026, 8, 28), now), "28 Sep");
+  assert.equal(timeLabel(at(2026, 7, 28), now), "28 Aug");
 });
 ```
 

@@ -23,6 +23,11 @@ export function formatDate(unixSeconds: number): string {
   return new Date(unixSeconds * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
 }
 
+export function formatDateTime(unixSeconds: number): string {
+  const d = new Date(unixSeconds * 1000);
+  return `${formatDate(unixSeconds)}, ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export function formatMegabytes(bytes: number): string {
   return Math.round(bytes / 1_000_000).toLocaleString("en-US");
 }
