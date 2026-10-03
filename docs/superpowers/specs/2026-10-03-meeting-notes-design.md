@@ -127,6 +127,7 @@ pub fn generate(lines: &[Line], lang: NotesLang, llm: &dyn LlmEngine) -> Result<
 | Transcript too long (>100k estimated tokens) | Error toast naming the limit; no request is sent |
 | Empty transcript | Error toast; no request is sent |
 | Model returns an owner not in the transcript | Kept as returned (the user can edit it); counted by the comparison tool (§6) |
+| Slow or stuck provider | Each request times out after 180 s and is retried like speech requests (up to 4 attempts), so the worst case is about 12 minutes of "Generating notes…" without a way to cancel. Accepted for this version; cancellation comes if it shows up in practice |
 
 ## 6. Model comparison
 
