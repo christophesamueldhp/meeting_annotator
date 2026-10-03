@@ -118,3 +118,21 @@ The recording stays in the app's meetings folder and is never committed.
 3. **Pipeline test:** the dual-track path emits the `echo` stage and calls AEC; the single-track path doesn't.
 4. **Measurement:** the user makes the scripted recording (§6.2); the tool picks the defaults (§6.4).
 5. **Manual check in the app:** an Online meeting through laptop speakers shows no echo segments under `Saya`; a 10-minute Online meeting shows no echo returning towards its end (clock drift, §5); plus the pending 2b checks (all-zero system track, Wi-Fi off).
+
+## 8. As built
+
+- **Library:** `sonora` 0.2 with `TransparentModeType::Hmm`. The default (Legacy) detector suppressed a mic the reference never reaches (headphones) by about 20 dB for the first 5-10 s; Hmm settles within about 2 s, then leaves the mic within 0.7 dB. Spike recording: echo -23.0 dB and -16.8 dB, owner speech -0.4 dB, RTF 0.004-0.006 (release build).
+- **Double talk:** while the owner and the far end speak at once, AEC3's suppressor also lowers the owner's speech (about 6.5 dB on synthetic bursts). In the scripted recording this cut words from sentences 3-4 in every AEC mode, and the first word after the video paused ("Next") was lost under `aec`.
+- **Scripted recording (2026-10-03, 54 s, meeting `1791007178649`), three runs of `meeting_eval.echo`:**
+
+  | echo | lang | WER (3 runs) | inserted words |
+  |---|---|---|---|
+  | off | id | 92.9 / 92.9 / 92.9 % | 42 |
+  | off | auto | 30.4 / 30.4 / 92.9 % | 7 / 7 / 42 |
+  | aec | id | 41.1 % (all runs) | 6 |
+  | aec | auto | 39.3 / 37.5 / 39.3 % | 5 |
+  | full | id | 35.7 % (all runs) | 2-3 |
+  | full | auto | 35.7 / 33.9 / 35.7 % | 1-2 |
+
+  Without AEC, the 15 s of video speech before sentence 1 is transcribed a second time as `Saya` (the text-level filter catches it only in some runs, since OpenRouter's output varies). With AEC that leak is gone; a residual "Terima kasih." (Whisper's silence hallucination) remains once or twice. Numbers in the script ("dua belas persen", "dua", "tiga") come back as digits in every variant, which adds about 6 errors to every row.
+- **Defaults chosen (§6.4):** echo `full` (lowest WER, more than 1 point below `aec`); language stays `id` (`auto` never lowered the `mix` WER: 22.7 / 31.8 / 36.4 % per echo mode, identical to `id`). One recording of one speaker; re-measure when more scripted recordings exist.

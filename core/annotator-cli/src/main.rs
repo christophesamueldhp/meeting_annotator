@@ -75,7 +75,7 @@ enum Command {
         /// (--system), this counts remote speakers only; the mic owner ("Saya") is excluded.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         speakers: Option<u64>,
-        /// Echo cancellation of the microphone track (only with --system) [default: aec]
+        /// Echo cancellation of the microphone track (only with --system) [default: full]
         #[arg(long, value_enum)]
         echo_cancel: Option<EchoArg>,
         #[command(flatten)]

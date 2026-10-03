@@ -69,7 +69,7 @@ impl Default for Options {
             num_speakers: None,
             concurrency: 1,
             clips: ClipConfig::default(),
-            echo: EchoCancel::Aec,
+            echo: EchoCancel::Full,
         }
     }
 }
@@ -506,7 +506,7 @@ mod tests {
         assert!(stages(&dual, EchoCancel::Aec).contains(&"echo"));
         assert!(!stages(&dual, EchoCancel::Off).contains(&"echo"));
         assert!(!stages(&single, EchoCancel::Aec).contains(&"echo"));
-        assert_eq!(Options::default().echo, EchoCancel::Aec);
+        assert_eq!(Options::default().echo, EchoCancel::Full);
     }
 
     #[test]
