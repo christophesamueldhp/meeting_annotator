@@ -57,3 +57,18 @@ test("speaker colours cycle through eight", () => {
   assert.equal(speakerColor(1), "var(--spk-1)");
   assert.equal(speakerColor(9), "var(--spk-1)");
 });
+
+test("spans stay inside the track", () => {
+  const odd = [
+    { speaker: "a", start: 90, end: 120 },
+    { speaker: "a", start: 50, end: 40 },
+  ];
+  assert.deepEqual(lanes(odd, ["a"], 100)[0].spans, [{ left: 90, width: 10 }]);
+});
+
+test("strip run widths come from whole bucket counts", () => {
+  assert.deepEqual(stripRuns([0, 0, 0, 1, 1, 1]), [
+    { index: 0, width: 50 },
+    { index: 1, width: 50 },
+  ]);
+});

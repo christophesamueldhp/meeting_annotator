@@ -1,4 +1,4 @@
-import { formatDate } from "../format.ts";
+import { formatDate, formatTime } from "../format.ts";
 import { S } from "../strings.ts";
 
 export interface Group<T> {
@@ -10,7 +10,6 @@ const DAY_MS = 86_400_000;
 const WEEK_DAYS = 7;
 
 const dayStart = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-const pad = (n: number) => String(n).padStart(2, "0");
 
 /** Whole local days between the meeting and `now` (rounded, so daylight-saving shifts don't matter). */
 function daysAgo(createdAt: number, now: Date): number {
@@ -39,7 +38,5 @@ export function groupMeetings<T extends { created_at: number }>(metas: T[], now:
 
 /** Time of day for today and yesterday, else the date. */
 export function timeLabel(createdAt: number, now: Date): string {
-  if (daysAgo(createdAt, now) > 1) return formatDate(createdAt);
-  const d = new Date(createdAt * 1000);
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return daysAgo(createdAt, now) > 1 ? formatDate(createdAt) : formatTime(createdAt);
 }

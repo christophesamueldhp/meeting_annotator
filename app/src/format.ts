@@ -23,9 +23,13 @@ export function formatDate(unixSeconds: number): string {
   return new Date(unixSeconds * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
 }
 
-export function formatDateTime(unixSeconds: number): string {
+export function formatTime(unixSeconds: number): string {
   const d = new Date(unixSeconds * 1000);
-  return `${formatDate(unixSeconds)}, ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function formatDateTime(unixSeconds: number): string {
+  return `${formatDate(unixSeconds)}, ${formatTime(unixSeconds)}`;
 }
 
 export function formatMegabytes(bytes: number): string {
