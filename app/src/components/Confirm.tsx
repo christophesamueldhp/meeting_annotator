@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { S } from "../strings";
 
 interface Props {
@@ -14,6 +14,7 @@ interface Props {
 /** In-app confirmation; the webview's confirm() dialog is not used. */
 export function Confirm({ title, body, confirmLabel, danger, children, onConfirm, onCancel }: Props) {
   const [busy, setBusy] = useState(false);
+  const titleId = useId();
 
   // A container onKeyDown would miss Escape once a backdrop click moves focus to <body>.
   useEffect(() => {
@@ -25,17 +26,17 @@ export function Confirm({ title, body, confirmLabel, danger, children, onConfirm
   }, [onCancel]);
 
   return (
-    <div className="overlay" role="dialog" aria-modal="true" aria-label={title}>
+    <div className="overlay" role="dialog" aria-modal="true" aria-labelledby={titleId}>
       <div className="dialog">
-        <h3>{title}</h3>
+        <h2 id={titleId} className="section-title">{title}</h2>
         <p className="muted">{body}</p>
         {children}
         <div className="dialog-actions">
-          <button className="secondary" onClick={onCancel} autoFocus={danger}>
+          <button className="btn btn-secondary" onClick={onCancel} autoFocus={danger}>
             {S.cancel}
           </button>
           <button
-            className={danger ? "danger" : "primary"}
+            className={danger ? "btn btn-danger" : "btn btn-primary"}
             onClick={() => {
               setBusy(true);
               onConfirm();

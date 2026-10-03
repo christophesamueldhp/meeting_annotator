@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   api,
@@ -19,6 +19,7 @@ import { StatusPane } from "./components/StatusPane";
 import { Toast } from "./components/Toast";
 import { TranscriptPane } from "./components/TranscriptPane";
 import { meetingTitle } from "./format";
+import type { Strip } from "./lib/timeline";
 import { S } from "./strings";
 import { useEvent } from "./useEvent";
 
@@ -63,6 +64,7 @@ function Main() {
   const [micBlocked, setMicBlocked] = useState(false);
   const [systemBlocked, setSystemBlocked] = useState(false);
   const [mode, setMode] = useState<RecordingMode>(loadMode);
+  const [strips, setStrips] = useState<Record<string, Strip>>({});
   function changeMode(next: RecordingMode) {
     setMode(next);
     try {
@@ -79,15 +81,27 @@ function Main() {
     return true;
   }
   const fail = (e: unknown) => setToast(errorText(e));
+  // Strips change when a transcript is (re)made or a segment moves to another speaker.
+  const stripRequest = useRef(0);
+  const loadStrips = () => {
+    // An earlier, slower request must not overwrite a newer answer.
+    const request = ++stripRequest.current;
+    api
+      .meetingStrips()
+      .then((s) => request === stripRequest.current && setStrips(s))
+      .catch(fail);
+  };
 
   useEffect(() => {
     api.listMeetings().then(setMeetings).catch(fail);
-  }, []);
+    loadStrips();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEvent(events.meetingUpdated, (meta) => {
     setMeetings((list) => upsert(list, meta));
     if (meta.status === "queued") {
       setProgress(({ [meta.id]: _stale, ...rest }) => rest);
     }
+    if (meta.status === "ready") loadStrips();
   });
   useEvent(events.jobProgress, (p) => setProgress((all) => ({ ...all, [p.id]: p })));
   useEvent(events.recordingError, (message) => {
@@ -152,6 +166,7 @@ function Main() {
     try {
       await api.deleteMeeting(id);
       setMeetings((list) => list.filter((m) => m.id !== id));
+      setStrips(({ [id]: _gone, ...rest }) => rest);
       setSelected(null);
     } catch (e) {
       fail(e);
@@ -171,10 +186,11 @@ function Main() {
       />
     );
   } else if (!meta) {
-    pane = <p className="empty muted">{S.empty}</p>;
+    pane = <p className="empty lead">{S.empty}</p>;
   } else if (recording?.id === meta.id) {
     pane = (
       <RecordingPane
+        title={meta.title}
         device={recording.device}
         systemDevice={recording.systemDevice}
         live={recording.live}
@@ -199,6 +215,7 @@ function Main() {
         onTranscribe={(n) => transcribe(meta.id, n)}
         onDelete={() => remove(meta.id)}
         onRenamed={(m) => setMeetings((list) => upsert(list, m))}
+        onSegmentsChanged={loadStrips}
       />
     );
   } else {
@@ -213,6 +230,7 @@ function Main() {
         recording={recording !== null}
         mode={mode}
         progress={progress}
+        strips={strips}
         onSelect={setSelected}
         onModeChange={changeMode}
         onRecord={() => startRecording(mode)}

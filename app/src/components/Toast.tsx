@@ -10,7 +10,7 @@ export function Toast({ message, onClose }: { message: string; onClose: () => vo
   return (
     <div className="toast" role="status">
       <span>{message}</span>
-      <button className="link" onClick={onClose}>
+      <button className="toast-dismiss" onClick={onClose}>
         {S.dismiss}
       </button>
     </div>

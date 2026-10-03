@@ -135,6 +135,7 @@ export const api = {
   downloadModels: () => invoke<void>("download_models"),
   listMeetings: () => invoke<Meta[]>("list_meetings"),
   getMeeting: (id: string) => invoke<MeetingDetail>("get_meeting", { id }),
+  meetingStrips: () => invoke<Record<string, (number | null)[]>>("meeting_strips"),
   startRecording: (title: string, mode: RecordingMode) =>
     invoke<RecordingStarted>("start_recording", { title, mode }),
   stopRecording: (numSpeakers: number | null) => invoke<Meta | null>("stop_recording", { numSpeakers }),
