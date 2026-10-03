@@ -98,7 +98,8 @@ As built, there is no `poll()` or `LiveOptions`: `push` is synchronous and retur
 
 ### 4.3 OpenRouter engine (`asr/openrouter.rs`)
 
-- **Endpoint:** `POST https://openrouter.ai/api/v1/chat/completions`. The request carries one user message with an `input_audio` part (base64 16 kHz mono WAV of the clip) and a text part containing the instruction:
+- **Whisper (default since 2026-10-03):** `openai/whisper-large-v3` (`FINAL_MODEL`, final pass) and `openai/whisper-large-v3-turbo` (`LIVE_MODEL`, live draft) go to `POST /audio/transcriptions` with `model`, `temperature: 0`, `input_audio` (base64 16 kHz mono WAV) and `language` (omitted for `auto`). They are on their own allowlist, `TRANSCRIPTION_MODELS`. The reply's `text` is only trimmed. The glossary isn't sent: OpenRouter ignores a top-level `prompt` on this endpoint (checked 2026-10-03). MiMo stopped being the default because its only provider returned null `content` for most clips.
+- **Chat models** (the endpoint below) stay available through `--model`. `POST https://openrouter.ai/api/v1/chat/completions`. The request carries one user message with an `input_audio` part (base64 16 kHz mono WAV of the clip) and a text part containing the instruction:
   > "Transcribe this audio verbatim in the language spoken (mostly Indonesian, sometimes English). Do not translate or summarize. Output only the transcript."
   - Glossary terms, if given, are appended to the instruction.
   - `temperature` is 0. `reasoning: {enabled: false}` is also set, since reasoning models (e.g. MiMo) otherwise return the transcript in `reasoning` with a null `content`.
@@ -114,8 +115,8 @@ As built, there is no `poll()` or `LiveOptions`: `push` is synchronous and retur
   - retry with exponential backoff (max 4 attempts) on 429/408/5xx responses, on transport errors (timeout/connect/request), and on a 2xx response whose body carries an `error` object (a provider can fail after sending headers)
   - an integer `Retry-After` header on 429/503 is honoured over the backoff, capped at 30 s
   - any clip still failing aborts the run with a clear error; no silent gaps
-- **Output cleanup:** strip wrapping quotes and leading labels such as "Transcript:".
-- **Usage log:** the CLI prints the total audio seconds sent, and the token usage when the response reports it, so users can see the cost.
+- **Output cleanup (chat models):** strip wrapping quotes and leading labels such as "Transcript:".
+- **Usage log:** the CLI prints the total audio seconds sent, and the token usage when the response reports it (`prompt_tokens`/`completion_tokens` for chat, `input_tokens`/`output_tokens` for transcriptions), so users can see the cost.
 
 ### 4.4 Defaults (provisional, overridable)
 

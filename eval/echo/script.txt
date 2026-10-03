@@ -1,0 +1,5 @@
+id: Selamat pagi semuanya, hari ini kita bahas laporan penjualan bulan lalu.
+id: Angka di wilayah timur naik sekitar dua belas persen dibanding kuartal sebelumnya.
+mix: Tolong kirim the updated deck sebelum meeting jam tiga sore nanti.
+id: Saya rasa kita perlu menambah dua orang lagi di tim gudang.
+mix: Next step-nya, Rina akan follow up dengan vendor soal timeline pengiriman.

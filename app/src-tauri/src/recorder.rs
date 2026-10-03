@@ -132,6 +132,13 @@ fn to_i16(s: f32) -> i16 {
     (s.clamp(-1.0, 1.0) * 32767.0) as i16
 }
 
+/// Whether a WAV holds any non-zero sample: a system-audio tap switched off in System
+/// Settings records exact zeros, which must count as no system audio.
+pub fn has_sound(path: &Path) -> bool {
+    hound::WavReader::open(path)
+        .is_ok_and(|r| r.into_samples::<i16>().any(|s| s.is_ok_and(|s| s != 0)))
+}
+
 /// Repairs a recording written by `WavSink` after a crash: the RIFF and data sizes are
 /// rewritten from the file length. Returns the duration in seconds.
 pub fn recover(path: &Path) -> Result<f64> {
@@ -213,9 +220,6 @@ const LEVEL_INTERVAL: Duration = Duration::from_millis(100);
 /// How long the microphone must be exactly silent (real mics always carry some noise) before
 /// we suspect macOS denied access without reporting an error.
 const MIC_SILENCE_CHECK: Duration = Duration::from_secs(2);
-/// How long system audio may go without a single callback before we suspect a denied Core
-/// Audio tap; an allowed tap delivers buffers (zeros during silence) continuously.
-const SYSTEM_PERMISSION_TIMEOUT: Duration = Duration::from_secs(3);
 
 enum Msg {
     Audio(Vec<f32>),
@@ -304,23 +308,18 @@ impl Recorder {
         .map_err(|e| start_err(track, e))?;
         stream.play().map_err(|e| start_err(track, e))?;
         // Spawned only after play() succeeds, so a failed play() doesn't leave an orphaned writer thread.
-        let writer = thread::spawn(move || {
-            write_loop(
-                rx,
-                sink,
-                channels,
-                track,
-                SYSTEM_PERMISSION_TIMEOUT,
-                &on_level,
-                &on_error,
-            )
-        });
+        let writer =
+            thread::spawn(move || write_loop(rx, sink, channels, track, &on_level, &on_error));
         Ok(Self {
             stream,
             writer,
             path: path.to_path_buf(),
             device: name,
         })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Stops capture and returns the duration; falls back to header recovery if the
@@ -351,7 +350,6 @@ fn write_loop(
     mut sink: WavSink,
     channels: usize,
     track: Track,
-    system_timeout: Duration,
     on_level: &dyn Fn(f32),
     on_error: &dyn Fn(String),
 ) -> Result<f64> {
@@ -363,29 +361,11 @@ fn write_loop(
     let mic_silence_frames = sink.input_rate as u64 * MIC_SILENCE_CHECK.as_secs();
     let mut checking_mic = track == Track::Mic;
     let mut silent_frames = 0u64;
-    // System: watch for the first callback until either it arrives or the check fires.
-    let mut system_deadline = (track == Track::System).then(|| Instant::now() + system_timeout);
-    loop {
-        let msg = match system_deadline {
-            Some(deadline) => {
-                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                    Ok(msg) => msg,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        on_error(SYSTEM_PERMISSION_DENIED.to_string());
-                        system_deadline = None;
-                        continue;
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-            None => match rx.recv() {
-                Ok(msg) => msg,
-                Err(_) => break,
-            },
-        };
+    // System audio has no such check: an allowed tap also stays silent until something plays,
+    // so a denied tap can't be told apart; an empty system track is dropped at Stop instead.
+    while let Ok(msg) = rx.recv() {
         match msg {
             Msg::Audio(data) => {
-                system_deadline = None; // a callback arrived, so the tap isn't denied
                 if failed {
                     continue; // drain the channel but stop touching the sink and the level meter
                 }
@@ -645,6 +625,18 @@ mod tests {
     }
 
     #[test]
+    fn has_sound_needs_a_non_zero_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let silent = dir.path().join("silent.wav");
+        let sound = dir.path().join("sound.wav");
+        write_i16_wav(&silent, &[0; 1_600]);
+        write_i16_wav(&sound, &[0, 0, 3, 0]);
+        assert!(!has_sound(&silent));
+        assert!(has_sound(&sound));
+        assert!(!has_sound(&dir.path().join("missing.wav")));
+    }
+
+    #[test]
     fn start_errors_name_the_track() {
         let denied = || cpal::Error::from(cpal::ErrorKind::PermissionDenied);
         assert_eq!(
@@ -684,7 +676,6 @@ mod tests {
             sink,
             2,
             Track::Mic,
-            SYSTEM_PERMISSION_TIMEOUT,
             &|l| levels.lock().unwrap().push(l),
             &|e| errors.lock().unwrap().push(e),
         )
@@ -711,15 +702,9 @@ mod tests {
         }
         drop(tx);
         let errors = std::sync::Mutex::new(Vec::new());
-        write_loop(
-            rx,
-            sink,
-            1,
-            Track::Mic,
-            SYSTEM_PERMISSION_TIMEOUT,
-            &|_| {},
-            &|e| errors.lock().unwrap().push(e),
-        )
+        write_loop(rx, sink, 1, Track::Mic, &|_| {}, &|e| {
+            errors.lock().unwrap().push(e)
+        })
         .unwrap();
         assert_eq!(
             errors.into_inner().unwrap(),
@@ -740,21 +725,17 @@ mod tests {
         }
         drop(tx);
         let errors = std::sync::Mutex::new(Vec::new());
-        write_loop(
-            rx,
-            sink,
-            1,
-            Track::Mic,
-            SYSTEM_PERMISSION_TIMEOUT,
-            &|_| {},
-            &|e| errors.lock().unwrap().push(e),
-        )
+        write_loop(rx, sink, 1, Track::Mic, &|_| {}, &|e| {
+            errors.lock().unwrap().push(e)
+        })
         .unwrap();
         assert!(errors.into_inner().unwrap().is_empty());
     }
 
     #[test]
-    fn write_loop_flags_system_permission_denied_after_timeout() {
+    fn write_loop_does_not_flag_a_system_track_without_callbacks() {
+        // An allowed tap also stays silent until something plays (seen on macOS 2026-10-03),
+        // so a missing callback is not evidence of a denied permission.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.wav");
         let sink = WavSink::create(&path, 16_000).unwrap();
@@ -762,52 +743,14 @@ mod tests {
         let errors = std::sync::Mutex::new(Vec::new());
         thread::scope(|scope| {
             let handle = scope.spawn(|| {
-                write_loop(
-                    rx,
-                    sink,
-                    1,
-                    Track::System,
-                    Duration::from_millis(100),
-                    &|_| {},
-                    &|e| errors.lock().unwrap().push(e),
-                )
+                write_loop(rx, sink, 1, Track::System, &|_| {}, &|e| {
+                    errors.lock().unwrap().push(e)
+                })
             });
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while errors.lock().unwrap().is_empty() {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for the permission error"
-                );
-                thread::sleep(Duration::from_millis(10));
-            }
-            drop(tx); // the loop keeps draining normally once the check has fired
+            thread::sleep(Duration::from_millis(300));
+            drop(tx);
             handle.join().unwrap().unwrap();
         });
-        assert_eq!(
-            errors.into_inner().unwrap(),
-            vec![SYSTEM_PERMISSION_DENIED.to_string()]
-        );
-    }
-
-    #[test]
-    fn write_loop_system_audio_arriving_promptly_has_no_permission_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a.wav");
-        let sink = WavSink::create(&path, 16_000).unwrap();
-        let (tx, rx) = mpsc::channel();
-        tx.send(Msg::Audio(vec![0.0f32; 1_600])).unwrap(); // silence is fine; an allowed tap still calls back
-        drop(tx);
-        let errors = std::sync::Mutex::new(Vec::new());
-        write_loop(
-            rx,
-            sink,
-            1,
-            Track::System,
-            Duration::from_millis(100),
-            &|_| {},
-            &|e| errors.lock().unwrap().push(e),
-        )
-        .unwrap();
         assert!(errors.into_inner().unwrap().is_empty());
     }
 }

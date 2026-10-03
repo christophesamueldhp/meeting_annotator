@@ -12,6 +12,8 @@ use annotator_core::transcript::Transcript;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::recorder::has_sound;
+
 const META: &str = "meta.json";
 const TRANSCRIPT: &str = "transcript.json";
 /// File name of the system-audio track of an online meeting.
@@ -257,7 +259,7 @@ impl Library {
                     let repaired = repair_wav(&self.audio_path(&meta));
                     let system_ok = self
                         .system_audio_path(&meta)
-                        .map(|p| repair_wav(&p).is_ok_and(|d| d > 0.0));
+                        .map(|p| repair_wav(&p).is_ok_and(|d| d > 0.0) && has_sound(&p));
                     self.update(&meta.id, |m| {
                         // A broken or empty system track loses only the remote side; keep the microphone.
                         if system_ok == Some(false) {
@@ -727,6 +729,22 @@ pub(crate) mod tests {
         let good = online("G");
         let broken = online("B");
         let empty = online("E");
+        let silent = online("S");
+        let write_wav = |path: &Path, sample: i16| {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::create(path, spec).unwrap();
+            for _ in 0..1_600 {
+                w.write_sample(sample).unwrap();
+            }
+            w.finalize().unwrap();
+        };
+        write_wav(&lib.system_audio_path(&good).unwrap(), 100);
+        write_wav(&lib.system_audio_path(&silent).unwrap(), 0);
         assert_eq!(
             lib.system_audio_path(&good),
             Some(lib.root().join(&good.id).join("system.wav"))
@@ -756,6 +774,10 @@ pub(crate) mod tests {
         let empty = lib.load(&empty.id).unwrap();
         assert_eq!(empty.status, Status::Recovered);
         assert_eq!(empty.system_audio_file, None);
-        assert_eq!(repaired.into_inner().unwrap().len(), 6);
+        // So is one holding only exact zeros (capture switched off in System Settings).
+        let silent = lib.load(&silent.id).unwrap();
+        assert_eq!(silent.status, Status::Recovered);
+        assert_eq!(silent.system_audio_file, None);
+        assert_eq!(repaired.into_inner().unwrap().len(), 8);
     }
 }

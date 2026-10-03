@@ -17,7 +17,7 @@ use crate::export::{self, Format};
 use crate::jobs::Jobs;
 use crate::library::{self, Library, Meta, Source, Speaker, Status};
 use crate::live::{self, LiveMsg};
-use crate::recorder::{Recorder, Track};
+use crate::recorder::{self, Recorder, Track};
 use crate::setup::{self, MissingModel};
 
 pub const MEETING_UPDATED: &str = "meeting-updated";
@@ -53,8 +53,12 @@ impl Session {
     /// Stops both tracks. Returns the microphone duration and whether the system
     /// track, if any, was saved.
     fn stop(self) -> (anyhow::Result<f64>, bool) {
-        let system_kept = self.system.is_none_or(|r| r.stop().is_ok_and(|d| d > 0.0));
-        (self.mic.stop(), system_kept)
+        let system = self.system.map(|r| (r.path().to_path_buf(), r.stop()));
+        let mic = self.mic.stop();
+        // Scanned only after both tracks stopped: a silent track is read to the end.
+        let system_kept =
+            system.is_none_or(|(path, d)| d.is_ok_and(|d| d > 0.0) && recorder::has_sound(&path));
+        (mic, system_kept)
     }
 }
 

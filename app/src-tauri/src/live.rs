@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use annotator_core::asr::AsrOptions;
-use annotator_core::asr::openrouter::{ALLOWED_MODELS, OpenRouterEngine};
+use annotator_core::asr::openrouter::{LIVE_MODEL, OpenRouterEngine};
 use annotator_core::live::LiveSession;
 use annotator_core::vad::SileroStream;
 use serde::Serialize;
@@ -75,7 +75,7 @@ pub fn spawn(
     thread::spawn(move || {
         // The final pass's retry backoff would delay "Live draft unavailable" and recovery
         // far too long for a live draft; fail and retry immediately instead.
-        let engines = OpenRouterEngine::new(ALLOWED_MODELS[0], &api_key)
+        let engines = OpenRouterEngine::new(LIVE_MODEL, &api_key)
             .map(|e| e.with_backoff(Duration::ZERO))
             .and_then(|asr| {
                 Ok((

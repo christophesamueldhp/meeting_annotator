@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use annotator_core::asr::openrouter::{ALLOWED_MODELS, OpenRouterEngine};
+use annotator_core::aec::EchoCancel;
+use annotator_core::asr::openrouter::{FINAL_MODEL, OpenRouterEngine};
 use annotator_core::asr::whisper::{WhisperEngine, silence_native_logs};
 use annotator_core::asr::{AsrEngine, AsrOptions, Lang};
 use annotator_core::audio;
@@ -35,6 +36,13 @@ enum EngineKind {
     Openrouter,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum EchoArg {
+    Off,
+    Aec,
+    Full,
+}
+
 #[derive(Args)]
 struct AsrArgs {
     /// Speech-recognition engine
@@ -46,7 +54,7 @@ struct AsrArgs {
     /// Spoken language: id, en or auto
     #[arg(long, default_value = "id")]
     lang: String,
-    /// File with one name/term per line to bias recognition
+    /// File with one name/term per line to bias recognition (not used by OpenRouter Whisper models)
     #[arg(long)]
     glossary: Option<PathBuf>,
     /// Parallel requests (OpenRouter engine only)
@@ -67,6 +75,9 @@ enum Command {
         /// (--system), this counts remote speakers only; the mic owner ("Saya") is excluded.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         speakers: Option<u64>,
+        /// Echo cancellation of the microphone track (only with --system) [default: full]
+        #[arg(long, value_enum)]
+        echo_cancel: Option<EchoArg>,
         #[command(flatten)]
         asr: AsrArgs,
         /// Output directory
@@ -141,6 +152,7 @@ fn main() -> Result<()> {
             audio,
             system,
             speakers,
+            echo_cancel,
             asr,
             out,
         } => transcribe(
@@ -148,6 +160,7 @@ fn main() -> Result<()> {
             &audio,
             system,
             speakers.map(|n| n as usize),
+            echo_cancel,
             &asr,
             &out,
         ),
@@ -191,7 +204,7 @@ fn asr_engine(store: &ModelStore, args: &AsrArgs, default_local: &str) -> Result
             )?)
         }
         EngineKind::Openrouter => {
-            let model = args.model.as_deref().unwrap_or(ALLOWED_MODELS[0]);
+            let model = args.model.as_deref().unwrap_or(FINAL_MODEL);
             let key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
             EngineHandle::Openrouter(OpenRouterEngine::new(model, &key)?)
         }
@@ -203,6 +216,7 @@ fn transcribe(
     audio_path: &Path,
     system: Option<PathBuf>,
     speakers: Option<usize>,
+    echo: Option<EchoArg>,
     args: &AsrArgs,
     out: &Path,
 ) -> Result<()> {
@@ -214,6 +228,12 @@ fn transcribe(
             EngineKind::Openrouter => args.concurrency,
         },
         clips: ClipConfig::default(),
+        echo: match echo {
+            Some(EchoArg::Off) => EchoCancel::Off,
+            Some(EchoArg::Aec) => EchoCancel::Aec,
+            Some(EchoArg::Full) => EchoCancel::Full,
+            None => Options::default().echo,
+        },
     };
     let engine = asr_engine(store, args, config::default_final_model())?;
     let diarizer = SherpaDiarizer::new(

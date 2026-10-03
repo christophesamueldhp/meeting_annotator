@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use annotator_core::asr::AsrEngine;
-use annotator_core::asr::openrouter::{ALLOWED_MODELS, OpenRouterEngine};
+use annotator_core::asr::openrouter::{FINAL_MODEL, OpenRouterEngine};
 use annotator_core::asr::whisper::WhisperEngine;
 use annotator_core::config;
 use annotator_core::diarize::SherpaDiarizer;
@@ -117,10 +117,7 @@ pub fn load_engines(store: &ModelStore, asr: &Asr) -> Result<LoadedEngines> {
     let threads = config::default_threads();
     // Concurrency matches the CLI defaults; local Whisper serializes anyway.
     let (engine, concurrency): (Box<dyn AsrEngine>, usize) = match asr {
-        Asr::OpenRouter { api_key } => (
-            Box::new(OpenRouterEngine::new(ALLOWED_MODELS[0], api_key)?),
-            4,
-        ),
+        Asr::OpenRouter { api_key } => (Box::new(OpenRouterEngine::new(FINAL_MODEL, api_key)?), 4),
         Asr::Local => {
             let key = config::default_final_model();
             (
