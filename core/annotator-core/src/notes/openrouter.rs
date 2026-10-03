@@ -8,15 +8,11 @@ use super::LlmEngine;
 use crate::openrouter::Client;
 use crate::{Error, Result};
 
-/// Open-weight chat models allowed for notes (checked 2026-10-03). The comparison in spec §6
-/// picks the default; changing this list is a code change.
-pub const NOTES_MODELS: &[&str] = &[
-    "qwen/qwen3-235b-a22b-2507",
-    "deepseek/deepseek-v3.2",
-    "google/gemma-4-31b-it",
-    "openai/gpt-oss-120b",
-];
-pub const NOTES_MODEL: &str = "qwen/qwen3-235b-a22b-2507";
+/// Open-weight chat models allowed for notes (checked 2026-10-03): the two with the highest
+/// Artificial Analysis Intelligence Index of the compared four (spec §8). Changing this list is a
+/// code change.
+pub const NOTES_MODELS: &[&str] = &["deepseek/deepseek-v3.2", "google/gemma-4-31b-it"];
+pub const NOTES_MODEL: &str = "deepseek/deepseek-v3.2";
 /// One call writes a whole meeting's notes, which takes far longer than a speech clip.
 const TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -107,7 +103,7 @@ mod tests {
             when.method(POST)
                 .path("/chat/completions")
                 .header("authorization", "Bearer test-key")
-                .json_body_includes(r#"{"model":"qwen/qwen3-235b-a22b-2507","temperature":0.2}"#)
+                .json_body_includes(r#"{"model":"deepseek/deepseek-v3.2","temperature":0.2}"#)
                 .json_body_includes(r#"{"messages":[{"role":"system","content":"SYS"},{"role":"user","content":"USER"}]}"#);
             then.status(200).json_body(json!({
                 "choices": [{"message": {"role": "assistant", "content": "{\"summary\": \"x\"}"}}],
@@ -120,7 +116,7 @@ mod tests {
             .with_backoff(Duration::ZERO);
         assert_eq!(llm.complete("SYS", "USER").unwrap(), "{\"summary\": \"x\"}");
         assert_eq!(llm.tokens(), (100, 20));
-        assert_eq!(llm.name(), "openrouter:qwen/qwen3-235b-a22b-2507");
+        assert_eq!(llm.name(), "openrouter:deepseek/deepseek-v3.2");
         m.assert();
     }
 }

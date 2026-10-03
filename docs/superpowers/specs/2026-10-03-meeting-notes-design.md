@@ -159,4 +159,25 @@ pub fn generate(lines: &[Line], lang: NotesLang, llm: &dyn LlmEngine) -> Result<
 
 ## 8. As built
 
-To be filled in after implementation: comparison numbers, the chosen model, and deviations from this design.
+**Model comparison (2026-10-03).** `meeting_eval.notes` ran each candidate once per transcript and language. Every run returned valid notes, with no invented owners. Recall is found/expected; cost is per run, from OpenRouter's list prices.
+
+| transcript | lang | model | decisions | action items | s | $ |
+|---|---|---|---|---|---|---|
+| sales-weekly | id | qwen3-235b-a22b-2507 | 3/3 | 4/4 | 37.9 | 0.0012 |
+| sales-weekly | id | deepseek-v3.2 | 3/3 | 3/4 | 60.8 | 0.0022 |
+| sales-weekly | id | gemma-4-31b-it | 3/3 | 4/4 | 6.9 | 0.0009 |
+| sales-weekly | id | gpt-oss-120b | 3/3 | 3/4 | 49.8 | 0.0007 |
+| standup | id | qwen3-235b-a22b-2507 | 2/2 | 3/3 | 29.5 | 0.0005 |
+| standup | id | deepseek-v3.2 | 2/2 | 2/3 | 23.3 | 0.0011 |
+| standup | id | gemma-4-31b-it | 2/2 | 3/3 | 21.7 | 0.0005 |
+| standup | id | gpt-oss-120b | 2/2 | 3/3 | 10.5 | 0.0004 |
+| standup | en | qwen3-235b-a22b-2507 | 2/2 | 3/3 | 16.4 | 0.0006 |
+| standup | en | deepseek-v3.2 | 2/2 | 2/3 | 14.7 | 0.0010 |
+| standup | en | gemma-4-31b-it | 2/2 | 3/3 | 8.5 | 0.0005 |
+| standup | en | gpt-oss-120b | 2/2 | 3/3 | 10.4 | 0.0004 |
+| messy | id | qwen3-235b-a22b-2507 | 2/2 | 3/3 | 49.8 | 0.0011 |
+| messy | id | deepseek-v3.2 | 2/2 | 3/3 | 38.4 | 0.0024 |
+| messy | id | gemma-4-31b-it | 2/2 | 3/3 | 9.4 | 0.0010 |
+| messy | id | gpt-oss-120b | 2/2 | 3/3 | 6.8 | 0.0007 |
+
+**Choice (user decision 2026-10-03).** The blind page was published, but the user chose by benchmark instead of by reading: "take the one with the best intelligence benchmark". On the Artificial Analysis Intelligence Index v4.3.2 (checked 2026-10-03): DeepSeek V3.2 (reasoning) 21, Gemma 4 31B (reasoning) 15, gpt-oss-120b (high) 12, Qwen3 235B A22B 2507 (instruct) 12. `NOTES_MODEL` is `deepseek/deepseek-v3.2`; `NOTES_MODELS` holds it and the runner-up `google/gemma-4-31b-it`. Two caveats: the index score is for DeepSeek's reasoning mode, while the notes request doesn't enable reasoning; and in this comparison DeepSeek missed one action item in two of the four runs and was the slowest and most expensive (still under $0.003 per meeting).
