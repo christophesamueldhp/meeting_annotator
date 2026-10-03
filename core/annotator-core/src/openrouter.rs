@@ -153,7 +153,11 @@ impl Client {
                     prompt_tokens,
                     completion_tokens,
                 })
-                .ok_or_else(|| Error::OpenRouter(format!("response without text: {v}")));
+                .ok_or_else(|| {
+                    // Only the start of the body: a toast must not carry a whole response.
+                    let body: String = v.to_string().chars().take(200).collect();
+                    Error::OpenRouter(format!("response without text: {body}"))
+                });
         }
         let v = parsed.unwrap_or(Value::Null);
         let message = format!(

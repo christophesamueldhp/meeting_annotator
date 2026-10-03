@@ -181,3 +181,11 @@ pub fn generate(lines: &[Line], lang: NotesLang, llm: &dyn LlmEngine) -> Result<
 | messy | id | gpt-oss-120b | 2/2 | 3/3 | 6.8 | 0.0007 |
 
 **Choice (user decision 2026-10-03).** The blind page was published, but the user chose by benchmark instead of by reading: "take the one with the best intelligence benchmark". On the Artificial Analysis Intelligence Index v4.3.2 (checked 2026-10-03): DeepSeek V3.2 (reasoning) 21, Gemma 4 31B (reasoning) 15, gpt-oss-120b (high) 12, Qwen3 235B A22B 2507 (instruct) 12. `NOTES_MODEL` is `deepseek/deepseek-v3.2`; `NOTES_MODELS` holds it and the runner-up `google/gemma-4-31b-it`. Two caveats: the index score is for DeepSeek's reasoning mode, while the notes request doesn't enable reasoning; and in this comparison DeepSeek missed one action item in two of the four runs and was the slowest and most expensive (still under $0.003 per meeting).
+
+**Deviations from §4 and §5 (as built):**
+- No `Line` type: `notes::generate` takes transcript segments whose `speaker` already holds the display name (the app passes `library::named`, the CLI the file as is).
+- `generate_notes` runs the blocking OpenRouter client on a blocking thread (`spawn_blocking`). On an async worker it panics in debug builds, which left the button stuck on "Generating notes…" (found in the final review). The busy marker is released by a drop guard, however the call ends.
+- Error wording: a second unreadable reply shows "The model returned notes in an unexpected format. Try again." (the parser detail goes to stderr); empty and too-long transcripts show a capitalised sentence without the `notes:` prefix; network and HTTP errors keep the OpenRouter message, with any echoed response body cut to 200 characters. Without an API key the app says "Notes need an OpenRouter API key (OPENROUTER_API_KEY)." (transcription has no such error to match: it falls back to the local engine).
+- An unreadable `notes.json` is ignored (logged to stderr), so it cannot hide the transcript or block export.
+- The notes are hidden while (re)generating, so edits cannot be made and then silently overwritten.
+- `eval/meeting_eval/notes.py` still lists the four candidates; re-running the comparison above needs them back on `NOTES_MODELS`.

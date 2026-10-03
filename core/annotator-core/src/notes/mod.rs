@@ -96,11 +96,7 @@ pub fn generate(segments: &[Segment], lang: NotesLang, llm: &dyn LlmEngine) -> R
             let again = format!(
                 "{user}\n\nYour previous reply could not be read as JSON ({e}). Reply with the JSON object only."
             );
-            parse_reply(&llm.complete(&system, &again)?).map_err(|e| {
-                Error::Notes(format!(
-                    "the model returned notes in an unexpected format: {e}"
-                ))
-            })?
+            parse_reply(&llm.complete(&system, &again)?).map_err(Error::NotesFormat)?
         }
     };
     Ok(Notes {

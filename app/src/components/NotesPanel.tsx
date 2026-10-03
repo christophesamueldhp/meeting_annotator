@@ -56,7 +56,7 @@ export function NotesPanel({ id, stored, onError, onChange }: Props) {
           </button>
         </div>
       </div>
-      {stored && <NotesBody notes={stored.notes} onSave={save} />}
+      {stored && !busy && <NotesBody notes={stored.notes} onSave={save} />}
       {confirming && (
         <Confirm
           title={S.confirmRegenerateTitle}

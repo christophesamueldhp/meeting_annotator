@@ -111,13 +111,22 @@ fn detail(lib: &Library, id: &str) -> anyhow::Result<MeetingDetail> {
         .map(|t| library::speakers(&meta, t))
         .unwrap_or_default();
     let audio_path = lib.playback_path(&meta).to_string_lossy().into_owned();
-    let notes = lib.load_notes(id)?;
+    let notes = readable_notes(lib, id);
     Ok(MeetingDetail {
         meta,
         transcript,
         speakers,
         audio_path,
         notes,
+    })
+}
+
+/// The meeting's notes, or none when `notes.json` can't be read: a broken notes file must not hide
+/// the transcript or block export.
+fn readable_notes(lib: &Library, id: &str) -> Option<StoredNotes> {
+    lib.load_notes(id).unwrap_or_else(|e| {
+        eprintln!("ignoring unreadable notes of meeting {id}: {e:#}");
+        None
     })
 }
 
@@ -506,7 +515,7 @@ pub fn export_meeting(
         .load_transcript(&id)
         .map_err(err)?
         .ok_or("This meeting has no transcript yet.")?;
-    let notes = state.library.load_notes(&id).map_err(err)?;
+    let notes = readable_notes(&state.library, &id);
     export::export(
         &meta,
         &transcript,
@@ -542,19 +551,59 @@ fn make_notes(
     Ok(stored)
 }
 
-#[tauri::command(async)]
-pub fn generate_notes(state: State<'_, AppState>, id: String, lang: NotesLang) -> Res<StoredNotes> {
+/// Notes errors as the user should read them (spec §5); other errors keep their detail.
+fn notes_error(e: anyhow::Error) -> String {
+    match e.downcast_ref::<annotator_core::Error>() {
+        Some(annotator_core::Error::NotesFormat(detail)) => {
+            eprintln!("notes: unreadable model reply: {detail}");
+            "The model returned notes in an unexpected format. Try again.".into()
+        }
+        Some(annotator_core::Error::Notes(message)) => {
+            let mut chars = message.chars();
+            let first = chars.next().map(|c| c.to_uppercase().collect::<String>());
+            format!("{}{}.", first.unwrap_or_default(), chars.as_str())
+        }
+        _ => err(e),
+    }
+}
+
+/// Frees a meeting's `notes_busy` entry however `generate_notes` ends.
+struct NotesBusy<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    id: String,
+}
+
+impl Drop for NotesBusy<'_> {
+    fn drop(&mut self) {
+        self.set.lock().unwrap().remove(&self.id);
+    }
+}
+
+#[tauri::command]
+pub async fn generate_notes(
+    state: State<'_, AppState>,
+    id: String,
+    lang: NotesLang,
+) -> Res<StoredNotes> {
     let setup::Asr::OpenRouter { api_key } = &state.asr else {
         return Err("Notes need an OpenRouter API key (OPENROUTER_API_KEY).".into());
     };
     if !state.notes_busy.lock().unwrap().insert(id.clone()) {
         return Err("Notes for this meeting are already being generated.".into());
     }
-    let result = OpenRouterLlm::new(NOTES_MODEL, api_key)
-        .map_err(anyhow::Error::from)
-        .and_then(|llm| make_notes(&state.library, &id, lang, &llm, NOTES_MODEL));
-    state.notes_busy.lock().unwrap().remove(&id);
-    result.map_err(err)
+    let _busy = NotesBusy {
+        set: &state.notes_busy,
+        id: id.clone(),
+    };
+    let (api_key, library) = (api_key.clone(), state.library.clone());
+    // The OpenRouter client is blocking; on an async worker it panics in debug builds.
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<StoredNotes> {
+        let llm = OpenRouterLlm::new(NOTES_MODEL, &api_key)?;
+        make_notes(&library, &id, lang, &llm, NOTES_MODEL)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(notes_error)
 }
 
 #[tauri::command]
@@ -656,6 +705,23 @@ mod tests {
         assert_eq!(stored.model, "some/model");
         assert!(!stored.edited);
         assert_eq!(lib.load_notes(&m.id).unwrap(), Some(stored));
+    }
+
+    #[test]
+    fn notes_errors_read_as_sentences() {
+        use annotator_core::Error;
+        assert_eq!(
+            notes_error(Error::NotesFormat("missing field `summary`".into()).into()),
+            "The model returned notes in an unexpected format. Try again."
+        );
+        assert_eq!(
+            notes_error(Error::Notes("the transcript is empty".into()).into()),
+            "The transcript is empty."
+        );
+        assert_eq!(
+            notes_error(Error::OpenRouter("HTTP 401".into()).into()),
+            "openrouter: HTTP 401"
+        );
     }
 
     #[test]
