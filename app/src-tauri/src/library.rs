@@ -16,6 +16,7 @@ use crate::recorder::has_sound;
 
 const META: &str = "meta.json";
 const TRANSCRIPT: &str = "transcript.json";
+const NOTES: &str = "notes.json";
 /// File name of the system-audio track of an online meeting.
 pub const SYSTEM_AUDIO: &str = "system.wav";
 /// File name of the mixed mic+system track played back for online meetings.
@@ -63,6 +64,15 @@ pub struct Meta {
 pub struct Speaker {
     pub label: String,
     pub name: String,
+}
+
+/// Notes of a meeting with how they were made; `edited` once the user changed them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredNotes {
+    pub notes: annotator_core::notes::Notes,
+    pub model: String,
+    pub created_at: u64,
+    pub edited: bool,
 }
 
 #[derive(Clone)]
@@ -228,6 +238,39 @@ impl Library {
 
     fn save_transcript_locked(&self, id: &str, t: &Transcript) -> Result<()> {
         write_atomic(&self.dir(id)?.join(TRANSCRIPT), t.to_json().as_bytes())
+    }
+
+    pub fn load_notes(&self, id: &str) -> Result<Option<StoredNotes>> {
+        let path = self.dir(id)?.join(NOTES);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        Ok(Some(
+            serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?,
+        ))
+    }
+
+    pub fn save_notes(&self, id: &str, notes: &StoredNotes) -> Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        self.save_notes_locked(id, notes)
+    }
+
+    fn save_notes_locked(&self, id: &str, notes: &StoredNotes) -> Result<()> {
+        let json = serde_json::to_string_pretty(notes)?;
+        write_atomic(&self.dir(id)?.join(NOTES), json.as_bytes())
+    }
+
+    /// Replaces the notes' content with the user's edit and marks them edited.
+    pub fn edit_notes(&self, id: &str, notes: annotator_core::notes::Notes) -> Result<StoredNotes> {
+        let _guard = self.lock.lock().unwrap();
+        let mut stored = self
+            .load_notes(id)?
+            .context("this meeting has no notes yet")?;
+        stored.notes = notes;
+        stored.edited = true;
+        self.save_notes_locked(id, &stored)?;
+        Ok(stored)
     }
 
     /// Removes the meeting folder with its audio and all derived data.
@@ -488,6 +531,55 @@ pub(crate) mod tests {
         let t = transcript(&["spk0", "spk1"]);
         lib.save_transcript(&m.id, &t).unwrap();
         assert_eq!(lib.load_transcript(&m.id).unwrap(), Some(t));
+    }
+
+    fn sample_notes() -> annotator_core::notes::Notes {
+        use annotator_core::notes::{ActionItem, Notes, NotesLang};
+        Notes {
+            lang: NotesLang::Id,
+            summary: "Ringkas.".into(),
+            decisions: vec!["Mulai November".into()],
+            action_items: vec![ActionItem {
+                task: "Kirim deck".into(),
+                owner: Some("Budi".into()),
+                due: None,
+            }],
+            topics: vec![],
+        }
+    }
+
+    #[test]
+    fn notes_are_saved_loaded_and_edited() {
+        let (_dir, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        assert_eq!(lib.load_notes(&m.id).unwrap(), None);
+        let stored = StoredNotes {
+            notes: sample_notes(),
+            model: "m".into(),
+            created_at: 7,
+            edited: false,
+        };
+        lib.save_notes(&m.id, &stored).unwrap();
+        assert_eq!(lib.load_notes(&m.id).unwrap(), Some(stored.clone()));
+
+        let mut changed = sample_notes();
+        changed.summary = "Baru.".into();
+        let edited = lib.edit_notes(&m.id, changed.clone()).unwrap();
+        assert!(edited.edited);
+        assert_eq!(edited.notes, changed);
+        assert_eq!(edited.model, "m");
+        assert_eq!(lib.load_notes(&m.id).unwrap(), Some(edited));
+    }
+
+    #[test]
+    fn editing_missing_notes_fails() {
+        let (_dir, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        assert!(lib.edit_notes(&m.id, sample_notes()).is_err());
     }
 
     #[test]
