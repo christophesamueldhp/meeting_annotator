@@ -81,7 +81,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, [contenteditabl
 .meter > div { height: 100%; background: var(--ok); transition: width 0.1s; }
 .notice { background: var(--sunken); border-radius: 6px; padding: 6px 12px; color: var(--muted); }
 .speakers-select { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); }
-.segmented { display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.segmented { flex: none; display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
 .segmented button { flex: 1; border: 0; border-radius: 0; background: var(--surface); }
 .segmented button.on { background: var(--select); font-weight: 600; }
 .meter-row { display: grid; justify-items: center; gap: 4px; }
