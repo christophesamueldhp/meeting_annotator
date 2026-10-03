@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { currentIndex, lanes, meetingLength, ownerIndex, speakerColor, stripRuns, ticks } from "./timeline.ts";
+import { currentIndex, lanes, meetingLength, ownerIndex, speakerColor, speakerInk, stripRuns, ticks } from "./timeline.ts";
 
 const segs = [
   { speaker: "a", start: 0, end: 10 },
@@ -71,4 +71,9 @@ test("strip run widths come from whole bucket counts", () => {
     { index: 0, width: 50 },
     { index: 1, width: 50 },
   ]);
+});
+
+test("each speaker colour has its own text colour", () => {
+  assert.equal(speakerInk(1), "var(--on-spk-1)");
+  assert.equal(speakerInk(9), "var(--on-spk-1)");
 });

@@ -72,6 +72,8 @@ export interface MeetingDetail {
   speakers: Speaker[];
   audio_path: string;
   notes: StoredNotes | null;
+  /** Notes are being generated, possibly by a request made before the meeting was reopened. */
+  notes_busy: boolean;
 }
 
 export interface MissingModel {
@@ -172,4 +174,6 @@ export const events = {
     listen<DownloadProgress>("setup-progress", (e) => cb(e.payload)),
   setupDone: (cb: Handler<null>) => listen<null>("setup-done", (e) => cb(e.payload)),
   setupError: (cb: Handler<string>) => listen<string>("setup-error", (e) => cb(e.payload)),
+  /** Payload: the meeting id, once its notes generation has ended (saved or failed). */
+  notesDone: (cb: Handler<string>) => listen<string>("notes-done", (e) => cb(e.payload)),
 };

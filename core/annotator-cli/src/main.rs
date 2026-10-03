@@ -143,11 +143,18 @@ impl EngineHandle {
     fn report_usage(&self) {
         if let EngineHandle::Openrouter(e) = self {
             let usage = e.usage();
+            // Whisper is billed by audio length and reports no tokens; "0 tokens" read like a bug.
+            let tokens = if usage.prompt_tokens + usage.completion_tokens > 0 {
+                format!(
+                    ", {} prompt + {} completion tokens",
+                    usage.prompt_tokens, usage.completion_tokens
+                )
+            } else {
+                String::new()
+            };
             eprintln!(
-                "OpenRouter usage: {:.0} s audio sent, {} prompt + {} completion tokens ({})",
+                "OpenRouter usage: {:.0} s audio sent{tokens} ({})",
                 usage.audio_seconds,
-                usage.prompt_tokens,
-                usage.completion_tokens,
                 self.asr().name()
             );
         }

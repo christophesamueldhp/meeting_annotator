@@ -25,7 +25,15 @@
   --record-mark: #d1343c;
   --record-text: #b42a31;
   --focus: #3657d6;
-  --on-speaker: #ffffff;
+  /* Text on each speaker colour: dark on the three lighter hues, white on the rest. */
+  --on-spk-0: #ffffff;
+  --on-spk-1: #15171c;
+  --on-spk-2: #ffffff;
+  --on-spk-3: #ffffff;
+  --on-spk-4: #ffffff;
+  --on-spk-5: #15171c;
+  --on-spk-6: #15171c;
+  --on-spk-7: #ffffff;
   --float: 0 8px 24px rgb(0 0 0 / 0.12);
   --spk-0: #3657d6;
   --spk-1: #d9731a;
@@ -57,7 +65,14 @@
     --record-mark: #f0565c;
     --record-text: #f47a7f;
     --focus: #8fa6ff;
-    --on-speaker: #121418;
+    --on-spk-0: #121418;
+    --on-spk-1: #121418;
+    --on-spk-2: #121418;
+    --on-spk-3: #121418;
+    --on-spk-4: #121418;
+    --on-spk-5: #121418;
+    --on-spk-6: #121418;
+    --on-spk-7: #121418;
     --float: 0 8px 24px rgb(0 0 0 / 0.4);
     --spk-0: #7d95ff;
     --spk-1: #f2994a;
@@ -184,7 +199,7 @@ select { height: 32px; border: 1px solid var(--line); border-radius: 8px; paddin
 .notes-topic { display: flex; flex-direction: column; gap: 2px; }
 .topic-title { font-size: 15px; font-weight: 700; color: var(--ink); }
 .action-item { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 10px; align-items: start; }
-.avatar { width: 24px; height: 24px; border-radius: 999px; display: grid; place-items: center; font-size: 11px; font-weight: 800; color: var(--on-speaker); }
+.avatar { width: 24px; height: 24px; border-radius: 999px; display: grid; place-items: center; font-size: 11px; font-weight: 800; }
 .avatar.unknown { background: var(--trough); color: var(--muted); }
 .action-body { display: flex; flex-direction: column; line-height: 1.45; }
 .action-meta { font-size: 13px; color: var(--muted); }

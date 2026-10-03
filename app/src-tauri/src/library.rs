@@ -445,7 +445,10 @@ pub fn speaker_strip(t: &Transcript, buckets: usize) -> Vec<Option<u8>> {
             for seg in &t.segments {
                 let overlap = seg.end.min(hi) - seg.start.max(lo);
                 if overlap > 0.0 {
-                    let i = order.iter().position(|s| *s == seg.speaker).expect("listed above");
+                    let i = order
+                        .iter()
+                        .position(|s| *s == seg.speaker)
+                        .expect("listed above");
                     talk[i] += overlap;
                 }
             }
@@ -519,7 +522,17 @@ pub(crate) mod tests {
         assert_eq!(speaker_strip(&t, 3), vec![Some(0), None, None]);
         assert_eq!(
             speaker_strip(&t, 9),
-            vec![Some(0), Some(1), Some(0), None, None, None, None, None, None]
+            vec![
+                Some(0),
+                Some(1),
+                Some(0),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            ]
         );
     }
 

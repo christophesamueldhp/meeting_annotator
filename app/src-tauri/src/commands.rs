@@ -33,6 +33,8 @@ pub const LIVE_DRAFT_ERROR: &str = "live-draft-error";
 pub const SETUP_PROGRESS: &str = "setup-progress";
 pub const SETUP_DONE: &str = "setup-done";
 pub const SETUP_ERROR: &str = "setup-error";
+/// Payload: the meeting id, once notes generation for it has ended (saved or failed).
+pub const NOTES_DONE: &str = "notes-done";
 
 const TITLE: &str = "Meeting Annotator";
 const RECORDING_TITLE: &str = "● Recording · Meeting Annotator";
@@ -93,6 +95,8 @@ pub struct MeetingDetail {
     speakers: Vec<Speaker>,
     audio_path: String,
     notes: Option<StoredNotes>,
+    /// Notes are being generated, possibly by a request made before the pane was reopened.
+    notes_busy: bool,
 }
 
 #[derive(Serialize)]
@@ -103,7 +107,11 @@ pub struct RecordingStarted {
     live: bool,
 }
 
-fn detail(lib: &Library, id: &str) -> anyhow::Result<MeetingDetail> {
+fn detail(
+    lib: &Library,
+    notes_busy: &Mutex<HashSet<String>>,
+    id: &str,
+) -> anyhow::Result<MeetingDetail> {
     let meta = lib.load(id)?;
     let transcript = lib.load_transcript(id)?;
     let speakers = transcript
@@ -118,6 +126,7 @@ fn detail(lib: &Library, id: &str) -> anyhow::Result<MeetingDetail> {
         speakers,
         audio_path,
         notes,
+        notes_busy: notes_busy.lock().unwrap().contains(id),
     })
 }
 
@@ -145,7 +154,10 @@ fn strips(lib: &Library) -> anyhow::Result<HashMap<String, Vec<Option<u8>>>> {
                 out.insert(meta.id, library::speaker_strip(&t, STRIP_BUCKETS));
             }
             Ok(None) => {}
-            Err(e) => eprintln!("ignoring unreadable transcript of meeting {}: {e:#}", meta.id),
+            Err(e) => eprintln!(
+                "ignoring unreadable transcript of meeting {}: {e:#}",
+                meta.id
+            ),
         }
     }
     Ok(out)
@@ -202,7 +214,7 @@ pub fn list_meetings(state: State<AppState>) -> Res<Vec<Meta>> {
 
 #[tauri::command]
 pub fn get_meeting(state: State<AppState>, id: String) -> Res<MeetingDetail> {
-    detail(&state.library, &id).map_err(err)
+    detail(&state.library, &state.notes_busy, &id).map_err(err)
 }
 
 /// `async` so reading every transcript happens off the main thread.
@@ -484,7 +496,7 @@ pub fn rename_speaker(
         .library
         .rename_speaker(&id, &label, &name)
         .map_err(err)?;
-    detail(&state.library, &id).map_err(err)
+    detail(&state.library, &state.notes_busy, &id).map_err(err)
 }
 
 #[tauri::command]
@@ -501,7 +513,7 @@ pub fn move_segment(
             library::move_segment(t, index, label.as_deref(), &meta.speaker_names)
         })
         .map_err(err)?;
-    detail(&state.library, &id).map_err(err)
+    detail(&state.library, &state.notes_busy, &id).map_err(err)
 }
 
 #[tauri::command]
@@ -515,7 +527,7 @@ pub fn edit_segment_text(
         .library
         .edit_transcript(&id, |t| library::set_text(t, index, &text))
         .map_err(err)?;
-    detail(&state.library, &id).map_err(err)
+    detail(&state.library, &state.notes_busy, &id).map_err(err)
 }
 
 #[tauri::command]
@@ -608,6 +620,7 @@ impl Drop for NotesBusy<'_> {
 
 #[tauri::command]
 pub async fn generate_notes(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     lang: NotesLang,
@@ -618,19 +631,21 @@ pub async fn generate_notes(
     if !state.notes_busy.lock().unwrap().insert(id.clone()) {
         return Err("Notes for this meeting are already being generated.".into());
     }
-    let _busy = NotesBusy {
+    let busy = NotesBusy {
         set: &state.notes_busy,
         id: id.clone(),
     };
-    let (api_key, library) = (api_key.clone(), state.library.clone());
+    let (api_key, library, job_id) = (api_key.clone(), state.library.clone(), id.clone());
     // The OpenRouter client is blocking; on an async worker it panics in debug builds.
-    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<StoredNotes> {
+    let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<StoredNotes> {
         let llm = OpenRouterLlm::new(NOTES_MODEL, &api_key)?;
-        make_notes(&library, &id, lang, &llm, NOTES_MODEL)
+        make_notes(&library, &job_id, lang, &llm, NOTES_MODEL)
     })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(notes_error)
+    .await;
+    // Clear the busy mark first, so a pane that reloads on the event no longer sees it.
+    drop(busy);
+    let _ = app.emit(NOTES_DONE, &id);
+    result.map_err(|e| e.to_string())?.map_err(notes_error)
 }
 
 #[tauri::command]
@@ -773,6 +788,19 @@ mod tests {
             notes_error(Error::OpenRouter("HTTP 401".into()).into()),
             "openrouter: HTTP 401"
         );
+    }
+
+    #[test]
+    fn detail_says_whether_notes_are_being_generated() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("meetings"));
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let busy = Mutex::new(HashSet::new());
+        assert!(!detail(&lib, &busy, &m.id).unwrap().notes_busy);
+        busy.lock().unwrap().insert(m.id.clone());
+        assert!(detail(&lib, &busy, &m.id).unwrap().notes_busy);
     }
 
     #[test]

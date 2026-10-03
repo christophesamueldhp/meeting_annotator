@@ -1,7 +1,7 @@
 import { memo, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
-import { api, type ExportFormat, type MeetingDetail, type Meta, type Segment, type Speaker } from "../api";
+import { api, events, type ExportFormat, type MeetingDetail, type Meta, type Segment, type Speaker } from "../api";
 import { formatTimestamp } from "../format";
 import { currentIndex, speakerColor } from "../lib/timeline";
 import { S } from "../strings";
@@ -12,6 +12,7 @@ import { NotesPanel } from "./NotesPanel";
 import { PaneHeader } from "./PaneHeader";
 import { SpeakerLanes } from "./SpeakerLanes";
 import { SpeakersSelect } from "./SpeakersSelect";
+import { useEvent } from "../useEvent";
 
 const EXPORTS: { format: ExportFormat; label: string; ext: string }[] = [
   { format: "markdown", label: S.exportMarkdown, ext: "md" },
@@ -45,6 +46,10 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
   useEffect(() => {
     api.getMeeting(meta.id).then(setDetail).catch(onError);
   }, [meta]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Notes may finish after the user left and came back, when no request of this pane is waiting.
+  useEvent(events.notesDone, (doneId) => {
+    if (doneId === meta.id) api.getMeeting(meta.id).then(setDetail).catch(onError);
+  });
 
   const transcript = detail?.transcript;
   if (!detail || !transcript) return null;
@@ -74,15 +79,20 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
     setCurrent(t);
   }
 
+  // A seek during play() aborts it, which is expected; anything else means the audio can't play.
+  const playFailed = (e: unknown) => {
+    if (!(e instanceof DOMException && e.name === "AbortError")) onError(S.audioUnavailable);
+  };
+
   function play(start: number) {
     seek(start);
-    audio.current?.play().catch(() => {});
+    audio.current?.play().catch(playFailed);
   }
 
   function toggle() {
     const player = audio.current;
     if (!player) return;
-    if (player.paused) player.play().catch(() => {});
+    if (player.paused) player.play().catch(playFailed);
     else player.pause();
   }
 
@@ -168,6 +178,7 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
           id={id}
           stored={detail.notes}
           speakers={detail.speakers}
+          generating={detail.notes_busy}
           onError={onError}
           onChange={(notes) => setDetail((d) => d && { ...d, notes })}
         />
@@ -289,13 +300,28 @@ const SegmentRow = memo(
   (a, b) => a.seg === b.seg && a.index === b.index && a.current === b.current && a.color === b.color && a.speakers === b.speakers,
 );
 
-/** Dropdown on a native <details>; picking an item closes it. */
+/** Dropdown on a native <details>; picking an item, Escape or a click outside closes it. */
 function Menu({ summary, summaryClass, label, children }: { summary: ReactNode; summaryClass: string; label?: string; children: ReactNode }) {
   const ref = useRef<HTMLDetailsElement>(null);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const closeOutside = (e: PointerEvent) => {
+      if (!ref.current?.contains(e.target as Node)) ref.current?.removeAttribute("open");
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    return () => document.removeEventListener("pointerdown", closeOutside);
+  }, [open]);
   return (
     <details
       className="menu"
       ref={ref}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || !ref.current?.open) return;
+        ref.current.removeAttribute("open");
+        ref.current.querySelector("summary")?.focus();
+      }}
       onClick={(e) => {
         if ((e.target as HTMLElement).tagName === "BUTTON") ref.current?.removeAttribute("open");
       }}
