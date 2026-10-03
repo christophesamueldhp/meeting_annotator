@@ -55,6 +55,8 @@ An on-device meeting annotator installed on each employee's laptop: audio → pe
 | 2b | Desktop app: online meetings | System-audio capture (dual track, "Saya"), live draft. |
 | 3 | Notes & release | LLM notes (llama.cpp or OpenAI-compatible endpoint, map-reduce), retention/consent settings, model download, signing/notarization, auto-update. |
 
+Sub-project 3 is split into 3a notes, 3b privacy (consent, retention), 3c release (model download, signing, auto-update) and 3d Windows (build, WASAPI loopback), each with its own spec (decision 2026-10-03; see `2026-10-03-meeting-notes-design.md` §1).
+
 The legacy backend, frontend and tests are removed when sub-project 1/2 replaces them (with user confirmation at that time).
 
 ## 6. Model decisions from sub-project 0 (provisional)
