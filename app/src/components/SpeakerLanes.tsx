@@ -1,4 +1,4 @@
-import { useState, type KeyboardEvent, type MouseEvent } from "react";
+import { useMemo, useState, type KeyboardEvent, type MouseEvent } from "react";
 import type { Segment, Speaker } from "../api";
 import { formatTimestamp } from "../format";
 import { lanes, meetingLength, speakerColor, ticks } from "../lib/timeline";
@@ -23,23 +23,25 @@ interface Props {
 export function SpeakerLanes({ speakers, segments, duration, current, playing, onToggle, onSeek, onRename }: Props) {
   const [editing, setEditing] = useState<string | null>(null);
   const total = meetingLength(segments, duration);
-  const rows = lanes(segments, speakers.map((s) => s.label), total);
+  const rows = useMemo(() => lanes(segments, speakers.map((s) => s.label), total), [segments, speakers, total]);
   const clamp = (t: number) => Math.min(total, Math.max(0, t));
   const position = total > 0 ? (100 * clamp(current)) / total : 0;
 
   function seekToPointer(e: MouseEvent<HTMLDivElement>) {
     const box = e.currentTarget.getBoundingClientRect();
+    if (box.width <= 0) return;
     onSeek(clamp(((e.clientX - box.left) / box.width) * total));
   }
 
   function seekByKey(e: KeyboardEvent<HTMLDivElement>) {
+    if (e.metaKey || e.altKey || e.ctrlKey) return;
     const targets: Record<string, number> = {
       ArrowLeft: current - SEEK_STEP_S,
       ArrowRight: current + SEEK_STEP_S,
       Home: 0,
       End: total,
     };
-    if (!(e.key in targets)) return;
+    if (!Object.hasOwn(targets, e.key)) return;
     e.preventDefault();
     onSeek(clamp(targets[e.key]));
   }
@@ -84,7 +86,7 @@ export function SpeakerLanes({ speakers, segments, duration, current, playing, o
           aria-valuemin={0}
           aria-valuemax={Math.round(total)}
           aria-valuenow={Math.round(clamp(current))}
-          aria-valuetext={S.timeOf(formatTimestamp(current), formatTimestamp(total))}
+          aria-valuetext={S.timeOf(formatTimestamp(clamp(current)), formatTimestamp(total))}
           onClick={seekToPointer}
           onKeyDown={seekByKey}
         >

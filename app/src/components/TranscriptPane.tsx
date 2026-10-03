@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
-import { api, type ExportFormat, type MeetingDetail, type Meta } from "../api";
+import { api, type ExportFormat, type MeetingDetail, type Meta, type Segment, type Speaker } from "../api";
 import { formatTimestamp } from "../format";
 import { currentIndex, speakerColor } from "../lib/timeline";
 import { S } from "../strings";
@@ -39,6 +39,7 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
   const [current, setCurrent] = useState(0);
   const [playing, setPlaying] = useState(false);
   const audio = useRef<HTMLAudioElement>(null);
+  const titleId = useId();
 
   // `meta` changes whenever the backend reports an update, e.g. after "Transcribe again".
   useEffect(() => {
@@ -53,6 +54,18 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
   const playingIndex = current > 0 || playing ? currentIndex(transcript.segments, current) : -1;
 
   const update = (request: Promise<MeetingDetail>) => request.then(setDetail).catch(onError);
+
+  function moveSegment(index: number, speaker: string | null) {
+    api
+      .moveSegment(id, index, speaker)
+      .then((d) => {
+        setDetail(d);
+        onSegmentsChanged();
+      })
+      .catch(onError);
+  }
+
+  const editText = (index: number, text: string) => update(api.editSegmentText(id, index, text));
 
   function seek(t: number) {
     const player = audio.current;
@@ -158,61 +171,21 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
           onError={onError}
           onChange={(notes) => setDetail((d) => d && { ...d, notes })}
         />
-        <section className="transcript" aria-label={S.transcript}>
-          <h2 className="section-title">{S.transcript}</h2>
+        <section className="transcript" aria-labelledby={titleId}>
+          <h2 id={titleId} className="section-title">{S.transcript}</h2>
           <ol className="segments">
             {transcript.segments.map((seg, i) => (
-              <li key={i} className={i === playingIndex ? "segment current" : "segment"}>
-                <button className="timestamp" title={S.playFrom(formatTimestamp(seg.start))} onClick={() => play(seg.start)}>
-                  {formatTimestamp(seg.start)}
-                </button>
-                <div className="segment-body">
-                  <span className="speaker-line">
-                    <span className="dot" style={{ background: colorOf.get(seg.speaker) }} aria-hidden="true" />
-                    <select
-                      className="speaker-select"
-                      aria-label={S.speakerFor(formatTimestamp(seg.start))}
-                      value={seg.speaker}
-                      onChange={(e) =>
-                        update(api.moveSegment(id, i, e.target.value === NEW_SPEAKER ? null : e.target.value)).then(onSegmentsChanged)
-                      }
-                    >
-                      {detail.speakers.map((s) => (
-                        <option key={s.label} value={s.label}>
-                          {s.name}
-                        </option>
-                      ))}
-                      <option value={NEW_SPEAKER}>{S.newSpeaker}</option>
-                    </select>
-                  </span>
-                  <div
-                    key={seg.text}
-                    className="segment-text"
-                    contentEditable="plaintext-only"
-                    suppressContentEditableWarning
-                    spellCheck={false}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        // plaintext-only still inserts a newline on Enter without this.
-                        e.preventDefault();
-                        if (!e.shiftKey) e.currentTarget.blur();
-                      } else if (e.key === "Escape") {
-                        // Safe because the div is keyed on seg.text: this node either never
-                        // needs a further in-place text update (same key), or gets torn down
-                        // entirely on the next real change (different key, full remount).
-                        e.currentTarget.textContent = seg.text;
-                        e.currentTarget.blur();
-                      }
-                    }}
-                    onBlur={(e) => {
-                      const text = (e.currentTarget.textContent ?? "").trim();
-                      if (text !== seg.text) update(api.editSegmentText(id, i, text));
-                    }}
-                  >
-                    {seg.text}
-                  </div>
-                </div>
-              </li>
+              <SegmentRow
+                key={i}
+                seg={seg}
+                index={i}
+                current={i === playingIndex}
+                color={colorOf.get(seg.speaker)}
+                speakers={detail.speakers}
+                onPlay={play}
+                onMove={moveSegment}
+                onEditText={editText}
+              />
             ))}
           </ol>
         </section>
@@ -245,6 +218,76 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
     </div>
   );
 }
+
+interface RowProps {
+  seg: Segment;
+  index: number;
+  current: boolean;
+  color: string | undefined;
+  speakers: Speaker[];
+  onPlay: (start: number) => void;
+  onMove: (index: number, speaker: string | null) => void;
+  onEditText: (index: number, text: string) => void;
+}
+
+// Callbacks are omitted from the comparison: they only use refs, state setters, the meeting id
+// (fixed per mount, as App keys the pane on it) and props whose behaviour never changes.
+const SegmentRow = memo(
+  function SegmentRow({ seg, index, current, color, speakers, onPlay, onMove, onEditText }: RowProps) {
+    return (
+      <li className={current ? "segment current" : "segment"}>
+        <button className="timestamp" title={S.playFrom(formatTimestamp(seg.start))} onClick={() => onPlay(seg.start)}>
+          {formatTimestamp(seg.start)}
+        </button>
+        <div className="segment-body">
+          <span className="speaker-line">
+            <span className="dot" style={{ background: color }} aria-hidden="true" />
+            <select
+              className="speaker-select"
+              aria-label={S.speakerFor(formatTimestamp(seg.start))}
+              value={seg.speaker}
+              onChange={(e) => onMove(index, e.target.value === NEW_SPEAKER ? null : e.target.value)}
+            >
+              {speakers.map((s) => (
+                <option key={s.label} value={s.label}>
+                  {s.name}
+                </option>
+              ))}
+              <option value={NEW_SPEAKER}>{S.newSpeaker}</option>
+            </select>
+          </span>
+          <div
+            key={seg.text}
+            className="segment-text"
+            contentEditable="plaintext-only"
+            suppressContentEditableWarning
+            spellCheck={false}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                // plaintext-only still inserts a newline on Enter without this.
+                e.preventDefault();
+                if (!e.shiftKey) e.currentTarget.blur();
+              } else if (e.key === "Escape") {
+                // Safe because the div is keyed on seg.text: this node either never
+                // needs a further in-place text update (same key), or gets torn down
+                // entirely on the next real change (different key, full remount).
+                e.currentTarget.textContent = seg.text;
+                e.currentTarget.blur();
+              }
+            }}
+            onBlur={(e) => {
+              const text = (e.currentTarget.textContent ?? "").trim();
+              if (text !== seg.text) onEditText(index, text);
+            }}
+          >
+            {seg.text}
+          </div>
+        </div>
+      </li>
+    );
+  },
+  (a, b) => a.seg === b.seg && a.index === b.index && a.current === b.current && a.color === b.color && a.speakers === b.speakers,
+);
 
 /** Dropdown on a native <details>; picking an item closes it. */
 function Menu({ summary, summaryClass, label, children }: { summary: ReactNode; summaryClass: string; label?: string; children: ReactNode }) {

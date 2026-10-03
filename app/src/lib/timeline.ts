@@ -69,11 +69,10 @@ export function ticks(duration: number): number[] {
 
 /** Index of the last segment that started at or before `t`, or -1. Segments are in time order. */
 export function currentIndex(segments: { start: number }[], t: number): number {
-  let found = -1;
-  segments.forEach((s, i) => {
-    if (s.start <= t) found = i;
-  });
-  return found;
+  for (let i = segments.length - 1; i >= 0; i--) {
+    if (segments[i].start <= t) return i;
+  }
+  return -1;
 }
 
 export function stripRuns(strip: Strip): Run[] {
