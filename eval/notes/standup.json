@@ -1,0 +1,477 @@
+{
+  "version": 1,
+  "audio": {
+    "inputs": [
+      "synthetic"
+    ],
+    "duration_s": 599.0
+  },
+  "engine": {
+    "asr": "synthetic",
+    "diarizer": "synthetic"
+  },
+  "segments": [
+    {
+      "speaker": "Kevin",
+      "start": 0.8,
+      "end": 4.6,
+      "text": "Okay, morning team. Can everyone hear me? Ayu, Fajar?"
+    },
+    {
+      "speaker": "Ayu",
+      "start": 7.0,
+      "end": 10.2,
+      "text": "Morning Kevin, yes I can hear you."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 12.6,
+      "end": 15.0,
+      "text": "Pagi, Kev. Loud and clear."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 15.6,
+      "end": 25.7,
+      "text": "Great. Let's keep this quick, we have the usual ten minutes. I'll go through release first, then bugs, then the tooling stuff, and then whatever is blocking you."
+    },
+    {
+      "speaker": "Ayu",
+      "start": 26.4,
+      "end": 28.4,
+      "text": "Sounds good."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 30.5,
+      "end": 39.0,
+      "text": "So, release v2.3. Originally we said this Thursday, right? But I looked at the board yesterday and honestly I don't think we're ready."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 41.0,
+      "end": 47.5,
+      "text": "Yeah, I was going to say the same thing. The payment screen still has two open tickets."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 49.3,
+      "end": 59.4,
+      "text": "Right. And QA told me they need at least two full days for regression after the last merge. If we cut the build tomorrow, they only get one."
+    },
+    {
+      "speaker": "Ayu",
+      "start": 60.5,
+      "end": 68.6,
+      "text": "Hmm, I agree. I'd rather not ship on a Thursday anyway. If something breaks, we have the weekend to deal with it."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 70.4,
+      "end": 81.2,
+      "text": "Exactly. So what if we move it to next Tuesday? That gives QA the full time and we still have the rest of the week to fix whatever comes up."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 82.9,
+      "end": 88.7,
+      "text": "Tuesday works for me. Marketing hasn't announced a date yet, so there's no external pressure."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 90.3,
+      "end": 96.1,
+      "text": "Yeah, I checked with Mira from product this morning and she's fine with it. Ayu?"
+    },
+    {
+      "speaker": "Ayu",
+      "start": 96.9,
+      "end": 99.7,
+      "text": "Tuesday is fine. Better than rushing."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 101.0,
+      "end": 108.5,
+      "text": "Okay, then it's decided. Release v2.3 goes out next Tuesday. I'll update the release calendar and tell QA after this."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 109.8,
+      "end": 112.6,
+      "text": "Should I freeze the branch tonight?"
+    },
+    {
+      "speaker": "Kevin",
+      "start": 114.5,
+      "end": 122.0,
+      "text": "Let's freeze on Friday end of day, so any small fixes can still get in. After that only critical bugs."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 124.5,
+      "end": 126.5,
+      "text": "Oke, noted."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 128.9,
+      "end": 134.7,
+      "text": "Alright. Next one, the login bug on Android. Ayu, you looked at this yesterday, right?"
+    },
+    {
+      "speaker": "Ayu",
+      "start": 136.3,
+      "end": 145.7,
+      "text": "Yes. So, users on Android twelve and thirteen sometimes get logged out right after they open the app. It's not every time, maybe one in ten."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 147.1,
+      "end": 149.6,
+      "text": "Do we have a reproduction?"
+    },
+    {
+      "speaker": "Ayu",
+      "start": 150.6,
+      "end": 162.4,
+      "text": "Kind of. It happens when the app comes back from the background after the token has refreshed. I think there is a race condition between the refresh call and the first API call."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 162.9,
+      "end": 168.7,
+      "text": "Ah, that's probably the interceptor. I remember we changed the retry logic two sprints ago."
+    },
+    {
+      "speaker": "Ayu",
+      "start": 169.2,
+      "end": 180.7,
+      "text": "Yeah, that's my guess too. When the first request fails with a four-oh-one, it triggers a second refresh while the first is still running, and the second one invalidates the first token."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 182.1,
+      "end": 185.6,
+      "text": "That makes sense. How big is the fix?"
+    },
+    {
+      "speaker": "Ayu",
+      "start": 186.7,
+      "end": 194.8,
+      "text": "I think it's small, like a lock around the refresh. Maybe half a day, plus testing on a couple of real devices."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 196.0,
+      "end": 203.8,
+      "text": "Okay. This is a release blocker for me, since login is the first thing people see. Ayu, can you take it?"
+    },
+    {
+      "speaker": "Ayu",
+      "start": 206.1,
+      "end": 211.6,
+      "text": "Sure, I'll fix the login bug on Android. I'll start right after this call."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 213.1,
+      "end": 219.9,
+      "text": "Thanks. Fajar, can you help her test on the Samsung device? You have the one with Android thirteen."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 221.5,
+      "end": 226.0,
+      "text": "Yes, no problem, just ping me when the build is ready."
+    },
+    {
+      "speaker": "Ayu",
+      "start": 226.9,
+      "end": 228.9,
+      "text": "Will do."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 229.4,
+      "end": 233.2,
+      "text": "Good. Next, the API docs. Fajar, where are we?"
+    },
+    {
+      "speaker": "Fajar",
+      "start": 234.4,
+      "end": 247.2,
+      "text": "Eh, so the docs are, to be honest, quite outdated. The endpoints for orders and the new notification settings are not in there at all, and some of the response examples still show the old format."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 247.9,
+      "end": 255.4,
+      "text": "Yeah, I got a message from the partner team last week. They said they were guessing parameters from the code."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 256.9,
+      "end": 264.7,
+      "text": "That's embarrassing. Okay, I can take that. I'll update the API docs this sprint, at least the orders and notification parts."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 267.2,
+      "end": 273.3,
+      "text": "That would be great. Do we generate it from the OpenAPI file or is it manual?"
+    },
+    {
+      "speaker": "Fajar",
+      "start": 275.2,
+      "end": 285.0,
+      "text": "Half and half. The spec file is generated, but the descriptions and examples are written by hand. So I need to go through them one by one."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 285.8,
+      "end": 289.6,
+      "text": "Fine. Ping me if you need someone to review."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 291.9,
+      "end": 296.4,
+      "text": "Okay, I'll ask Ayu too, since she wrote the notification endpoints."
+    },
+    {
+      "speaker": "Ayu",
+      "start": 298.5,
+      "end": 302.3,
+      "text": "Sure, happy to look. Just send me a link."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 304.2,
+      "end": 314.7,
+      "text": "Good. Now the bigger topic today, error tracking. We talked about this last week. We have two candidates, Sentry and Datadog. Did everybody get a chance to try them?"
+    },
+    {
+      "speaker": "Fajar",
+      "start": 317.0,
+      "end": 328.8,
+      "text": "I tried Sentry on the staging app for about three days. Setup took me maybe an hour. The stack traces are really nice, and the mobile support is good, especially for Android crashes."
+    },
+    {
+      "speaker": "Ayu",
+      "start": 330.9,
+      "end": 341.3,
+      "text": "I used Datadog for a day. It is powerful, but honestly it feels like too much for what we need. There's so many dashboards and the pricing is confusing."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 343.4,
+      "end": 357.2,
+      "text": "Yeah, I looked at the pricing too. For our volume, Datadog would be about three times more expensive than Sentry. And we already pay for Datadog logs in the infra team, so it's not like we'd save by bundling."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 358.4,
+      "end": 365.9,
+      "text": "Also, Sentry has release tracking, so we can see directly if a crash comes from v2.3 or the one before."
+    },
+    {
+      "speaker": "Ayu",
+      "start": 368.3,
+      "end": 374.5,
+      "text": "That would actually have helped with the login bug. We would have seen when it started."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 376.9,
+      "end": 380.4,
+      "text": "True. So are we all fine with Sentry?"
+    },
+    {
+      "speaker": "Fajar",
+      "start": 381.2,
+      "end": 383.2,
+      "text": "Yes, from me."
+    },
+    {
+      "speaker": "Ayu",
+      "start": 385.2,
+      "end": 387.6,
+      "text": "Yes, Sentry. Cheaper and simpler."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 389.6,
+      "end": 399.0,
+      "text": "Okay, decision made, we use Sentry for error tracking and we drop the Datadog trial. I'll cancel the trial account today so we don't get billed."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 400.5,
+      "end": 402.5,
+      "text": "And the integration?"
+    },
+    {
+      "speaker": "Kevin",
+      "start": 404.0,
+      "end": 414.1,
+      "text": "Fajar, you already did it on staging, so let's just promote the same config to production after the release. We don't want to add anything new before Tuesday."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 415.6,
+      "end": 418.1,
+      "text": "Makes sense. Setelah release saja."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 420.4,
+      "end": 429.9,
+      "text": "Right. Okay, one more thing before blockers. Infra team sent a message yesterday that the SSL certificate for our main domain expires in about two weeks."
+    },
+    {
+      "speaker": "Ayu",
+      "start": 431.4,
+      "end": 434.5,
+      "text": "Two weeks? I thought it was auto-renewed."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 436.7,
+      "end": 446.5,
+      "text": "That's what I thought too, but apparently the auto renewal was tied to an old account that no longer works. So someone has to renew it manually."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 447.7,
+      "end": 453.8,
+      "text": "Yeah, someone has to do it, otherwise the whole site goes down with a security warning."
+    },
+    {
+      "speaker": "Ayu",
+      "start": 456.1,
+      "end": 459.9,
+      "text": "That would be really bad, especially right after release."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 462.2,
+      "end": 470.0,
+      "text": "Yeah. I don't have access to the DNS panel, I think only the infra team does. Maybe someone could ask them."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 471.4,
+      "end": 476.5,
+      "text": "I never touched that part. I only know how it works in theory."
+    },
+    {
+      "speaker": "Ayu",
+      "start": 478.2,
+      "end": 485.3,
+      "text": "Same, I haven't done it either. But yeah, someone really has to renew the SSL certificate before it expires."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 487.7,
+      "end": 494.1,
+      "text": "Okay. Let's keep it in mind, I'll put it in the channel so it doesn't get forgotten."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 496.1,
+      "end": 498.1,
+      "text": "Okay."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 499.5,
+      "end": 502.3,
+      "text": "Alright, last part, any blockers? Ayu?"
+    },
+    {
+      "speaker": "Ayu",
+      "start": 503.2,
+      "end": 509.0,
+      "text": "Only the Samsung device, which Fajar already said he can help with. Otherwise I'm fine."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 510.2,
+      "end": 518.0,
+      "text": "For me, the only thing is the staging server is slow in the mornings. Sometimes the build takes twice as long."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 519.9,
+      "end": 527.0,
+      "text": "Yeah, I noticed that too. It's probably the nightly jobs still running. I'll ask infra to move them earlier."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 527.8,
+      "end": 529.9,
+      "text": "Thanks, that would help."
+    },
+    {
+      "speaker": "Ayu",
+      "start": 532.2,
+      "end": 539.4,
+      "text": "Oh, one more, Kev. The design team asked whether the new onboarding screens can still make it into v2.3."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 540.4,
+      "end": 546.8,
+      "text": "Hmm, I'd say no. We just agreed to keep the scope tight. Let's put them into v2.4."
+    },
+    {
+      "speaker": "Ayu",
+      "start": 549.2,
+      "end": 553.0,
+      "text": "Okay, jadi saya kabari mereka ya, supaya nggak berharap."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 554.1,
+      "end": 557.5,
+      "text": "Ya, tolong. Bilang saja prioritasnya setelah release ini."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 560.0,
+      "end": 563.8,
+      "text": "Also, are we still doing the retro on Friday?"
+    },
+    {
+      "speaker": "Kevin",
+      "start": 565.7,
+      "end": 574.2,
+      "text": "Yes, but let's make it short, thirty minutes. Mostly I want to talk about how we handle hotfixes, because this week was messy."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 575.7,
+      "end": 579.5,
+      "text": "Good idea. I have a few notes on that."
+    },
+    {
+      "speaker": "Kevin",
+      "start": 581.0,
+      "end": 591.1,
+      "text": "Okay, anything else? No? Alright, so quick recap, release moves to Tuesday, Sentry is the choice, and we have to keep an eye on the certificate. Thanks everyone."
+    },
+    {
+      "speaker": "Ayu",
+      "start": 592.9,
+      "end": 594.9,
+      "text": "Thanks, Kev."
+    },
+    {
+      "speaker": "Fajar",
+      "start": 596.6,
+      "end": 598.7,
+      "text": "Makasih semua. Sampai besok."
+    }
+  ]
+}

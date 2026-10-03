@@ -1,0 +1,1239 @@
+{
+  "version": 1,
+  "audio": {
+    "inputs": [
+      "synthetic"
+    ],
+    "duration_s": 1500.0
+  },
+  "engine": {
+    "asr": "synthetic",
+    "diarizer": "synthetic"
+  },
+  "segments": [
+    {
+      "speaker": "Hendra",
+      "start": 0.8,
+      "end": 7.6,
+      "text": "Oke, ya, sudah kumpul semua ya. Lusi, Wawan, Tika. Kita mulai aja ya, rapat fasilitas kantor bulan ini."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 8.8,
+      "end": 12.6,
+      "text": "Siap, Pak. Tapi tunggu, Pak, kopi saya belum datang."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 14.6,
+      "end": 25.1,
+      "text": "Hahaha, nggak apa-apa, sambil jalan. Jadi ada tiga topik besar hari ini. Pertama soal rencana pindah kantor, kedua soal kebersihan, ketiga soal parkir. Nanti kalau ada tambahan, kita lihat."
+    },
+    {
+      "speaker": "Tika",
+      "start": 26.6,
+      "end": 30.7,
+      "text": "Pak, boleh saya tambah satu? Soal AC di lantai empat."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 32.9,
+      "end": 44.7,
+      "text": "Boleh, nanti di akhir ya, Tik. Oke, topik pertama. Seperti kalian tahu, kontrak sewa kita di Kuningan ini habis akhir tahun. Dan dari direksi sudah ada wacana, apakah kita sebaiknya pindah ke BSD."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 46.9,
+      "end": 52.1,
+      "text": "Iya, Pak, saya sudah dengar-dengar. Katanya gedung baru di BSD itu bagus ya?"
+    },
+    {
+      "speaker": "Hendra",
+      "start": 52.8,
+      "end": 61.6,
+      "text": "Bagus, saya sudah survei minggu lalu bareng Pak Direktur. Lobinya luas, ada area kafe di bawah, terus parkirnya juga lebih lega dibanding di sini."
+    },
+    {
+      "speaker": "Tika",
+      "start": 62.2,
+      "end": 69.7,
+      "text": "Wah, parkir lebih lega itu nilai plus banget sih, Pak. Soalnya sekarang parkiran motor itu udah penuh dari jam delapan."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 72.5,
+      "end": 78.6,
+      "text": "Betul. Dan sewanya per meter persegi kelihatannya lebih murah. Jadi dari sisi harga, kayaknya masuk akal."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 79.8,
+      "end": 85.0,
+      "text": "Tapi jauh nggak dari rumah teman-teman, Pak? Banyak yang tinggalnya di Jakarta Selatan."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 86.2,
+      "end": 93.6,
+      "text": "Ya itu memang jadi catatan. Tapi kita kan sudah hybrid, tiga hari di kantor. Jadi nggak terlalu masalah menurut saya."
+    },
+    {
+      "speaker": "Tika",
+      "start": 96.8,
+      "end": 103.6,
+      "text": "Kalau menurut saya sih pindah itu bagus, Pak. Kantor di Kuningan ini udah sempit, meeting room cuma dua."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 105.4,
+      "end": 113.6,
+      "text": "Setuju sih. Saya juga kalau bisa, dapat ruangan yang lebih besar buat tim IT. Server room kita sekarang itu udah kayak gudang."
+    },
+    {
+      "speaker": "Tika",
+      "start": 116.4,
+      "end": 122.5,
+      "text": "Terus untuk teman-teman yang pakai kereta, dari BSD itu kan ada stasiun yang dekat ya, Pak?"
+    },
+    {
+      "speaker": "Hendra",
+      "start": 124.3,
+      "end": 131.1,
+      "text": "Ada, sekitar sepuluh menit jalan kaki. Dan ada juga bus dari Stasiun Sudirman, tapi jadwalnya saya belum cek."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 133.4,
+      "end": 141.8,
+      "text": "Kalau saya sih motor, jadi nggak masalah. Yang saya khawatir itu banjir, Pak, katanya BSD kalau hujan deras agak parah di beberapa titik."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 142.8,
+      "end": 148.9,
+      "text": "Saya nggak lihat itu waktu survei. Tapi gedungnya di tempat yang lebih tinggi, jadi harusnya aman."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 151.2,
+      "end": 154.3,
+      "text": "Oke, kalau gitu saya nggak terlalu khawatir."
+    },
+    {
+      "speaker": "Tika",
+      "start": 157.2,
+      "end": 163.3,
+      "text": "Dan saya dengar di sekitar situ makanannya juga banyak pilihan, Pak. Jadi makan siang nggak bosan."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 165.3,
+      "end": 176.7,
+      "text": "Hahaha, itu benar, ada food court besar, saya sudah coba waktu itu, enak. Oke, kalau begitu, gimana kalau kita sepakati dulu secara prinsip, kita pindah ke BSD. Detail biayanya nanti kita rapikan."
+    },
+    {
+      "speaker": "Tika",
+      "start": 179.3,
+      "end": 185.4,
+      "text": "Setuju, Pak. Apalagi kalau ada ruang kolaborasi, jadi bisa kerja bareng tanpa harus rebutan meeting room."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 187.7,
+      "end": 194.9,
+      "text": "Betul, di BSD itu ada ruang kolaborasi terbuka di tiap lantai. Dan ada juga rooftop, bisa untuk acara kantor."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 195.6,
+      "end": 201.7,
+      "text": "Wah, kalau ada rooftop, acara tahunan kita bisa di situ ya, nggak perlu sewa tempat lagi."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 204.3,
+      "end": 210.1,
+      "text": "Nah, itu salah satu nilai tambahnya. Jadi menurut saya, secara pengalaman kerja juga lebih baik."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 212.2,
+      "end": 214.2,
+      "text": "Setuju juga."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 215.6,
+      "end": 222.1,
+      "text": "Eh, tunggu dulu, Pak. Saya belum selesai hitung biaya pindahannya. Tapi, ya, oke, secara prinsip silakan dulu."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 222.7,
+      "end": 230.5,
+      "text": "Oke, Lussy, nanti kamu laporkan ya. Jadi sementara kita catat dulu, rencananya pindah ke BSD, nanti dikonfirmasi setelah angka dari Lusi."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 233.4,
+      "end": 235.4,
+      "text": "Baik, Pak."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 237.2,
+      "end": 245.3,
+      "text": "Oke, kita lanjut ke topik kedua. Kebersihan. Jadi selama ini kan kita pakai petugas kebersihan yang langsung digaji perusahaan, ada dua orang."
+    },
+    {
+      "speaker": "Tika",
+      "start": 247.8,
+      "end": 251.3,
+      "text": "Iya, Pak. Yang Bu Yati sama Pak Sugeng."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 254.2,
+      "end": 263.6,
+      "text": "Nah, Pak Sugeng sudah bilang mau berhenti akhir bulan, karena mau pulang kampung. Jadi kita perlu pikirkan, apakah cari pengganti atau kita alihdayakan saja ke vendor."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 266.1,
+      "end": 274.2,
+      "text": "Kalau dari sisi biaya, saya sudah sempat hitung sedikit, Pak. Dua petugas itu total gaji plus BPJS sekitar 9 juta per bulan."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 277.2,
+      "end": 279.7,
+      "text": "Terus kalau vendor, kira-kira berapa?"
+    },
+    {
+      "speaker": "Lusi",
+      "start": 281.3,
+      "end": 290.1,
+      "text": "Saya dapat penawaran kasar dari satu perusahaan, 15 juta per bulan, tapi itu sudah termasuk bahan pembersih dan seragam, dan pengganti kalau petugasnya sakit."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 292.8,
+      "end": 295.9,
+      "text": "Wah, itu hampir dua kali lipat ya."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 297.7,
+      "end": 306.8,
+      "text": "Iya, tapi kalau dihitung, kita nggak perlu urus cuti, pengganti, bahan pembersih. Yang sekarang itu kita juga beli bahan sendiri, sekitar dua juta tiap bulan."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 309.8,
+      "end": 313.0,
+      "text": "Jadi sebenarnya selisihnya tidak sebesar itu ya."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 315.9,
+      "end": 319.0,
+      "text": "Betul, Pak. Selisihnya sekitar 4 juta saja."
+    },
+    {
+      "speaker": "Tika",
+      "start": 319.8,
+      "end": 328.3,
+      "text": "Saya sih setuju kalau diserahkan ke vendor, Pak. Kemarin toilet di lantai tiga itu sempat nggak dibersihkan dua hari waktu Bu Yati cuti."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 329.2,
+      "end": 333.7,
+      "text": "Iya, benar, saya juga lihat. Dan kadang dispenser air juga kosong."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 334.8,
+      "end": 339.6,
+      "text": "Oke, jadi ada satu nama yang Lusi dapat. Nama perusahaannya apa tadi?"
+    },
+    {
+      "speaker": "Lusi",
+      "start": 342.7,
+      "end": 348.5,
+      "text": "PT Bersih Prima, Pak. Teman saya di divisi sebelah pakai mereka di kantornya, katanya bagus."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 350.3,
+      "end": 358.4,
+      "text": "Bersih Prima ya. Oke, tapi sebaiknya kita nggak langsung kunci satu saja. Kita minta penawaran dari beberapa vendor dulu, supaya bisa dibandingkan."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 360.6,
+      "end": 364.1,
+      "text": "Betul, Pak. Minimal 3 vendor lah, biar fair."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 365.4,
+      "end": 367.9,
+      "text": "Setuju. Siapa yang bisa kumpulkan?"
+    },
+    {
+      "speaker": "Wawan",
+      "start": 369.8,
+      "end": 375.0,
+      "text": "Saya aja, Pak. Saya sering urus pengadaan IT, jadi udah biasa minta penawaran."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 376.5,
+      "end": 383.3,
+      "text": "Oke, Wawan, tolong kumpulkan penawaran dari tiga vendor kebersihan ya, termasuk Bersih Prima. Kita bandingkan di rapat berikutnya."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 384.8,
+      "end": 389.3,
+      "text": "Siap, Pak. Saya minta mereka kirim penawaran dalam waktu dua minggu."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 391.4,
+      "end": 402.9,
+      "text": "Bagus. Eh, tapi sebenarnya, kita sudah bisa putuskan nih arahnya. Dari obrolan tadi, kayaknya kita sepakat ya, kebersihan dialihdayakan ke PT Bersih Prima, selama harganya tidak jauh dari penawaran yang Lusi dapat."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 405.0,
+      "end": 411.1,
+      "text": "Saya setuju, Pak. Dan kalau ada vendor lain yang jauh lebih murah, kita bisa bicara lagi."
+    },
+    {
+      "speaker": "Tika",
+      "start": 414.1,
+      "end": 416.1,
+      "text": "Setuju."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 418.5,
+      "end": 422.9,
+      "text": "Oke, setuju, Pak. Tapi tetap saya kumpulkan penawaran lain buat pembanding."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 426.0,
+      "end": 433.1,
+      "text": "Ya, itu bagus. Jadi keputusan: kebersihan kita serahkan ke PT Bersih Prima, dan Wawan kumpulkan pembanding untuk validasi harga."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 435.9,
+      "end": 437.9,
+      "text": "Oke, Pak."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 441.1,
+      "end": 448.9,
+      "text": "Pak, soal kontraknya dengan vendor, sebaiknya ada standar layanan yang jelas, misalnya jam kerja petugas dan berapa kali toilet dibersihkan sehari."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 451.3,
+      "end": 453.7,
+      "text": "Betul, itu penting. Biasanya bagaimana?"
+    },
+    {
+      "speaker": "Lusi",
+      "start": 454.7,
+      "end": 465.2,
+      "text": "Biasanya petugas datang jam enam pagi sampai tiga sore, toilet dibersihkan tiga kali sehari, lantai dipel dua kali. Dan ada denda kalau mereka telat atau nggak datang tanpa pengganti."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 468.0,
+      "end": 476.2,
+      "text": "Bagus, itu kita masukkan sebagai syarat. Dan kontraknya jangan terlalu panjang, satu tahun dulu saja, supaya kalau kualitasnya jelek kita bisa ganti."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 479.3,
+      "end": 483.1,
+      "text": "Setuju, Pak, satu tahun dengan evaluasi tiap tiga bulan."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 486.0,
+      "end": 490.8,
+      "text": "Kalau soal bahan pembersihnya, apakah mereka yang sediakan semua? Sabun, tisu, pewangi?"
+    },
+    {
+      "speaker": "Lusi",
+      "start": 492.9,
+      "end": 499.4,
+      "text": "Di penawaran yang saya dapat, semuanya mereka. Tapi tisu toilet dan sabun tangan dihitung terpisah, sesuai pemakaian."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 501.8,
+      "end": 506.6,
+      "text": "Oke, itu nanti saya tanyakan juga ke vendor lain, biar perbandingannya sama."
+    },
+    {
+      "speaker": "Tika",
+      "start": 507.8,
+      "end": 514.2,
+      "text": "Pak, soal makan siang, boleh nggak sebentar? Soalnya saya mau tahu jadi pesan katering nggak hari ini."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 517.0,
+      "end": 521.1,
+      "text": "Hahaha, iya, sebentar. Hari ini siapa yang mau ikut pesan?"
+    },
+    {
+      "speaker": "Tika",
+      "start": 523.2,
+      "end": 527.0,
+      "text": "Saya pesan nasi padang yang biasa. Kalian mau ikut?"
+    },
+    {
+      "speaker": "Wawan",
+      "start": 528.3,
+      "end": 531.5,
+      "text": "Saya ikut, Tik. Ayam pop dua ya."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 532.2,
+      "end": 534.7,
+      "text": "Saya nggak, saya bawa bekal."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 537.5,
+      "end": 540.6,
+      "text": "Saya mau soto aja, jangan pakai nasi."
+    },
+    {
+      "speaker": "Tika",
+      "start": 543.8,
+      "end": 547.3,
+      "text": "Oke, soto satu. Nanti saya pesan jam sebelas."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 548.1,
+      "end": 553.5,
+      "text": "Eh, Tik, kemarin yang di dekat lobi itu enak lho, warung baru. Mi ayamnya."
+    },
+    {
+      "speaker": "Tika",
+      "start": 556.2,
+      "end": 560.0,
+      "text": "Oh, yang di sebelah apotek? Saya belum pernah coba."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 561.7,
+      "end": 565.8,
+      "text": "Coba deh, tapi jangan jam dua belas, antrinya panjang banget."
+    },
+    {
+      "speaker": "Tika",
+      "start": 566.8,
+      "end": 573.6,
+      "text": "Terus kalau soal minuman, Wan, kamu biasanya ke mana? Kopi kemarin itu enak banget, yang bawa Pak Hendra."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 574.9,
+      "end": 579.7,
+      "text": "Oh, itu dari teman saya, kopi dari Toraja. Nanti saya bawakan lagi."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 582.3,
+      "end": 585.8,
+      "text": "Wah, siap Pak. Saya yang bikin kalau gitu."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 588.7,
+      "end": 593.1,
+      "text": "Hahaha, oke, oke, kita kembali ke rapat ya, jangan keburu lapar."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 593.8,
+      "end": 598.3,
+      "text": "Pak, sambil lalu, soal printer di lantai tiga, katanya rusak lagi."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 600.5,
+      "end": 603.3,
+      "text": "Lagi? Padahal baru diservis bulan lalu."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 604.0,
+      "end": 610.4,
+      "text": "Itu urusan saya, Pak. Sudah saya cek, katanya perlu ganti drum. Pesanan sudah jalan, minggu depan datang."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 612.9,
+      "end": 618.4,
+      "text": "Oke, baik. Kalau bisa jangan sampai rusak terus, kalau perlu ganti saja yang baru."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 619.8,
+      "end": 625.3,
+      "text": "Nanti saya hitung dulu, Pak, mana yang lebih murah, servis terus atau beli baru."
+    },
+    {
+      "speaker": "Tika",
+      "start": 628.2,
+      "end": 632.6,
+      "text": "Sekalian kotak P3K di lantai dua, Pak, isinya banyak yang kadaluarsa."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 635.8,
+      "end": 641.3,
+      "text": "Tolong kamu urus saja, Tik, beli yang baru dan lapor ke Lusi untuk biayanya."
+    },
+    {
+      "speaker": "Tika",
+      "start": 643.2,
+      "end": 647.0,
+      "text": "Oke, Pak, nanti saya cek mana yang perlu diganti."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 650.2,
+      "end": 655.6,
+      "text": "Topik berikutnya, parkir. Tika, kamu yang tadi bilang parkiran motor penuh dari jam delapan."
+    },
+    {
+      "speaker": "Tika",
+      "start": 657.0,
+      "end": 666.2,
+      "text": "Iya, Pak. Dari keluhan teman-teman, banyak yang terpaksa parkir di luar gedung, dan kena biaya tambahan. Ada juga yang telat masuk karena muter-muter cari tempat."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 666.9,
+      "end": 669.1,
+      "text": "Berapa banyak yang komplain?"
+    },
+    {
+      "speaker": "Tika",
+      "start": 671.2,
+      "end": 678.0,
+      "text": "Kalau yang langsung ke saya, sekitar lima orang minggu ini. Tapi saya yakin yang diam lebih banyak lagi."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 678.7,
+      "end": 686.5,
+      "text": "Parkir mobil juga sebenarnya sama, Pak. Jatah dari pengelola gedung itu cuma 12 slot, sedangkan yang bawa mobil lebih dari itu."
+    },
+    {
+      "speaker": "Tika",
+      "start": 687.6,
+      "end": 693.0,
+      "text": "Ada juga yang usul pakai shuttle dari stasiun, Pak, jadi nggak perlu bawa kendaraan."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 694.7,
+      "end": 699.5,
+      "text": "Shuttle itu mahal juga. Tapi bisa dipertimbangkan kalau memang banyak yang mau."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 701.7,
+      "end": 708.8,
+      "text": "Atau kita sewa slot parkir di gedung sebelah, Pak. Saya dengar mereka punya yang kosong di lantai basement dua."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 709.8,
+      "end": 714.6,
+      "text": "Ide bagus, tapi berapa harganya, dan siapa yang bayar? Karyawan atau kantor?"
+    },
+    {
+      "speaker": "Wawan",
+      "start": 715.3,
+      "end": 718.4,
+      "text": "Itu yang belum tahu. Mungkin bagi dua."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 721.2,
+      "end": 728.4,
+      "text": "Hmm. Jadi sebelum kita bicara solusi, kita perlu tahu dulu datanya, siapa yang bawa apa, dan masalahnya di mana."
+    },
+    {
+      "speaker": "Tika",
+      "start": 729.8,
+      "end": 733.9,
+      "text": "Betul, Pak. Kita belum punya data resmi, semua hanya cerita."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 737.0,
+      "end": 743.8,
+      "text": "Kalau gitu, Tika, kamu bisa survei ke karyawan? Tanya soal parkir, kendaraan apa, jam berapa datang, kesulitannya apa."
+    },
+    {
+      "speaker": "Tika",
+      "start": 746.8,
+      "end": 751.2,
+      "text": "Bisa, Pak. Saya buat form sederhana, nanti saya sebarkan lewat grup."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 752.8,
+      "end": 757.6,
+      "text": "Bagus. Tolong survei karyawan soal parkir ini selesai dalam dua minggu ya."
+    },
+    {
+      "speaker": "Tika",
+      "start": 759.4,
+      "end": 762.8,
+      "text": "Siap, Pak. Saya kirim hasilnya ke grup ini."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 764.8,
+      "end": 768.9,
+      "text": "Oke. Nanti hasilnya kita pakai untuk bicara dengan pengelola gedung."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 771.2,
+      "end": 775.0,
+      "text": "Pak, ngomong-ngomong semalam lihat bola nggak? Gila itu pertandingannya."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 777.1,
+      "end": 780.9,
+      "text": "Hahaha, lihat dong! Penalti di menit akhir itu keterlaluan."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 783.0,
+      "end": 790.4,
+      "text": "Iya kan! Saya sampai teriak, istri saya sampai kaget. Padahal sudah hampir kalah, tiba-tiba gol di menit sembilan puluh dua."
+    },
+    {
+      "speaker": "Tika",
+      "start": 792.6,
+      "end": 796.1,
+      "text": "Saya nggak lihat, saya ketiduran. Skornya berapa tadi?"
+    },
+    {
+      "speaker": "Wawan",
+      "start": 799.2,
+      "end": 804.3,
+      "text": "Dua-dua, tapi ya itu, golnya kayak mimpi. Kipernya sudah maju ke depan juga."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 806.2,
+      "end": 812.7,
+      "text": "Dan wasit itu, aduh, dari awal sudah kelihatan nggak adil. Yang kartu merah itu juga nggak jelas."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 814.4,
+      "end": 819.9,
+      "text": "Betul, Pak. Minggu depan lawan tim yang lebih berat lagi. Kayaknya nggak ada harapan."
+    },
+    {
+      "speaker": "Tika",
+      "start": 822.3,
+      "end": 827.8,
+      "text": "Kalau kata kakak saya sih, pemainnya yang baru itu belum cocok sama strateginya pelatih."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 829.0,
+      "end": 833.8,
+      "text": "Nah, itu dia, Tik! Pelatihnya juga keras kepala, nggak mau ganti formasi."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 835.1,
+      "end": 841.3,
+      "text": "Dulu waktu saya kuliah, saya main bola juga, lho. Posisi bek. Tapi lututnya sekarang sudah protes."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 844.4,
+      "end": 849.2,
+      "text": "Hahaha, Pak Hendra, kita bikin tim kantor aja yuk, tanding antar divisi."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 851.2,
+      "end": 856.0,
+      "text": "Boleh juga itu ide. Nanti kita bicarakan, tapi bukan di rapat ini."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 858.0,
+      "end": 864.8,
+      "text": "Ah, jangan pesimis. Kita lihat saja. Oke, oke, kembali ke topik, ya. Saya nggak mau nanti Lusi marah."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 865.4,
+      "end": 870.2,
+      "text": "Saya sih nggak marah, Pak, tapi saya juga belum selesai laporan saya."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 871.9,
+      "end": 878.7,
+      "text": "Iya, iya, sebentar. Jadi di mana kita tadi? Oh iya, parkir sudah. Tika, soal AC lantai empat, silakan."
+    },
+    {
+      "speaker": "Tika",
+      "start": 880.8,
+      "end": 889.2,
+      "text": "Iya, Pak. Jadi AC di lantai empat itu bocor, airnya netes ke meja dekat jendela. Sudah dua kali saya laporkan ke pengelola gedung."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 889.9,
+      "end": 891.9,
+      "text": "Respon mereka?"
+    },
+    {
+      "speaker": "Tika",
+      "start": 894.0,
+      "end": 897.8,
+      "text": "Bilangnya teknisi datang minggu ini, tapi sampai sekarang belum."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 900.1,
+      "end": 904.2,
+      "text": "Oke, nanti saya telepon manajer gedung langsung. Itu urusan saya."
+    },
+    {
+      "speaker": "Tika",
+      "start": 904.9,
+      "end": 911.4,
+      "text": "Terima kasih, Pak. Terus soal lift juga, Pak, kadang lift sebelah kiri itu macet di lantai dua."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 913.6,
+      "end": 922.1,
+      "text": "Itu juga saya sampaikan sekalian ke manajer gedung. Tolong kamu catat tanggal dan jam kejadiannya, Tik, supaya mereka nggak bisa bilang nggak tahu."
+    },
+    {
+      "speaker": "Tika",
+      "start": 923.9,
+      "end": 927.0,
+      "text": "Oke, Pak, saya punya fotonya juga kemarin."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 929.4,
+      "end": 934.9,
+      "text": "Pak, sekalian, WiFi di ruang meeting besar itu juga sering putus kalau banyak orang."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 936.4,
+      "end": 938.8,
+      "text": "Itu urusan kamu, Wan, kan?"
+    },
+    {
+      "speaker": "Wawan",
+      "start": 941.3,
+      "end": 947.4,
+      "text": "Iya, Pak. Saya sudah usul tambah access point satu lagi, harganya sekitar tiga juta. Tinggal persetujuan."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 949.9,
+      "end": 954.7,
+      "text": "Setuju, langsung beli saja, nggak usah tunggu rapat. Kasih nota ke Lusi."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 955.4,
+      "end": 957.5,
+      "text": "Siap, Pak, terima kasih."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 958.2,
+      "end": 963.0,
+      "text": "Satu lagi sebelum Lusi, soal acara akhir tahun. Kita belum bicarakan tanggalnya."
+    },
+    {
+      "speaker": "Tika",
+      "start": 965.4,
+      "end": 972.8,
+      "text": "Saya sudah dapat dua opsi tempat, Pak. Satu di Bogor, satu lagi di Puncak. Dua-duanya bisa untuk lima puluh orang."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 975.9,
+      "end": 980.7,
+      "text": "Bagus. Kirim saja perbandingan harganya ke grup, nanti kita putuskan bareng direksi."
+    },
+    {
+      "speaker": "Tika",
+      "start": 982.0,
+      "end": 984.0,
+      "text": "Baik, Pak."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 985.8,
+      "end": 991.2,
+      "text": "Kalau dilihat dari tanggal, jangan hari Jumat deh, Pak, soalnya banyak yang pulang kampung."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 993.4,
+      "end": 998.8,
+      "text": "Betul, kita pilih hari Sabtu saja kalau begitu. Oke, itu nanti kita bahas lagi."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1000.2,
+      "end": 1005.7,
+      "text": "Oke, sekarang, Lusi, kamu tadi bilang belum selesai laporan soal biaya. Kamu sudah siap?"
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1007.2,
+      "end": 1012.7,
+      "text": "Sudah, Pak. Saya sudah dapat angkanya dari pihak BSD dan dari penyedia jasa pindahan."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1014.1,
+      "end": 1016.1,
+      "text": "Silakan."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1017.6,
+      "end": 1030.4,
+      "text": "Jadi kalau kita pindah ke BSD, sewa per meter persegi memang lebih murah, sekitar dua puluh persen. Tapi ada biaya lain yang cukup besar. Pertama deposit sewa itu enam bulan, bukan tiga bulan seperti di sini."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1032.6,
+      "end": 1035.7,
+      "text": "Enam bulan? Wah, saya nggak tahu itu."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1037.1,
+      "end": 1044.5,
+      "text": "Iya, Pak. Itu saja sudah sekitar 480 juta. Terus biaya pindahan, termasuk pengemasan server dan perabot, itu perkiraan 150 juta."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 1046.1,
+      "end": 1048.2,
+      "text": "Lumayan banget itu, ya."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1050.8,
+      "end": 1058.6,
+      "text": "Belum selesai, Pak. Fit-out interior, karena gedungnya masih kosong, kita harus bangun sekat, instalasi kabel, lampu. Dari kontraktor, perkiraannya 600 juta."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1059.3,
+      "end": 1061.3,
+      "text": "Enam ratus juta?"
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1063.4,
+      "end": 1074.8,
+      "text": "Iya, Pak. Jadi total biaya sekali bayar itu lebih dari satu koma dua miliar, dan penghematan sewa per bulannya cuma sekitar 25 juta. Berarti baru balik modal setelah lebih dari empat tahun."
+    },
+    {
+      "speaker": "Tika",
+      "start": 1077.3,
+      "end": 1079.3,
+      "text": "Empat tahun? Wah."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1080.7,
+      "end": 1090.5,
+      "text": "Dan itu belum hitung biaya transportasi karyawan. Saya sempat tanya HR, ada tunjangan transport kalau lokasi kantor berpindah jauh, itu bisa tambah sekitar 8 juta per bulan."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1091.7,
+      "end": 1095.8,
+      "text": "Hmm. Jadi penghematan sewanya habis dimakan tunjangan itu hampir sepertiganya."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1098.5,
+      "end": 1105.0,
+      "text": "Betul, Pak. Dan yang paling penting, kontrak di BSD minimal tiga tahun, tanpa opsi keluar lebih awal."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 1106.2,
+      "end": 1115.3,
+      "text": "Kalau gitu, ya, saya mikir ulang sih, Pak. Karena kantor ini kan sudah dekat sama klien juga. Banyak klien kita di Sudirman, Kuningan, Jakarta Pusat."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1116.4,
+      "end": 1120.8,
+      "text": "Betul juga, waktu tempuh meeting klien bisa jadi dua kali lipat."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 1122.6,
+      "end": 1129.0,
+      "text": "Dan kalau tim sales harus bolak-balik, ongkos transportnya juga naik, Pak. Itu belum masuk hitungan Lusi tadi."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1131.4,
+      "end": 1139.9,
+      "text": "Betul, Mas, itu belum saya hitung. Tapi kalau dilihat dari data, tim sales kita rata-rata ketemu klien empat kali seminggu, jadi dampaknya lumayan."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1140.7,
+      "end": 1147.5,
+      "text": "Dan yang tadi saya bilang parkir lebih lega, ternyata kontraknya minimal tiga tahun. Kalau salah langkah, kita terkunci."
+    },
+    {
+      "speaker": "Tika",
+      "start": 1149.0,
+      "end": 1153.8,
+      "text": "Iya, Pak. Saya awalnya semangat, tapi kalau dengar angkanya begini, saya ragu."
+    },
+    {
+      "speaker": "Tika",
+      "start": 1155.2,
+      "end": 1161.7,
+      "text": "Saya juga nggak kepikiran sampai sana. Kalau biayanya segitu, mungkin lebih baik tetap di sini saja, Pak."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1164.4,
+      "end": 1171.6,
+      "text": "Oh iya, satu lagi, Pak. Pemilik gedung Kuningan sekarang sebenarnya menawarkan diskon kalau kita perpanjang an kontrak lebih awal."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1173.3,
+      "end": 1175.3,
+      "text": "Diskon berapa?"
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1178.1,
+      "end": 1183.9,
+      "text": "Sepuluh persen, Pak, kalau kita tanda tangan sebelum akhir bulan depan, dan kontraknya dua tahun."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1184.9,
+      "end": 1195.1,
+      "text": "Hmm, itu jauh lebih masuk akal dibanding pindah. Oke, jadi dari angka-angka ini, saya ubah pendapat saya. Kita tarik lagi keputusan tadi, kita tidak jadi pindah ke BSD."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 1196.5,
+      "end": 1200.0,
+      "text": "Setuju, Pak. Daripada keluar satu koma dua miliar."
+    },
+    {
+      "speaker": "Tika",
+      "start": 1202.3,
+      "end": 1204.3,
+      "text": "Setuju juga."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1207.2,
+      "end": 1210.0,
+      "text": "Jadi tetap di Kuningan ya, Pak?"
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1211.8,
+      "end": 1218.6,
+      "text": "Iya. Keputusan akhirnya, kantor kita tetap di Kuningan, dan kita perpanjang sewanya. Rencana pindah ke BSD kita batalkan."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 1219.7,
+      "end": 1221.7,
+      "text": "Oke, jelas, Pak."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1222.6,
+      "end": 1232.7,
+      "text": "Lusi, tolong kamu yang negosiasi perpanjangan sewa dengan pengelola gedung. Cari diskon sebaik mungkin, kalau bisa lebih dari sepuluh persen. Dan ini harus rampung akhir bulan ini ya."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1234.7,
+      "end": 1240.5,
+      "text": "Siap, Pak. Saya akan negosiasi perpanjangan sewa itu, dan saya usahakan selesai sebelum akhir bulan."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1241.6,
+      "end": 1245.7,
+      "text": "Bagus. Minta juga mereka tambah slot parkir, kita sekalian tawar."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1248.4,
+      "end": 1251.9,
+      "text": "Oke, Pak, nanti saya sebutkan juga soal parkir."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1254.7,
+      "end": 1261.1,
+      "text": "Dan soal ruangan yang sempit, kita bicara juga, apa bisa kita sewa lantai tambahan di gedung ini."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 1262.2,
+      "end": 1267.7,
+      "text": "Kalau ada lantai kosong, saya setuju, Pak, buat ruang server dan meeting room tambahan."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1269.0,
+      "end": 1274.4,
+      "text": "Saya tanyakan, Pak, tapi kalau lantai di bawah kita sepertinya sudah ada yang mengisi."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1277.1,
+      "end": 1282.6,
+      "text": "Ya, cukup ditanyakan saja. Oke, kita sudah lewat waktu nih. Ada yang mau tambah?"
+    },
+    {
+      "speaker": "Tika",
+      "start": 1284.9,
+      "end": 1288.7,
+      "text": "Pak, soal kebersihan tadi, kapan Bersih Prima mulai kerja?"
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1291.4,
+      "end": 1298.5,
+      "text": "Setelah Pak Sugeng berhenti, jadi awal bulan depan kalau semua lancar. Wawan, penawaran pembanding kamu harus masuk sebelum itu."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 1300.0,
+      "end": 1302.1,
+      "text": "Siap, Pak, saya kejar."
+    },
+    {
+      "speaker": "Tika",
+      "start": 1303.0,
+      "end": 1307.2,
+      "text": "Dan untuk Bu Yati, bagaimana, Pak? Apakah ikut ke vendor?"
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1308.5,
+      "end": 1315.6,
+      "text": "Itu saya bicarakan dengan HR. Saya akan tanya apakah bisa dipindahkan ke vendor atau diberi pesangon. Nanti saya kabari."
+    },
+    {
+      "speaker": "Tika",
+      "start": 1318.3,
+      "end": 1320.4,
+      "text": "Oke, Pak, terima kasih."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 1321.7,
+      "end": 1328.8,
+      "text": "Pak, kalau sudah diputuskan tetap, perlu diumumkan ke seluruh karyawan nggak? Soalnya sudah banyak yang dengar kita mau pindah."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1330.3,
+      "end": 1337.8,
+      "text": "Iya, perlu. Nanti saya kirim email ke semua, bilang rencana pindah dibatalkan dan alasannya singkat saja, biaya dan lokasi klien."
+    },
+    {
+      "speaker": "Tika",
+      "start": 1339.5,
+      "end": 1345.9,
+      "text": "Sebaiknya Pak Hendra juga kasih tahu bahwa kita lagi urus parkir, supaya mereka tahu keluhan mereka ditanggapi."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1347.6,
+      "end": 1354.7,
+      "text": "Bagus, saya masukkan. Jadi pesan email itu isinya tiga hal, tetap di Kuningan, kebersihan ganti vendor, dan survei parkir."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1356.4,
+      "end": 1361.5,
+      "text": "Pak, soal diskon sepuluh persen tadi, apakah perlu persetujuan direksi sebelum saya tandatangan?"
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1364.5,
+      "end": 1371.3,
+      "text": "Perlu. Tapi nanti saya yang urus persetujuannya, kamu fokus negosiasi harga dulu. Minta mereka kirim draf kontrak tertulis."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1372.3,
+      "end": 1375.8,
+      "text": "Baik, Pak. Saya minta draf kontraknya minggu ini."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1376.4,
+      "end": 1384.5,
+      "text": "Dan kalau mereka tidak mau kasih lebih dari sepuluh persen, kita tidak apa-apa juga. Yang penting jangan sampai lewat tenggat bulan depan."
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1387.5,
+      "end": 1389.7,
+      "text": "Oke, Pak, saya catat."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1392.6,
+      "end": 1398.0,
+      "text": "Satu lagi, Wan. Kalau tetap di Kuningan, ruang server kamu yang sempit itu bagaimana?"
+    },
+    {
+      "speaker": "Wawan",
+      "start": 1401.2,
+      "end": 1408.0,
+      "text": "Ya, saya tahan dulu, Pak. Nanti kita atur ulang rak-raknya, mungkin buang perangkat lama yang sudah tidak terpakai."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1409.7,
+      "end": 1413.2,
+      "text": "Bagus, silakan, sambil kita tanya lantai tambahan tadi."
+    },
+    {
+      "speaker": "Tika",
+      "start": 1416.3,
+      "end": 1420.7,
+      "text": "Pak, untuk Bu Yati, kalau nanti ikut vendor, apakah gajinya turun?"
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1423.8,
+      "end": 1431.9,
+      "text": "Saya belum tahu, Tik. Biasanya vendor punya standar gaji sendiri, jadi mungkin berbeda. Makanya saya mau bicara dengan HR dulu, supaya adil."
+    },
+    {
+      "speaker": "Tika",
+      "start": 1433.1,
+      "end": 1438.5,
+      "text": "Soalnya beliau sudah lama di sini, hampir enam tahun, Pak. Kasihan kalau tiba-tiba berubah."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1441.1,
+      "end": 1447.5,
+      "text": "Saya paham, itu jadi pertimbangan saya juga. Kalau perlu, kita minta vendor mempertahankan beliau di lokasi ini."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 1450.3,
+      "end": 1455.4,
+      "text": "Itu bisa dimasukkan ke syarat penawaran, Pak. Saya tambahkan di permintaan ke vendor."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1457.8,
+      "end": 1459.9,
+      "text": "Bagus, tolong ya, Wan."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 1461.8,
+      "end": 1463.8,
+      "text": "Siap."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1465.2,
+      "end": 1474.0,
+      "text": "Oke, saya rangkum. Kita tetap di Kuningan, Lusi negosiasi sewa. Kebersihan ke Bersih Prima, Wawan kumpulkan penawaran pembanding, dan Tika survei parkir. Betul semua?"
+    },
+    {
+      "speaker": "Lusi",
+      "start": 1475.4,
+      "end": 1477.4,
+      "text": "Betul, Pak."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 1478.6,
+      "end": 1480.6,
+      "text": "Betul."
+    },
+    {
+      "speaker": "Tika",
+      "start": 1481.4,
+      "end": 1483.4,
+      "text": "Betul, Pak."
+    },
+    {
+      "speaker": "Hendra",
+      "start": 1485.5,
+      "end": 1489.6,
+      "text": "Terima kasih semuanya. Selamat bekerja, dan jangan lupa makan siang."
+    },
+    {
+      "speaker": "Wawan",
+      "start": 1490.9,
+      "end": 1494.4,
+      "text": "Siap, Pak. Tika, jangan lupa pesanan saya ya."
+    },
+    {
+      "speaker": "Tika",
+      "start": 1497.1,
+      "end": 1499.1,
+      "text": "Iya, Wan, iya."
+    }
+  ]
+}

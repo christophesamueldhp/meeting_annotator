@@ -38,11 +38,40 @@ export interface Speaker {
   name: string;
 }
 
+export type NotesLang = "id" | "en";
+
+export interface ActionItem {
+  task: string;
+  owner: string | null;
+  due: string | null;
+}
+
+export interface Topic {
+  title: string;
+  points: string[];
+}
+
+export interface Notes {
+  lang: NotesLang;
+  summary: string;
+  decisions: string[];
+  action_items: ActionItem[];
+  topics: Topic[];
+}
+
+export interface StoredNotes {
+  notes: Notes;
+  model: string;
+  created_at: number;
+  edited: boolean;
+}
+
 export interface MeetingDetail {
   meta: Meta;
   transcript: Transcript | null;
   speakers: Speaker[];
   audio_path: string;
+  notes: StoredNotes | null;
 }
 
 export interface MissingModel {
@@ -122,6 +151,8 @@ export const api = {
   deleteMeeting: (id: string) => invoke<void>("delete_meeting", { id }),
   exportMeeting: (id: string, format: ExportFormat, path: string) =>
     invoke<void>("export_meeting", { id, format, path }),
+  generateNotes: (id: string, lang: NotesLang) => invoke<StoredNotes>("generate_notes", { id, lang }),
+  saveNotes: (id: string, notes: Notes) => invoke<StoredNotes>("save_notes", { id, notes }),
   openMicSettings: () => invoke<void>("open_mic_settings"),
   openSystemAudioSettings: () => invoke<void>("open_system_audio_settings"),
 };

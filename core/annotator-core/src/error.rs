@@ -12,6 +12,10 @@ pub enum Error {
     Diarization(String),
     #[error("openrouter: {0}")]
     OpenRouter(String),
+    #[error("notes: {0}")]
+    Notes(String),
+    #[error("the model returned notes in an unexpected format: {0}")]
+    NotesFormat(String),
     #[error("cancelled")]
     Cancelled,
     #[error(transparent)]

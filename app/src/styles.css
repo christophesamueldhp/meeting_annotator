@@ -115,6 +115,15 @@ button:focus-visible, select:focus-visible, input:focus-visible, [contenteditabl
 .speaker { border: 0; background: none; font-weight: 600; padding: 0; max-width: 180px; }
 .text { padding: 0 3px; border-radius: 3px; min-height: 1.5em; }
 .text:focus { outline: 1.5px solid var(--progress); }
+.notes { display: grid; gap: 6px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+.notes h3 { margin: 0; }
+.notes-body h4 { margin: 10px 0 4px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 500; }
+.notes-body ul { margin: 0; padding-left: 18px; display: grid; gap: 2px; }
+.notes-topic { margin-top: 4px; }
+.editable { padding: 0 3px; border-radius: 3px; }
+.editable:focus { outline: 1.5px solid var(--progress); }
+.editable:empty::before { content: attr(data-placeholder); color: var(--muted); }
+.action-meta { color: var(--muted); }
 
 .overlay { position: fixed; inset: 0; background: rgb(0 0 0 / 0.35); display: grid; place-items: center; z-index: 10; }
 .dialog { background: var(--surface); border-radius: 10px; padding: 18px 20px; width: min(420px, 90vw); display: grid; gap: 10px; }

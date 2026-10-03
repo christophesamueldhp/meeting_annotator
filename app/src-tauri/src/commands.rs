@@ -1,5 +1,6 @@
 //! Tauri command and event layer; the logic lives in the other modules.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -9,13 +10,15 @@ use std::thread;
 use std::time::Instant;
 
 use annotator_core::models::ModelStore;
+use annotator_core::notes::openrouter::{NOTES_MODEL, OpenRouterLlm};
+use annotator_core::notes::{self, LlmEngine, Notes, NotesLang};
 use annotator_core::transcript::Transcript;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::export::{self, Format};
 use crate::jobs::Jobs;
-use crate::library::{self, Library, Meta, Source, Speaker, Status};
+use crate::library::{self, Library, Meta, Source, Speaker, Status, StoredNotes};
 use crate::live::{self, LiveMsg};
 use crate::recorder::{self, Recorder, Track};
 use crate::setup::{self, MissingModel};
@@ -41,6 +44,8 @@ pub struct AppState {
     pub jobs: Jobs,
     pub recording: Mutex<Option<Session>>,
     pub downloading: AtomicBool,
+    /// Meetings whose notes are being generated, so a second request is refused.
+    pub notes_busy: Mutex<HashSet<String>>,
 }
 
 pub struct Session {
@@ -87,6 +92,7 @@ pub struct MeetingDetail {
     transcript: Option<Transcript>,
     speakers: Vec<Speaker>,
     audio_path: String,
+    notes: Option<StoredNotes>,
 }
 
 #[derive(Serialize)]
@@ -105,11 +111,22 @@ fn detail(lib: &Library, id: &str) -> anyhow::Result<MeetingDetail> {
         .map(|t| library::speakers(&meta, t))
         .unwrap_or_default();
     let audio_path = lib.playback_path(&meta).to_string_lossy().into_owned();
+    let notes = readable_notes(lib, id);
     Ok(MeetingDetail {
         meta,
         transcript,
         speakers,
         audio_path,
+        notes,
+    })
+}
+
+/// The meeting's notes, or none when `notes.json` can't be read: a broken notes file must not hide
+/// the transcript or block export.
+fn readable_notes(lib: &Library, id: &str) -> Option<StoredNotes> {
+    lib.load_notes(id).unwrap_or_else(|e| {
+        eprintln!("ignoring unreadable notes of meeting {id}: {e:#}");
+        None
     })
 }
 
@@ -498,7 +515,100 @@ pub fn export_meeting(
         .load_transcript(&id)
         .map_err(err)?
         .ok_or("This meeting has no transcript yet.")?;
-    export::export(&meta, &transcript, format, Path::new(&path)).map_err(err)
+    let notes = readable_notes(&state.library, &id);
+    export::export(
+        &meta,
+        &transcript,
+        notes.as_ref().map(|n| &n.notes),
+        format,
+        Path::new(&path),
+    )
+    .map_err(err)
+}
+
+/// Writes notes for a meeting's transcript with the user's speaker names, and saves them.
+fn make_notes(
+    lib: &Library,
+    id: &str,
+    lang: NotesLang,
+    llm: &dyn LlmEngine,
+    model: &str,
+) -> anyhow::Result<StoredNotes> {
+    let meta = lib.load(id)?;
+    let transcript = lib
+        .load_transcript(id)?
+        .ok_or_else(|| anyhow::anyhow!("This meeting has no transcript yet."))?;
+    let named = library::named(&meta, &transcript);
+    let stored = StoredNotes {
+        notes: notes::generate(&named.segments, lang, llm)?,
+        model: model.to_owned(),
+        created_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+        edited: false,
+    };
+    lib.save_notes(id, &stored)?;
+    Ok(stored)
+}
+
+/// Notes errors as the user should read them (spec §5); other errors keep their detail.
+fn notes_error(e: anyhow::Error) -> String {
+    match e.downcast_ref::<annotator_core::Error>() {
+        Some(annotator_core::Error::NotesFormat(detail)) => {
+            eprintln!("notes: unreadable model reply: {detail}");
+            "The model returned notes in an unexpected format. Try again.".into()
+        }
+        Some(annotator_core::Error::Notes(message)) => {
+            let mut chars = message.chars();
+            let first = chars.next().map(|c| c.to_uppercase().collect::<String>());
+            format!("{}{}.", first.unwrap_or_default(), chars.as_str())
+        }
+        _ => err(e),
+    }
+}
+
+/// Frees a meeting's `notes_busy` entry however `generate_notes` ends.
+struct NotesBusy<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    id: String,
+}
+
+impl Drop for NotesBusy<'_> {
+    fn drop(&mut self) {
+        self.set.lock().unwrap().remove(&self.id);
+    }
+}
+
+#[tauri::command]
+pub async fn generate_notes(
+    state: State<'_, AppState>,
+    id: String,
+    lang: NotesLang,
+) -> Res<StoredNotes> {
+    let setup::Asr::OpenRouter { api_key } = &state.asr else {
+        return Err("Notes need an OpenRouter API key (OPENROUTER_API_KEY).".into());
+    };
+    if !state.notes_busy.lock().unwrap().insert(id.clone()) {
+        return Err("Notes for this meeting are already being generated.".into());
+    }
+    let _busy = NotesBusy {
+        set: &state.notes_busy,
+        id: id.clone(),
+    };
+    let (api_key, library) = (api_key.clone(), state.library.clone());
+    // The OpenRouter client is blocking; on an async worker it panics in debug builds.
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<StoredNotes> {
+        let llm = OpenRouterLlm::new(NOTES_MODEL, &api_key)?;
+        make_notes(&library, &id, lang, &llm, NOTES_MODEL)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(notes_error)
+}
+
+#[tauri::command]
+pub fn save_notes(state: State<AppState>, id: String, notes: Notes) -> Res<StoredNotes> {
+    state.library.edit_notes(&id, notes).map_err(err)
 }
 
 fn open_privacy_settings(anchor: &str) -> Res<()> {
@@ -554,5 +664,73 @@ mod tests {
         assert!(nothing_recorded(&zeros, false));
         assert!(!nothing_recorded(&zeros, true));
         assert!(!nothing_recorded(&speech, false));
+    }
+
+    use annotator_core::notes::{LlmEngine, NotesLang};
+
+    struct EchoLlm;
+    impl LlmEngine for EchoLlm {
+        /// Puts the transcript it was given into the summary.
+        fn complete(&self, _system: &str, user: &str) -> annotator_core::Result<String> {
+            Ok(serde_json::json!({"summary": user, "decisions": [], "action_items": [], "topics": []}).to_string())
+        }
+        fn name(&self) -> String {
+            "echo".into()
+        }
+    }
+
+    #[test]
+    fn notes_use_display_names_and_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("meetings"));
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        lib.save_transcript(&m.id, &crate::library::tests::transcript(&["spk0", "spk1"]))
+            .unwrap();
+        lib.rename_speaker(&m.id, "spk0", "Budi").unwrap();
+
+        let stored = make_notes(&lib, &m.id, NotesLang::En, &EchoLlm, "some/model").unwrap();
+        assert!(
+            stored.notes.summary.contains("Budi: text 0"),
+            "{}",
+            stored.notes.summary
+        );
+        assert!(
+            stored.notes.summary.contains("Speaker 2: text 1"),
+            "{}",
+            stored.notes.summary
+        );
+        assert_eq!(stored.notes.lang, NotesLang::En);
+        assert_eq!(stored.model, "some/model");
+        assert!(!stored.edited);
+        assert_eq!(lib.load_notes(&m.id).unwrap(), Some(stored));
+    }
+
+    #[test]
+    fn notes_errors_read_as_sentences() {
+        use annotator_core::Error;
+        assert_eq!(
+            notes_error(Error::NotesFormat("missing field `summary`".into()).into()),
+            "The model returned notes in an unexpected format. Try again."
+        );
+        assert_eq!(
+            notes_error(Error::Notes("the transcript is empty".into()).into()),
+            "The transcript is empty."
+        );
+        assert_eq!(
+            notes_error(Error::OpenRouter("HTTP 401".into()).into()),
+            "openrouter: HTTP 401"
+        );
+    }
+
+    #[test]
+    fn notes_need_a_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("meetings"));
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        assert!(make_notes(&lib, &m.id, NotesLang::Id, &EchoLlm, "m").is_err());
     }
 }

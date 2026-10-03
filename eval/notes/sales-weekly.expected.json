@@ -1,0 +1,14 @@
+{
+  "langs": ["id"],
+  "decisions": [
+    {"id": "d1", "text": "Paket Hemat launches on 1 November", "keywords": ["paket hemat", "november"]},
+    {"id": "d2", "text": "Tokopedia Ads spend is capped at 50 juta per month", "keywords": ["tokopedia ads"]},
+    {"id": "d3", "text": "The weekly sales report moves to the Looker dashboard, due every Monday", "keywords": ["looker"]}
+  ],
+  "action_items": [
+    {"id": "a1", "text": "Budi sends the updated pricing deck to CV Sinar Abadi by Friday", "keywords": ["deck", "sinar"], "owner": "Budi"},
+    {"id": "a2", "text": "Sari follows up the overdue invoice with PT Maju Jaya", "keywords": ["maju jaya"], "owner": "Sari"},
+    {"id": "a3", "text": "Dimas prepares the stock data for the Surabaya warehouse by Wednesday", "keywords": ["surabaya"], "owner": "Dimas"},
+    {"id": "a4", "text": "Rina sets up a meeting with marketing about the Paket Hemat launch", "keywords": ["marketing"], "owner": "Rina"}
+  ]
+}

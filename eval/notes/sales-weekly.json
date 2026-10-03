@@ -1,0 +1,1047 @@
+{
+  "version": 1,
+  "audio": {
+    "inputs": [
+      "synthetic"
+    ],
+    "duration_s": 1198.0
+  },
+  "engine": {
+    "asr": "synthetic",
+    "diarizer": "synthetic"
+  },
+  "segments": [
+    {
+      "speaker": "Rina",
+      "start": 0.8,
+      "end": 8.6,
+      "text": "Oke, selamat pagi semuanya. Sudah lengkap ya? Budi, Sari, Dimas, oke. Kita mulai saja, soalnya jam sebelas saya ada call lagi."
+    },
+    {
+      "speaker": "Budi",
+      "start": 9.4,
+      "end": 11.4,
+      "text": "Pagi, Mbak. Siap."
+    },
+    {
+      "speaker": "Sari",
+      "start": 13.6,
+      "end": 17.4,
+      "text": "Pagi. Maaf tadi sempat telat, macet banget di tol."
+    },
+    {
+      "speaker": "Rina",
+      "start": 19.6,
+      "end": 30.7,
+      "text": "Nggak apa-apa. Jadi agenda hari ini ada beberapa, eh, angka bulan lalu per region dulu, terus promo bundle, budget iklan, ada urusan invoice, stok di gudang, sama soal laporan mingguan kita."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 31.7,
+      "end": 33.8,
+      "text": "Banyak juga ya agendanya."
+    },
+    {
+      "speaker": "Rina",
+      "start": 35.4,
+      "end": 46.8,
+      "text": "Iya, makanya kita jalan cepat. Dan tolong, kalau ada yang mau tanya, potong saja, jangan nunggu sampai akhir. Oke, mulai dari angka bulan lalu. Budi, kamu pegang Jabodetabek sama Jawa Barat, gimana?"
+    },
+    {
+      "speaker": "Budi",
+      "start": 48.3,
+      "end": 58.1,
+      "text": "Oke. Jadi untuk Jabodetabek bulan lalu kita tutup di dua koma satu miliar rupiah, target kita kemarin dua koma dua. Jadi sedikit di bawah, sekitar empat persen."
+    },
+    {
+      "speaker": "Rina",
+      "start": 59.9,
+      "end": 63.1,
+      "text": "Empat persen di bawah target. Penyebabnya apa?"
+    },
+    {
+      "speaker": "Budi",
+      "start": 65.2,
+      "end": 73.0,
+      "text": "Sebenarnya karena dua deal besar dari klien korporat kita geser ke bulan ini. Sudah di pipeline, tinggal tanda tangan kontrak saja."
+    },
+    {
+      "speaker": "Rina",
+      "start": 73.7,
+      "end": 76.5,
+      "text": "Oke, jadi bukan hilang, cuma geser."
+    },
+    {
+      "speaker": "Budi",
+      "start": 77.0,
+      "end": 85.2,
+      "text": "Betul. Terus Jawa Barat itu bagus, Mbak, delapan ratus lima puluh juta, target kita tujuh ratus lima puluh. Jadi di atas target."
+    },
+    {
+      "speaker": "Rina",
+      "start": 87.4,
+      "end": 89.9,
+      "text": "Wah, bagus itu. Kenapa naik?"
+    },
+    {
+      "speaker": "Budi",
+      "start": 91.3,
+      "end": 97.4,
+      "text": "Toko-toko di Bandung sama Cirebon itu repeat order-nya naik. Dua distributor baru juga mulai ambil rutin."
+    },
+    {
+      "speaker": "Rina",
+      "start": 99.5,
+      "end": 102.7,
+      "text": "Mantap. Oke, Sari, Jawa Tengah sama Sumatera?"
+    },
+    {
+      "speaker": "Sari",
+      "start": 103.1,
+      "end": 112.3,
+      "text": "Iya. Jawa Tengah kita dapat tiga ratus dua puluh juta, flat dibanding bulan sebelumnya. Sumatera itu yang agak berat, cuma 410 juta, padahal target 500."
+    },
+    {
+      "speaker": "Rina",
+      "start": 113.7,
+      "end": 115.8,
+      "text": "Sumatera turun ya. Kenapa?"
+    },
+    {
+      "speaker": "Sari",
+      "start": 117.8,
+      "end": 126.6,
+      "text": "Ongkos kirim naik, Mbak. Beberapa reseller di Medan itu mengeluh, jadi mereka kurangi order. Terus ada kompetitor yang kasih harga lebih murah di Palembang."
+    },
+    {
+      "speaker": "Rina",
+      "start": 127.6,
+      "end": 134.4,
+      "text": "Hmm. Itu perlu kita lihat lagi, tapi nanti saja di luar meeting ini. Dimas, Jawa Timur sama Sulawesi?"
+    },
+    {
+      "speaker": "Dimas",
+      "start": 136.9,
+      "end": 145.7,
+      "text": "Oke. Jawa Timur itu kuat, Mbak, satu koma tiga miliar kalau digabung semua channel. Tapi saya mau catat, itu termasuk penjualan online di marketplace."
+    },
+    {
+      "speaker": "Rina",
+      "start": 148.1,
+      "end": 150.9,
+      "text": "Jadi total berapa semuanya kalau dijumlah?"
+    },
+    {
+      "speaker": "Dimas",
+      "start": 151.4,
+      "end": 158.9,
+      "text": "Kalau saya jumlah, kira-kira empat koma tiga miliar. Target kita empat koma lima, jadi kita kurang sekitar dua ratus juta."
+    },
+    {
+      "speaker": "Rina",
+      "start": 159.4,
+      "end": 166.5,
+      "text": "Oke, jadi kita ada di sekitar sembilan puluh enam persen dari target. Lumayan lah, tapi belum cukup. Dan Sulawesi?"
+    },
+    {
+      "speaker": "Dimas",
+      "start": 168.2,
+      "end": 174.0,
+      "text": "Sulawesi itu kecil, tujuh puluh juta saja, tapi tumbuh dua kali lipat dari bulan sebelumnya."
+    },
+    {
+      "speaker": "Rina",
+      "start": 176.5,
+      "end": 182.9,
+      "text": "Bagus. Oke, jadi pesan saya, Jabodetabek tolong dikejar dua deal itu ya, Budi. Jangan sampai geser lagi."
+    },
+    {
+      "speaker": "Budi",
+      "start": 184.2,
+      "end": 187.7,
+      "text": "Siap, Mbak. Minggu ini saya follow up langsung."
+    },
+    {
+      "speaker": "Sari",
+      "start": 188.6,
+      "end": 195.1,
+      "text": "Mbak, soal Sumatera, boleh saya tambah sedikit? Kemarin saya sempat ngobrol sama dua reseller besar di Medan."
+    },
+    {
+      "speaker": "Rina",
+      "start": 196.5,
+      "end": 198.6,
+      "text": "Boleh, apa kata mereka?"
+    },
+    {
+      "speaker": "Sari",
+      "start": 199.1,
+      "end": 209.6,
+      "text": "Mereka bilang sebenarnya produk kita masih dicari, cuma margin mereka tipis karena ongkos kirim. Kalau kita bisa kasih subsidi ongkir atau minimal order yang lebih besar, mereka mau tambah."
+    },
+    {
+      "speaker": "Rina",
+      "start": 210.5,
+      "end": 218.0,
+      "text": "Subsidi ongkir itu mahal, Sar. Tapi minimal order lebih besar mungkin bisa. Coba hitung dulu, berapa karton yang masuk akal."
+    },
+    {
+      "speaker": "Sari",
+      "start": 219.4,
+      "end": 222.9,
+      "text": "Oke, nanti saya hitung bareng Mas Dimas ya."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 224.4,
+      "end": 226.5,
+      "text": "Boleh, kirim saja datanya."
+    },
+    {
+      "speaker": "Rina",
+      "start": 227.5,
+      "end": 236.0,
+      "text": "Satu lagi, eh, untuk kuartal empat ini target kita naik sepuluh persen dibanding kuartal tiga. Itu dari direksi, jadi kita nggak bisa tawar."
+    },
+    {
+      "speaker": "Budi",
+      "start": 236.9,
+      "end": 242.1,
+      "text": "Sepuluh persen itu cukup berat juga, Mbak, apalagi bulan ini kita sudah kurang."
+    },
+    {
+      "speaker": "Rina",
+      "start": 243.0,
+      "end": 251.5,
+      "text": "Saya tahu. Makanya promo di November itu penting, dan dua deal korporat tadi juga harus masuk. Kalau dua-duanya jalan, kita masih bisa kejar."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 252.9,
+      "end": 256.7,
+      "text": "Kalau Desember biasanya kan memang naik karena akhir tahun."
+    },
+    {
+      "speaker": "Rina",
+      "start": 257.8,
+      "end": 266.6,
+      "text": "Betul, tapi jangan terlalu mengandalkan itu. Oke. Sekarang topik kedua, promo bundle. Kalian sudah lihat proposal yang saya kirim kemarin kan? Paket Hemat itu."
+    },
+    {
+      "speaker": "Sari",
+      "start": 267.1,
+      "end": 272.2,
+      "text": "Sudah, Mbak. Itu isinya tiga produk yang paling laku jadi satu paket, kan?"
+    },
+    {
+      "speaker": "Rina",
+      "start": 274.5,
+      "end": 281.6,
+      "text": "Iya, sabun cair, pembersih lantai, sama pelembut. Harganya kita buat sekitar lima belas persen lebih murah dibanding beli satuan."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 283.3,
+      "end": 291.8,
+      "text": "Kalau dari sisi margin, saya sudah hitung. Dengan diskon lima belas persen, margin kita masih di atas dua puluh persen. Jadi masih aman."
+    },
+    {
+      "speaker": "Rina",
+      "start": 293.6,
+      "end": 298.4,
+      "text": "Bagus. Jadi pertanyaannya sekarang, kapan kita mulai? Saya pikir awal bulan depan."
+    },
+    {
+      "speaker": "Budi",
+      "start": 299.3,
+      "end": 305.1,
+      "text": "Bulan depan itu November ya? Kalau tanggal satu November, itu hari Sabtu kalau nggak salah."
+    },
+    {
+      "speaker": "Rina",
+      "start": 307.7,
+      "end": 310.8,
+      "text": "Nggak masalah, justru bagus, weekend orang belanja."
+    },
+    {
+      "speaker": "Sari",
+      "start": 313.1,
+      "end": 317.9,
+      "text": "Tapi stoknya siap nggak? Kalau promo jalan terus barang kosong, kan malu."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 318.7,
+      "end": 327.5,
+      "text": "Untuk Jawa Timur sih nanti saya cek. Untuk pabrik, mereka bilang produksi tiga produk itu bisa kita naikkan dua puluh persen mulai pertengahan Oktober."
+    },
+    {
+      "speaker": "Sari",
+      "start": 328.6,
+      "end": 335.8,
+      "text": "Terus soal harga paketnya sendiri, Mbak. Lima belas persen itu sudah final, atau masih bisa kita tawar ke atas?"
+    },
+    {
+      "speaker": "Rina",
+      "start": 337.8,
+      "end": 347.3,
+      "text": "Saya sudah bandingkan dengan kompetitor. Mereka biasanya kasih sepuluh sampai dua belas persen untuk bundle. Jadi lima belas itu cukup menarik tanpa merusak harga satuan kita."
+    },
+    {
+      "speaker": "Budi",
+      "start": 349.3,
+      "end": 356.4,
+      "text": "Tapi jangan sampai pelanggan lama yang beli satuan merasa dirugikan, Mbak. Beberapa toko langganan saya itu sensitif soal harga."
+    },
+    {
+      "speaker": "Rina",
+      "start": 358.9,
+      "end": 366.0,
+      "text": "Betul, makanya paketnya hanya untuk penjualan online dan toko modern. Untuk distributor tradisional, kita kasih skema bonus karton saja."
+    },
+    {
+      "speaker": "Budi",
+      "start": 367.4,
+      "end": 372.8,
+      "text": "Oke, itu lebih aman. Nanti saya jelaskan ke toko-toko supaya mereka nggak salah paham."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 375.1,
+      "end": 378.9,
+      "text": "Terus untuk target penjualan paketnya sendiri, ada angkanya, Mbak?"
+    },
+    {
+      "speaker": "Rina",
+      "start": 380.8,
+      "end": 389.3,
+      "text": "Saya pikir kita target dua ribu paket di bulan pertama. Kalau lebih, bagus. Tapi itu angka awal saja, kita lihat reaksi pasar dulu."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 390.4,
+      "end": 395.9,
+      "text": "Dua ribu paket itu berarti sekitar enam ribu produk keluar dari gudang. Masih wajar."
+    },
+    {
+      "speaker": "Rina",
+      "start": 397.6,
+      "end": 404.4,
+      "text": "Oke, jadi dari sisi pasokan harusnya bisa. Jadi gimana, kita setuju ya? Paket Hemat mulai tanggal satu November."
+    },
+    {
+      "speaker": "Budi",
+      "start": 406.8,
+      "end": 408.8,
+      "text": "Setuju."
+    },
+    {
+      "speaker": "Sari",
+      "start": 411.0,
+      "end": 413.0,
+      "text": "Setuju juga, Mbak."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 414.6,
+      "end": 417.1,
+      "text": "Saya setuju, asal stok aman."
+    },
+    {
+      "speaker": "Rina",
+      "start": 418.8,
+      "end": 428.9,
+      "text": "Oke, jadi fix. Paket Hemat kita luncurkan tanggal satu November. Nah, untuk materi promonya, saya yang atur meeting dengan tim marketing, supaya banner sama copy-nya siap minggu depan."
+    },
+    {
+      "speaker": "Budi",
+      "start": 429.5,
+      "end": 432.6,
+      "text": "Perlu ada saya di meeting itu, Mbak?"
+    },
+    {
+      "speaker": "Rina",
+      "start": 433.6,
+      "end": 441.7,
+      "text": "Boleh ikut, tapi nggak wajib. Nanti saya kabari jadwalnya. Oke, lanjut. Soal iklan. Sari, kamu yang pegang Tokopedia Ads, gimana bulan lalu?"
+    },
+    {
+      "speaker": "Sari",
+      "start": 443.9,
+      "end": 453.0,
+      "text": "Iya. Jadi bulan lalu kita habiskan sekitar enam puluh delapan juta untuk Tokopedia Ads. Hasilnya, penjualan dari iklan itu sekitar tiga ratus tiga puluh juta."
+    },
+    {
+      "speaker": "Rina",
+      "start": 454.4,
+      "end": 457.5,
+      "text": "Berarti return-nya kira-kira empat koma delapan kali?"
+    },
+    {
+      "speaker": "Sari",
+      "start": 458.4,
+      "end": 466.2,
+      "text": "Iya, kurang lebih. Tapi yang bikin saya khawatir itu trennya. Dua minggu terakhir biaya per klik naik terus, sementara konversi turun."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 467.8,
+      "end": 472.9,
+      "text": "Itu karena banyak kompetitor ikut pasang iklan di kata kunci yang sama, kan?"
+    },
+    {
+      "speaker": "Sari",
+      "start": 474.9,
+      "end": 479.4,
+      "text": "Betul. Terutama kata kunci sabun cair, itu sudah mahal sekali sekarang."
+    },
+    {
+      "speaker": "Rina",
+      "start": 481.3,
+      "end": 485.8,
+      "text": "Jadi kalau kita terus naikkan budget, hasilnya belum tentu ikut naik."
+    },
+    {
+      "speaker": "Sari",
+      "start": 487.0,
+      "end": 491.2,
+      "text": "Iya, Mbak. Menurut saya sih sampai segitu saja sudah cukup."
+    },
+    {
+      "speaker": "Rina",
+      "start": 492.6,
+      "end": 499.1,
+      "text": "Kalau begitu, saya mau kita batasi. Gimana kalau maksimum lima puluh juta per bulan untuk Tokopedia Ads?"
+    },
+    {
+      "speaker": "Sari",
+      "start": 500.6,
+      "end": 506.1,
+      "text": "Lima puluh juta ya. Itu berarti turun sekitar delapan belas juta dari bulan lalu."
+    },
+    {
+      "speaker": "Rina",
+      "start": 508.2,
+      "end": 512.7,
+      "text": "Iya. Dan sisa budgetnya kita alihkan nanti untuk promo Paket Hemat."
+    },
+    {
+      "speaker": "Budi",
+      "start": 514.3,
+      "end": 519.4,
+      "text": "Masuk akal sih, Mbak. Daripada bakar uang di kata kunci yang sudah mahal."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 520.7,
+      "end": 527.9,
+      "text": "Saya setuju. Tapi kalau Sari lihat ada kata kunci yang konversinya bagus, boleh dialihkan di dalam batas itu kan?"
+    },
+    {
+      "speaker": "Sari",
+      "start": 529.4,
+      "end": 534.2,
+      "text": "Terus kalau Shopee Ads, Mbak? Itu masuk batas yang sama atau terpisah?"
+    },
+    {
+      "speaker": "Rina",
+      "start": 534.7,
+      "end": 543.5,
+      "text": "Shopee kita biarkan dulu seperti sekarang, cuma sekitar dua belas juta sebulan. Fokus kita yang Tokopedia karena itu yang paling besar dan paling boros."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 544.1,
+      "end": 550.9,
+      "text": "Menurut saya sebaiknya kita lihat juga iklan di media sosial. Kemarin saya lihat kompetitor banyak pakai kreator lokal."
+    },
+    {
+      "speaker": "Rina",
+      "start": 552.8,
+      "end": 559.0,
+      "text": "Itu menarik, tapi itu urusan tim marketing. Nanti saya angkat di meeting yang saya bilang tadi."
+    },
+    {
+      "speaker": "Sari",
+      "start": 561.6,
+      "end": 567.7,
+      "text": "Saya juga mau tanya, kalau batas harian dipakai habis sebelum jam dua siang, apa iklannya mati?"
+    },
+    {
+      "speaker": "Rina",
+      "start": 569.4,
+      "end": 576.2,
+      "text": "Ya mati, dan memang itu yang kita mau. Jadi kita tahu jam-jam paling efektif, dan bisa atur ulang."
+    },
+    {
+      "speaker": "Rina",
+      "start": 577.5,
+      "end": 586.3,
+      "text": "Boleh, selama totalnya nggak lewat lima puluh juta. Jadi keputusannya, Tokopedia Ads dibatasi lima puluh juta per bulan. Sari, tolong atur di dashboard-nya ya."
+    },
+    {
+      "speaker": "Sari",
+      "start": 587.2,
+      "end": 590.3,
+      "text": "Oke, Mbak, nanti saya set batas hariannya."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 591.9,
+      "end": 599.0,
+      "text": "Tapi Mbak, untuk bundle ini apakah kita perlu batasi periodenya? Misalnya cuma dua minggu, supaya orang terdorong beli cepat."
+    },
+    {
+      "speaker": "Rina",
+      "start": 601.6,
+      "end": 612.7,
+      "text": "Bagus pertanyaannya. Saya lebih suka satu bulan penuh, soalnya iklan dan banner butuh waktu untuk mulai ngefek. Nanti kita evaluasi di akhir bulan, dan kalau hasilnya jelek kita hentikan lebih cepat."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 614.8,
+      "end": 617.0,
+      "text": "Oke, itu masuk akal."
+    },
+    {
+      "speaker": "Sari",
+      "start": 618.6,
+      "end": 622.4,
+      "text": "Apakah reseller dapat harga yang sama dengan konsumen akhir?"
+    },
+    {
+      "speaker": "Rina",
+      "start": 624.7,
+      "end": 633.5,
+      "text": "Tidak, reseller tetap pakai harga reseller, tapi mereka dapat bonus karton tambahan kalau ambil paket dalam jumlah tertentu. Detailnya nanti kita bahas sama marketing."
+    },
+    {
+      "speaker": "Rina",
+      "start": 634.5,
+      "end": 640.6,
+      "text": "Bagus. Sekarang urusan klien. Budi, bagaimana dengan CV Sinar Abadi? Kemarin mereka tanya soal harga baru."
+    },
+    {
+      "speaker": "Budi",
+      "start": 642.2,
+      "end": 650.6,
+      "text": "Iya, Mbak. Pak Hartono dari Sinar Abadi minta kita kirim deck harga yang sudah diperbarui. Soalnya mereka mau rencanakan order untuk kuartal depan."
+    },
+    {
+      "speaker": "Rina",
+      "start": 653.2,
+      "end": 657.0,
+      "text": "Deck yang lama masih pakai harga bulan Juli kan?"
+    },
+    {
+      "speaker": "Budi",
+      "start": 658.7,
+      "end": 663.5,
+      "text": "Iya, belum ada penyesuaian untuk kenaikan bahan baku. Jadi harus diganti dulu."
+    },
+    {
+      "speaker": "Rina",
+      "start": 664.9,
+      "end": 669.1,
+      "text": "Oke, Dimas sudah kirim daftar harga yang baru ke kamu?"
+    },
+    {
+      "speaker": "Budi",
+      "start": 670.1,
+      "end": 675.6,
+      "text": "Sudah, Mas Dimas kirim kemarin sore. Tinggal saya masukkan ke deck, rapikan, terus kirim."
+    },
+    {
+      "speaker": "Rina",
+      "start": 677.2,
+      "end": 679.2,
+      "text": "Bisa selesai kapan?"
+    },
+    {
+      "speaker": "Budi",
+      "start": 681.7,
+      "end": 687.5,
+      "text": "Kalau hari Jumat bisa, Mbak. Hari ini sama besok saya masih ada kunjungan ke Bekasi."
+    },
+    {
+      "speaker": "Rina",
+      "start": 688.0,
+      "end": 693.5,
+      "text": "Oke, Jumat. Pastikan Pak Hartono dapat deck pricing yang terbaru sebelum akhir minggu ya."
+    },
+    {
+      "speaker": "Budi",
+      "start": 695.6,
+      "end": 698.4,
+      "text": "Siap, Mbak. Hari Jumat saya kirim."
+    },
+    {
+      "speaker": "Rina",
+      "start": 700.7,
+      "end": 705.8,
+      "text": "Bagus. Sekarang topik yang agak nggak enak. Sari, invoice dari PT Maju Jaya."
+    },
+    {
+      "speaker": "Sari",
+      "start": 708.2,
+      "end": 716.0,
+      "text": "Iya, Mbak. Jadi invoice itu nilainya seratus dua puluh juta, jatuh tempo sudah lebih dari empat puluh lima hari yang lalu."
+    },
+    {
+      "speaker": "Rina",
+      "start": 718.0,
+      "end": 721.2,
+      "text": "Empat puluh lima hari. Waduh. Sudah ditagih?"
+    },
+    {
+      "speaker": "Sari",
+      "start": 723.4,
+      "end": 730.8,
+      "text": "Sudah dua kali lewat email, Mbak. Sekali ditelepon, tapi yang angkat bagian admin, katanya masih menunggu persetujuan dari keuangan mereka."
+    },
+    {
+      "speaker": "Rina",
+      "start": 732.4,
+      "end": 734.6,
+      "text": "Siapa kontaknya di sana?"
+    },
+    {
+      "speaker": "Sari",
+      "start": 736.2,
+      "end": 739.7,
+      "text": "Ibu Wulan, kepala keuangan mereka. Tapi susah dihubungi."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 741.1,
+      "end": 745.9,
+      "text": "Mungkin kalau lewat orang sales yang biasa pegang mereka, lebih cepat, Sar."
+    },
+    {
+      "speaker": "Budi",
+      "start": 746.5,
+      "end": 751.6,
+      "text": "Iya, Pak Tomi itu dulu dekat dengan Ibu Wulan. Nanti saya kasih nomornya."
+    },
+    {
+      "speaker": "Sari",
+      "start": 753.9,
+      "end": 756.1,
+      "text": "Boleh, Mas. Terima kasih."
+    },
+    {
+      "speaker": "Rina",
+      "start": 757.8,
+      "end": 766.6,
+      "text": "Jadi Sari, tolong kamu follow up lagi invoice Maju Jaya itu, dan minggu ini harus ada kejelasan tanggal pembayaran. Kalau perlu saya ikut telepon."
+    },
+    {
+      "speaker": "Sari",
+      "start": 767.5,
+      "end": 772.6,
+      "text": "Siap, Mbak. Hari ini saya telepon lagi, dan saya kabari hasilnya di grup."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 774.1,
+      "end": 777.6,
+      "text": "Mbak, kalau mereka bayar cicil, apakah kita terima?"
+    },
+    {
+      "speaker": "Rina",
+      "start": 779.1,
+      "end": 787.2,
+      "text": "Boleh, asal ada jadwal tertulis. Dua atau tiga kali cicil, jangan lebih. Tapi itu nanti kita bicara setelah Sari tahu situasi mereka."
+    },
+    {
+      "speaker": "Sari",
+      "start": 788.5,
+      "end": 794.6,
+      "text": "Baik, Mbak. Saya tanyakan sekalian, apakah ada kendala di sistem pembayaran mereka atau memang sengaja ditunda."
+    },
+    {
+      "speaker": "Budi",
+      "start": 795.8,
+      "end": 800.6,
+      "text": "Dulu pernah mereka telat dua bulan juga, Sar, tapi akhirnya bayar penuh."
+    },
+    {
+      "speaker": "Sari",
+      "start": 802.2,
+      "end": 805.7,
+      "text": "Oke, itu informasi yang berguna. Terima kasih, Mas."
+    },
+    {
+      "speaker": "Rina",
+      "start": 807.5,
+      "end": 813.3,
+      "text": "Oke. Kalau sampai minggu depan belum ada kepastian, kita pertimbangkan hentikan pengiriman dulu ke mereka."
+    },
+    {
+      "speaker": "Budi",
+      "start": 815.1,
+      "end": 817.9,
+      "text": "Setuju, Mbak. Jangan sampai tambah piutang."
+    },
+    {
+      "speaker": "Rina",
+      "start": 819.4,
+      "end": 823.2,
+      "text": "Nah, sekarang stok. Dimas, ada masalah di gudang Surabaya?"
+    },
+    {
+      "speaker": "Dimas",
+      "start": 823.7,
+      "end": 833.1,
+      "text": "Iya, Mbak. Jadi ada selisih antara stok di sistem sama stok fisik di gudang Surabaya. Kemarin tim gudang hitung, ada sekitar 340 karton yang tidak cocok."
+    },
+    {
+      "speaker": "Rina",
+      "start": 834.1,
+      "end": 837.2,
+      "text": "Tiga ratus empat puluh karton itu banyak."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 838.1,
+      "end": 843.5,
+      "text": "Iya. Kemungkinan karena ada pengiriman keluar yang belum dicatat, tapi saya belum bisa pastikan."
+    },
+    {
+      "speaker": "Rina",
+      "start": 845.3,
+      "end": 851.1,
+      "text": "Ini penting sekali karena Paket Hemat nanti ambil dari gudang Surabaya juga untuk Jawa Timur."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 853.4,
+      "end": 856.5,
+      "text": "Betul. Makanya saya mau rapikan datanya dulu."
+    },
+    {
+      "speaker": "Rina",
+      "start": 858.7,
+      "end": 861.5,
+      "text": "Datanya apa saja yang kamu butuhkan?"
+    },
+    {
+      "speaker": "Dimas",
+      "start": 863.7,
+      "end": 871.2,
+      "text": "Saya perlu rekap pengiriman keluar tiga bulan terakhir, sama hasil hitung fisik terakhir. Dari situ baru kelihatan selisihnya dari mana."
+    },
+    {
+      "speaker": "Rina",
+      "start": 873.4,
+      "end": 875.4,
+      "text": "Kapan bisa siap?"
+    },
+    {
+      "speaker": "Dimas",
+      "start": 876.4,
+      "end": 881.5,
+      "text": "Hari Rabu saya bisa, Mbak. Data stok Surabaya lengkap, saya kirim ke grup."
+    },
+    {
+      "speaker": "Sari",
+      "start": 883.8,
+      "end": 890.9,
+      "text": "Mas Dimas, itu kira-kira penyebabnya bisa dari retur juga nggak? Karena bulan lalu ada retur lumayan banyak dari Gresik."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 892.9,
+      "end": 900.0,
+      "text": "Bisa jadi, Sar. Retur dari Gresik memang kadang barangnya balik tapi nggak langsung diinput. Itu juga akan saya cek."
+    },
+    {
+      "speaker": "Rina",
+      "start": 900.6,
+      "end": 907.4,
+      "text": "Dan kalau memang ada barang rusak di dalam, kita pisahkan dulu, jangan campur dengan stok yang siap jual."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 907.9,
+      "end": 912.1,
+      "text": "Setuju, Mbak. Saya sudah minta tim gudang buat rak terpisah."
+    },
+    {
+      "speaker": "Rina",
+      "start": 912.6,
+      "end": 917.4,
+      "text": "Oke, Rabu ya. Nanti kita pakai itu untuk hitung kebutuhan stok promo."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 919.5,
+      "end": 921.5,
+      "text": "Siap."
+    },
+    {
+      "speaker": "Rina",
+      "start": 922.5,
+      "end": 931.3,
+      "text": "Sekarang yang terakhir, soal laporan. Selama ini laporan mingguan kita itu dibuat di spreadsheet, dan jujur, setiap minggu kita habis waktu untuk copy-paste angka."
+    },
+    {
+      "speaker": "Sari",
+      "start": 932.0,
+      "end": 937.4,
+      "text": "Iya, itu betul banget, Mbak. Saya sendiri habis hampir dua jam tiap Minggu malam."
+    },
+    {
+      "speaker": "Budi",
+      "start": 939.2,
+      "end": 942.7,
+      "text": "Saya juga. Dan sering angkanya beda-beda antar versi."
+    },
+    {
+      "speaker": "Rina",
+      "start": 943.9,
+      "end": 951.4,
+      "text": "Nah, tim data sudah siapkan dashboard di Looker. Semua angka penjualan per region sudah masuk di sana, otomatis tiap malam."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 952.0,
+      "end": 957.1,
+      "text": "Saya sudah coba kemarin, Mbak. Lumayan bagus, kita bisa filter per produk juga."
+    },
+    {
+      "speaker": "Rina",
+      "start": 957.9,
+      "end": 964.1,
+      "text": "Jadi usul saya, mulai sekarang laporan mingguan kita ambil dari dashboard Looker, tidak pakai spreadsheet lagi."
+    },
+    {
+      "speaker": "Sari",
+      "start": 965.7,
+      "end": 968.5,
+      "text": "Saya setuju. Tapi kapan batas waktunya?"
+    },
+    {
+      "speaker": "Rina",
+      "start": 969.3,
+      "end": 977.4,
+      "text": "Setiap hari Senin pagi, sebelum jam sembilan, semua sudah update di Looker. Jadi pas meeting hari Senin kita sudah lihat datanya bareng."
+    },
+    {
+      "speaker": "Budi",
+      "start": 978.5,
+      "end": 981.9,
+      "text": "Kalau ada angka yang kurang sesuai gimana, Mbak?"
+    },
+    {
+      "speaker": "Rina",
+      "start": 983.9,
+      "end": 988.4,
+      "text": "Kamu catat komentar langsung di dashboard, nanti tim data yang cek."
+    },
+    {
+      "speaker": "Budi",
+      "start": 989.8,
+      "end": 991.8,
+      "text": "Oke, jelas."
+    },
+    {
+      "speaker": "Sari",
+      "start": 993.0,
+      "end": 1000.5,
+      "text": "Terus, Mbak, angka dari marketplace itu apakah ikut otomatis juga? Soalnya selama ini saya masih ambil manual dari seller center."
+    },
+    {
+      "speaker": "Rina",
+      "start": 1002.0,
+      "end": 1010.1,
+      "text": "Kata tim data, Tokopedia sama Shopee sudah tersambung. Yang belum itu penjualan dari toko offline kecil, itu masih harus diinput lewat form."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 1010.6,
+      "end": 1014.1,
+      "text": "Berarti form itu tetap harus diisi tiap minggu?"
+    },
+    {
+      "speaker": "Rina",
+      "start": 1015.4,
+      "end": 1021.5,
+      "text": "Iya, tapi cuma satu form, bukan lima spreadsheet seperti sekarang. Dan isinya cuma total per toko."
+    },
+    {
+      "speaker": "Budi",
+      "start": 1022.9,
+      "end": 1025.7,
+      "text": "Itu jauh lebih ringan sih. Oke."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 1026.5,
+      "end": 1031.7,
+      "text": "Satu pertanyaan lagi, apa tampilan lama masih boleh dipakai kalau ada yang kesulitan?"
+    },
+    {
+      "speaker": "Rina",
+      "start": 1032.4,
+      "end": 1038.5,
+      "text": "Dua minggu pertama boleh paralel, supaya kita yakin angkanya cocok. Setelah itu kita full pakai Looker."
+    },
+    {
+      "speaker": "Rina",
+      "start": 1040.9,
+      "end": 1045.7,
+      "text": "Jadi sepakat ya? Laporan mingguan pindah ke dashboard Looker, tenggatnya tiap Senin."
+    },
+    {
+      "speaker": "Sari",
+      "start": 1047.3,
+      "end": 1049.3,
+      "text": "Sepakat."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 1050.2,
+      "end": 1052.2,
+      "text": "Sepakat."
+    },
+    {
+      "speaker": "Budi",
+      "start": 1053.9,
+      "end": 1055.9,
+      "text": "Iya, sepakat, Mbak."
+    },
+    {
+      "speaker": "Rina",
+      "start": 1058.2,
+      "end": 1062.0,
+      "text": "Bagus. Oke, sebelum kita tutup, ada yang mau tambah?"
+    },
+    {
+      "speaker": "Dimas",
+      "start": 1062.5,
+      "end": 1067.6,
+      "text": "Satu saja, Mbak. Untuk pelatihan Looker, apakah tim data bisa kasih sesi singkat?"
+    },
+    {
+      "speaker": "Rina",
+      "start": 1068.1,
+      "end": 1074.6,
+      "text": "Bisa, nanti saya minta mereka lima belas menit setelah meeting Senin depan. Kita lihat bareng-bareng cara pakainya."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 1075.4,
+      "end": 1077.4,
+      "text": "Oke, makasih."
+    },
+    {
+      "speaker": "Sari",
+      "start": 1079.4,
+      "end": 1083.2,
+      "text": "Mbak, soal Sumatera tadi, apakah kita bahas minggu depan?"
+    },
+    {
+      "speaker": "Rina",
+      "start": 1084.0,
+      "end": 1089.8,
+      "text": "Iya, kita jadwalkan khusus. Kamu siapkan data ongkos kirim sama harga kompetitor di Palembang ya."
+    },
+    {
+      "speaker": "Sari",
+      "start": 1091.8,
+      "end": 1093.8,
+      "text": "Baik, Mbak."
+    },
+    {
+      "speaker": "Budi",
+      "start": 1095.7,
+      "end": 1103.8,
+      "text": "Mbak, satu hal lagi dari lapangan. Beberapa toko di Bandung bilang kemasan pembersih lantai yang baru itu agak gampang bocor kalau ditumpuk."
+    },
+    {
+      "speaker": "Rina",
+      "start": 1105.5,
+      "end": 1108.3,
+      "text": "Waduh, itu sudah dilaporkan ke pabrik?"
+    },
+    {
+      "speaker": "Budi",
+      "start": 1109.2,
+      "end": 1114.3,
+      "text": "Belum, Mbak. Saya baru dengar dari tiga toko, jadi belum tahu seberapa luas."
+    },
+    {
+      "speaker": "Rina",
+      "start": 1116.9,
+      "end": 1124.4,
+      "text": "Coba kumpulkan fotonya dulu, kirim ke saya, nanti saya teruskan ke bagian quality. Jangan sampai kejadian ini muncul pas promo."
+    },
+    {
+      "speaker": "Budi",
+      "start": 1126.6,
+      "end": 1130.0,
+      "text": "Oke, saya minta toko kirim foto hari ini."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 1131.6,
+      "end": 1138.1,
+      "text": "Kalau memang bocor, mungkin bisa kita ganti kardus yang lebih tebal dulu. Biasanya itu masalahnya di tumpukan."
+    },
+    {
+      "speaker": "Rina",
+      "start": 1139.0,
+      "end": 1144.1,
+      "text": "Iya, tapi itu urusan pabrik. Kita cukup pastikan informasinya sampai. Oke, ada lagi?"
+    },
+    {
+      "speaker": "Sari",
+      "start": 1146.0,
+      "end": 1152.8,
+      "text": "Soal cuti akhir tahun, Mbak. Apakah mulai bisa kita bicarakan? Soalnya beberapa dari kita sudah mau beli tiket."
+    },
+    {
+      "speaker": "Rina",
+      "start": 1154.1,
+      "end": 1164.2,
+      "text": "Boleh, tapi jangan sekarang, nanti kita atur biar nggak ada dua orang cuti di minggu yang sama. Kirim saja tanggal yang kalian mau lewat chat, nanti saya susun."
+    },
+    {
+      "speaker": "Sari",
+      "start": 1166.0,
+      "end": 1168.0,
+      "text": "Siap, Mbak."
+    },
+    {
+      "speaker": "Budi",
+      "start": 1169.1,
+      "end": 1171.1,
+      "text": "Siap."
+    },
+    {
+      "speaker": "Rina",
+      "start": 1172.9,
+      "end": 1186.7,
+      "text": "Oke, kalau nggak ada lagi, saya rangkum sedikit. Angka bulan lalu sedikit di bawah target, tapi ada dua deal yang tinggal tutup. Paket Hemat jalan awal bulan depan, iklan kita rem, dan kita pindah ke Looker. Terima kasih semuanya."
+    },
+    {
+      "speaker": "Budi",
+      "start": 1187.3,
+      "end": 1189.3,
+      "text": "Terima kasih, Mbak."
+    },
+    {
+      "speaker": "Sari",
+      "start": 1190.4,
+      "end": 1192.4,
+      "text": "Terima kasih semua."
+    },
+    {
+      "speaker": "Dimas",
+      "start": 1195.0,
+      "end": 1197.4,
+      "text": "Oke, sampai ketemu hari Senin."
+    }
+  ]
+}
