@@ -10,6 +10,7 @@
   --bg: #ffffff;
   --panel: #f4f5f7;
   --well: #e7e9ed;
+  --trough: #e7e9ed;
   --raised: #ffffff;
   --dialog: #ffffff;
   --line: #e1e4e9;
@@ -42,6 +43,7 @@
     --bg: #121418;
     --panel: #1a1d22;
     --well: #121418;
+    --trough: #2a2f36;
     --raised: #22262c;
     --dialog: #22262c;
     --line: #2e333a;
@@ -94,6 +96,7 @@ select { height: 32px; border: 1px solid var(--line); border-radius: 8px; paddin
 .icon-btn { width: 38px; height: 38px; display: inline-grid; place-items: center; padding: 0; border-radius: 10px; border: 1px solid var(--line); background: var(--raised); }
 .icon-btn.small { width: 30px; height: 30px; border-radius: 8px; }
 .stop-mark { display: inline-flex; color: var(--record-mark); }
+.btn-primary .stop-mark { color: var(--record); }
 
 /* Shell */
 .app { display: flex; height: 100%; }
@@ -125,7 +128,7 @@ select { height: 32px; border: 1px solid var(--line); border-radius: 8px; paddin
 .meeting-status { flex: none; min-width: 40px; text-align: right; }
 .meeting-status.alert { color: var(--record-text); }
 .meeting-status.live { color: var(--record-text); font-weight: 700; }
-.strip { flex: 1; display: flex; gap: 1px; height: 4px; border-radius: 2px; overflow: hidden; background: var(--well); }
+.strip { flex: 1; display: flex; gap: 1px; height: 4px; border-radius: 2px; overflow: hidden; background: var(--trough); }
 .strip > span { flex: none; height: 100%; }
 
 /* Meeting header and menus */
@@ -150,6 +153,7 @@ select { height: 32px; border: 1px solid var(--line); border-radius: 8px; paddin
 .lanes { display: grid; grid-template-columns: 132px minmax(0, 1fr); gap: 0 12px; }
 .lane-names { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .lane-name { height: 16px; display: flex; align-items: center; gap: 6px; border: 0; background: none; padding: 0; font-size: 13px; text-align: left; white-space: nowrap; overflow: hidden; }
+.lane-name:focus-visible { outline-offset: -2px; }
 .lane-name strong { font-weight: 700; overflow: hidden; text-overflow: ellipsis; }
 .lane-name .share { color: var(--muted); font-variant-numeric: tabular-nums; }
 .lane-input { height: 22px; margin: -3px 0; width: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 0 6px; background: var(--raised); font-size: 13px; }
@@ -181,7 +185,7 @@ select { height: 32px; border: 1px solid var(--line); border-radius: 8px; paddin
 .topic-title { font-size: 15px; font-weight: 700; color: var(--ink); }
 .action-item { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 10px; align-items: start; }
 .avatar { width: 24px; height: 24px; border-radius: 999px; display: grid; place-items: center; font-size: 11px; font-weight: 800; color: var(--on-speaker); }
-.avatar.unknown { background: var(--well); color: var(--muted); }
+.avatar.unknown { background: var(--trough); color: var(--muted); }
 .action-body { display: flex; flex-direction: column; line-height: 1.45; }
 .action-meta { font-size: 13px; color: var(--muted); }
 .editable { border-radius: 4px; }
@@ -218,7 +222,7 @@ select { height: 32px; border: 1px solid var(--line); border-radius: 8px; paddin
 .activity-track { position: relative; height: 22px; border-radius: 6px; background: var(--panel); overflow: hidden; }
 .activity-track > span { position: absolute; top: 0; bottom: 0; min-width: 2px; border-radius: 4px; }
 .bars { display: flex; align-items: flex-end; gap: 2px; height: 20px; }
-.bars > span { width: 4px; border-radius: 1px; background: var(--well); }
+.bars > span { width: 4px; border-radius: 1px; background: var(--trough); }
 .notice { font-size: 13px; color: var(--muted); }
 .notice .link { border: 0; background: none; padding: 0; color: var(--focus); text-decoration: underline; text-underline-offset: 2px; }
 .draft { display: flex; flex-direction: column; gap: 8px; padding-top: 20px; border-top: 1px solid var(--divider); }
@@ -232,7 +236,7 @@ select { height: 32px; border: 1px solid var(--line); border-radius: 8px; paddin
 .progress > button { align-self: flex-start; }
 .progress-row { display: flex; justify-content: space-between; gap: 12px; }
 .stage { font-weight: 600; }
-.track { height: 6px; border-radius: 999px; background: var(--well); overflow: hidden; }
+.track { height: 6px; border-radius: 999px; background: var(--trough); overflow: hidden; }
 .track > div { height: 100%; background: var(--inverse); transition: width 0.2s; }
 .track.indeterminate > div { width: 30%; animation: slide 1.2s ease-in-out infinite; }
 @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }

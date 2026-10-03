@@ -37,7 +37,14 @@ export function SetupScreen({ missing, onDone }: { missing: MissingModel[]; onDo
                 <span>{m.label}</span>
                 <span className="muted num">{describe(p)}</span>
               </div>
-              <div className="track">
+              <div
+                className="track"
+                role="progressbar"
+                aria-label={m.label}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={p?.total ? Math.round((100 * p.done) / p.total) : undefined}
+              >
                 <div style={{ width: `${p?.total ? (100 * p.done) / p.total : 0}%` }} />
               </div>
             </li>

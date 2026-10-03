@@ -60,6 +60,7 @@ export const S = {
   } as Record<string, string>,
   clips: (done: number, total: number) => `${done} of ${total} clips`,
   keepWorking: "You can keep using the app or record another meeting.",
+  transcriptionProgress: "Transcription progress",
 
   failedTitle: "Transcription failed",
   cancelledTitle: "Transcription cancelled",

@@ -23,7 +23,14 @@ export function ProgressPane({ meta, progress, onCancel }: Props) {
             {clips && <span className="muted num">{S.clips(clips.done, clips.total)}</span>}
           </div>
         )}
-        <div className={clips ? "track" : "track indeterminate"}>
+        <div
+          className={clips ? "track" : "track indeterminate"}
+          role="progressbar"
+          aria-label={S.transcriptionProgress}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={clips ? Math.round((100 * clips.done) / clips.total) : undefined}
+        >
           <div style={clips ? { width: `${(100 * clips.done) / clips.total}%` } : undefined} />
         </div>
         {!queued && <p className="muted">{S.keepWorking}</p>}
