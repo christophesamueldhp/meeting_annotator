@@ -1,6 +1,6 @@
 //! Tauri command and event layer; the logic lives in the other modules.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -130,6 +130,27 @@ fn readable_notes(lib: &Library, id: &str) -> Option<StoredNotes> {
     })
 }
 
+/// Slices per meeting in the sidebar strip.
+pub const STRIP_BUCKETS: usize = 48;
+
+/// Sidebar strips of every finished meeting; an unreadable transcript is skipped.
+fn strips(lib: &Library) -> anyhow::Result<HashMap<String, Vec<Option<u8>>>> {
+    let mut out = HashMap::new();
+    for meta in lib.list()? {
+        if meta.status != Status::Ready {
+            continue;
+        }
+        match lib.load_transcript(&meta.id) {
+            Ok(Some(t)) => {
+                out.insert(meta.id, library::speaker_strip(&t, STRIP_BUCKETS));
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("ignoring unreadable transcript of meeting {}: {e:#}", meta.id),
+        }
+    }
+    Ok(out)
+}
+
 fn set_title(app: &AppHandle, title: &str) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.set_title(title);
@@ -182,6 +203,12 @@ pub fn list_meetings(state: State<AppState>) -> Res<Vec<Meta>> {
 #[tauri::command]
 pub fn get_meeting(state: State<AppState>, id: String) -> Res<MeetingDetail> {
     detail(&state.library, &id).map_err(err)
+}
+
+/// `async` so reading every transcript happens off the main thread.
+#[tauri::command(async)]
+pub fn meeting_strips(state: State<'_, AppState>) -> Res<HashMap<String, Vec<Option<u8>>>> {
+    strips(&state.library).map_err(err)
 }
 
 /// The API key and VAD model for the live draft; `None` with the local engine.
@@ -639,6 +666,30 @@ pub fn open_system_audio_settings() -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_cover_ready_meetings_and_skip_unreadable_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("meetings");
+        let lib = Library::new(&root);
+        let one_speaker = crate::library::tests::transcript(&["spk0"]);
+        let ready = lib
+            .create("A", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        lib.save_transcript(&ready.id, &one_speaker).unwrap();
+        let broken = lib
+            .create("B", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        fs::write(root.join(&broken.id).join("transcript.json"), "{").unwrap();
+        let failed = lib
+            .create("C", Source::Recorded, "wav", None, Status::Failed)
+            .unwrap();
+        lib.save_transcript(&failed.id, &one_speaker).unwrap();
+
+        let got = strips(&lib).unwrap();
+        assert_eq!(got.keys().collect::<Vec<_>>(), vec![&ready.id]);
+        assert_eq!(got[&ready.id].len(), STRIP_BUCKETS);
+    }
 
     fn write_wav(path: &Path, samples: &[i16]) {
         let spec = hound::WavSpec {

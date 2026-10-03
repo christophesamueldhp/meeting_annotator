@@ -70,6 +70,7 @@ pub fn run() {
             commands::download_models,
             commands::list_meetings,
             commands::get_meeting,
+            commands::meeting_strips,
             commands::start_recording,
             commands::stop_recording,
             commands::import_audio,

@@ -419,6 +419,46 @@ pub fn speakers(meta: &Meta, t: &Transcript) -> Vec<Speaker> {
     out
 }
 
+/// Who talks most in each of `buckets` equal slices of the meeting, as an index into
+/// `speakers(meta, t)` (first appearance order); `None` where nobody talks.
+pub fn speaker_strip(t: &Transcript, buckets: usize) -> Vec<Option<u8>> {
+    let mut order: Vec<&str> = Vec::new();
+    for seg in &t.segments {
+        if !order.contains(&seg.speaker.as_str()) {
+            order.push(&seg.speaker);
+        }
+    }
+    let last_end = t.segments.iter().map(|s| s.end).fold(0.0, f64::max);
+    let duration = if t.audio.duration_s > 0.0 {
+        t.audio.duration_s
+    } else {
+        last_end
+    };
+    if duration <= 0.0 {
+        return vec![None; buckets];
+    }
+    let width = duration / buckets as f64;
+    (0..buckets)
+        .map(|b| {
+            let (lo, hi) = (b as f64 * width, (b + 1) as f64 * width);
+            let mut talk = vec![0.0_f64; order.len()];
+            for seg in &t.segments {
+                let overlap = seg.end.min(hi) - seg.start.max(lo);
+                if overlap > 0.0 {
+                    let i = order.iter().position(|s| *s == seg.speaker).expect("listed above");
+                    talk[i] += overlap;
+                }
+            }
+            talk.iter()
+                .enumerate()
+                .filter(|(_, t)| **t > 0.0)
+                // On equal talk time the earlier speaker wins.
+                .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
+                .map(|(i, _)| u8::try_from(i).unwrap_or(u8::MAX))
+        })
+        .collect()
+}
+
 /// Copy of the transcript with display names in place of labels, for export.
 pub fn named(meta: &Meta, t: &Transcript) -> Transcript {
     let mut t = t.clone();
@@ -470,6 +510,51 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::new(dir.path().join("meetings"));
         (dir, lib)
+    }
+
+    #[test]
+    fn strip_marks_who_talks_most_per_slice() {
+        // Segments of one second at 0, 1 and 2; the meeting is 9 s long.
+        let t = transcript(&["spk1", "spk0", "spk1"]);
+        assert_eq!(speaker_strip(&t, 3), vec![Some(0), None, None]);
+        assert_eq!(
+            speaker_strip(&t, 9),
+            vec![Some(0), Some(1), Some(0), None, None, None, None, None, None]
+        );
+    }
+
+    #[test]
+    fn strip_indexes_follow_the_speakers_order() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let t = transcript(&["spk1", "spk0", "spk2"]);
+        let labels: Vec<String> = speakers(&m, &t).into_iter().map(|s| s.label).collect();
+        let strip = speaker_strip(&t, 9);
+        for (i, seg) in t.segments.iter().enumerate() {
+            assert_eq!(labels[strip[i].unwrap() as usize], seg.speaker);
+        }
+    }
+
+    #[test]
+    fn strip_ties_go_to_the_earlier_speaker() {
+        let t = transcript(&["spk0", "spk1"]);
+        assert_eq!(speaker_strip(&t, 1), vec![Some(0)]);
+    }
+
+    #[test]
+    fn strip_of_an_empty_transcript_is_silent() {
+        let mut t = transcript(&["spk0"]);
+        t.segments.clear();
+        assert_eq!(speaker_strip(&t, 2), vec![None, None]);
+    }
+
+    #[test]
+    fn strip_falls_back_to_the_last_segment_end() {
+        let mut t = transcript(&["spk0", "spk1"]);
+        t.audio.duration_s = 0.0;
+        assert_eq!(speaker_strip(&t, 2), vec![Some(0), Some(1)]);
     }
 
     #[test]
