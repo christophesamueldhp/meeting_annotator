@@ -1,7 +1,7 @@
 # Sub-project 3a — Meeting Notes
 
 **Date:** 2026-10-03
-**Status:** Approved (design)
+**Status:** Implemented
 **Roadmap:** `2026-09-25-rebuild-roadmap-design.md` (§5 sub-project 3, §7 cloud option)
 **Builds on:** `2026-09-27-desktop-app-design.md` (meeting library, export), `2026-09-26-core-pipeline-design.md` (OpenRouter client)
 
@@ -189,3 +189,5 @@ pub fn generate(lines: &[Line], lang: NotesLang, llm: &dyn LlmEngine) -> Result<
 - An unreadable `notes.json` is ignored (logged to stderr), so it cannot hide the transcript or block export.
 - The notes are hidden while (re)generating, so edits cannot be made and then silently overwritten.
 - `eval/meeting_eval/notes.py` still lists the four candidates; re-running the comparison above needs them back on `NOTES_MODELS`.
+
+**Manual check in the app (2026-10-03, debug bundle of 6632c63):** passed, as reported by the user: notes generated in Indonesian and English (meetings `1791011232838` and `1791010533624`, model `deepseek/deepseek-v3.2`), an item edited and one cleared, Regenerate asked for confirmation after the edit, and the Markdown and Word exports showed the notes before the transcript.
