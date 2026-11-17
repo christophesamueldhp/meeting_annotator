@@ -172,6 +172,8 @@ The Markdown export groups consecutive segments of the same speaker under `**spk
 
   The changes: audio is resampled while it is decoded (no full copy at the native rate, and none for a 16 kHz file), offline voice detection keeps only times, and the echo-cancelled mic is dropped before the system track is diarized. The single-track peak did not move. The harness samples memory only at stage starts, so where it occurs is inferred: most likely inside the diarizer (sherpa-onnx), which ran for most of the 17-30 min, not in the audio copies. The dual-track and M4A peaks came from those copies.
 
+  Follow-up measurement (2026-11-17, single track, same harness, looped speech): the peak footprint was 256 MB at 10 min, 308 MB at 20 min and 421 MB at 40 min. That fits about 200 MB that does not depend on length (models, ONNX Runtime), about 4.8 MB per minute (3.8 MB of it the one f32 copy of the audio) and a part that grows with the square of the length, 24 MB at 40 min and a few hundred MB at 2 h. Resident memory rose only during the diarize stage, so the quadratic part is the diarizer's clustering over all speaker embeddings. The pipeline itself holds one copy of the audio on this path; lowering the single-track peak further would mean diarizing in parts, which changes speaker assignment and is not planned.
+
 ## 6. Testing
 
 1. **Unit tests (pure logic, no models):**
