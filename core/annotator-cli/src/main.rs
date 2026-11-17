@@ -25,7 +25,7 @@ use annotator_core::vad::{SileroStream, SileroVad};
 #[command(
     name = "annotator",
     version,
-    about = "On-device meeting transcription with speaker separation"
+    about = "Meeting transcription with speaker separation, with local Whisper or OpenRouter"
 )]
 struct Cli {
     #[command(subcommand)]
