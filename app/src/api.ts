@@ -129,6 +129,8 @@ export interface DraftLine {
 
 /** Error text `start_recording` returns when macOS blocks the microphone. */
 export const PERMISSION_DENIED = "microphone-permission-denied";
+/** Recording warning: the microphone is silent while system audio arrives; the recording goes on. */
+export const MIC_SILENT = "microphone-silent";
 /** Error text when macOS blocks system-audio recording. */
 export const SYSTEM_PERMISSION_DENIED = "system-audio-permission-denied";
 

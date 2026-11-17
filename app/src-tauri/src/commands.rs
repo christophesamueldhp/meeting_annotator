@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -251,6 +251,7 @@ fn start_track(
     path: &Path,
     t0: Instant,
     live: Option<&(String, PathBuf)>,
+    system_sound: Option<Arc<AtomicBool>>,
     id: &str,
 ) -> anyhow::Result<Recorder> {
     let sender = live.map(|(api_key, vad_model)| {
@@ -282,6 +283,7 @@ fn start_track(
         path,
         t0,
         sender,
+        system_sound,
         move |rms| {
             let _ = level_app.emit(RECORDING_LEVEL, Level { track, rms });
         },
@@ -299,15 +301,29 @@ fn start_session(
     live: Option<&(String, PathBuf)>,
 ) -> anyhow::Result<Session> {
     let t0 = Instant::now();
-    let mic = start_track(app, Track::Mic, &lib.audio_path(meta), t0, live, &meta.id)?;
-    let system = match lib.system_audio_path(meta) {
-        Some(path) => match start_track(app, Track::System, &path, t0, live, &meta.id) {
-            Ok(r) => Some(r),
-            Err(e) => {
-                let _ = mic.stop();
-                return Err(e);
+    let system_path = lib.system_audio_path(meta);
+    let system_sound = system_path
+        .as_ref()
+        .map(|_| Arc::new(AtomicBool::new(false)));
+    let mic = start_track(
+        app,
+        Track::Mic,
+        &lib.audio_path(meta),
+        t0,
+        live,
+        system_sound.clone(),
+        &meta.id,
+    )?;
+    let system = match system_path {
+        Some(path) => {
+            match start_track(app, Track::System, &path, t0, live, system_sound, &meta.id) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    let _ = mic.stop();
+                    return Err(e);
+                }
             }
-        },
+        }
         None => None,
     };
     Ok(Session {
