@@ -3,6 +3,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -216,6 +218,8 @@ pub fn mix(a: &Path, b: &Path, out: &Path) -> Result<()> {
 /// Error texts the UI recognizes to offer opening the macOS privacy settings.
 pub const PERMISSION_DENIED: &str = "microphone-permission-denied";
 pub const SYSTEM_PERMISSION_DENIED: &str = "system-audio-permission-denied";
+/// Warning the UI shows without stopping: the microphone is silent while system audio arrives.
+pub const MIC_SILENT: &str = "microphone-silent";
 const LEVEL_INTERVAL: Duration = Duration::from_millis(100);
 /// How long the microphone must be exactly silent (real mics always carry some noise) before
 /// we suspect macOS denied access without reporting an error.
@@ -235,12 +239,14 @@ pub struct Recorder {
 
 impl Recorder {
     /// Starts capturing `track` into `path`. The file is padded to begin at `t0`, and `live`
-    /// receives the 16 kHz audio as it is written.
+    /// receives the 16 kHz audio as it is written. `system_sound` is shared by the two tracks
+    /// of an online recording: the system track sets it once it carries sound.
     pub fn start(
         track: Track,
         path: &Path,
         t0: Instant,
         live: Option<Sender<Vec<f32>>>,
+        system_sound: Option<Arc<AtomicBool>>,
         on_level: impl Fn(f32) + Send + 'static,
         on_error: impl Fn(String) + Send + 'static,
     ) -> Result<Self> {
@@ -308,8 +314,17 @@ impl Recorder {
         .map_err(|e| start_err(track, e))?;
         stream.play().map_err(|e| start_err(track, e))?;
         // Spawned only after play() succeeds, so a failed play() doesn't leave an orphaned writer thread.
-        let writer =
-            thread::spawn(move || write_loop(rx, sink, channels, track, &on_level, &on_error));
+        let writer = thread::spawn(move || {
+            write_loop(
+                rx,
+                sink,
+                channels,
+                track,
+                system_sound.as_deref(),
+                &on_level,
+                &on_error,
+            )
+        });
         Ok(Self {
             stream,
             writer,
@@ -350,6 +365,7 @@ fn write_loop(
     mut sink: WavSink,
     channels: usize,
     track: Track,
+    system_sound: Option<&AtomicBool>,
     on_level: &dyn Fn(f32),
     on_error: &dyn Fn(String),
 ) -> Result<f64> {
@@ -370,13 +386,29 @@ fn write_loop(
                     continue; // drain the channel but stop touching the sink and the level meter
                 }
                 let mono = downmix(&data, channels);
+                if let (Track::System, Some(sound)) = (track, system_sound)
+                    && !sound.load(Ordering::Relaxed)
+                    && mono.iter().any(|&s| s != 0.0)
+                {
+                    sound.store(true, Ordering::Relaxed);
+                }
                 if checking_mic {
                     if mono.iter().any(|&s| s != 0.0) {
                         checking_mic = false;
                     } else {
                         silent_frames += mono.len() as u64;
                         if silent_frames >= mic_silence_frames {
-                            on_error(PERMISSION_DENIED.to_string());
+                            // With system audio arriving, a muted microphone is the likelier
+                            // cause and the meeting is still worth recording.
+                            let online = system_sound.is_some_and(|s| s.load(Ordering::Relaxed));
+                            on_error(
+                                if online {
+                                    MIC_SILENT
+                                } else {
+                                    PERMISSION_DENIED
+                                }
+                                .to_string(),
+                            );
                             checking_mic = false;
                         }
                     }
@@ -676,6 +708,7 @@ mod tests {
             sink,
             2,
             Track::Mic,
+            None,
             &|l| levels.lock().unwrap().push(l),
             &|e| errors.lock().unwrap().push(e),
         )
@@ -702,7 +735,7 @@ mod tests {
         }
         drop(tx);
         let errors = std::sync::Mutex::new(Vec::new());
-        write_loop(rx, sink, 1, Track::Mic, &|_| {}, &|e| {
+        write_loop(rx, sink, 1, Track::Mic, None, &|_| {}, &|e| {
             errors.lock().unwrap().push(e)
         })
         .unwrap();
@@ -710,6 +743,39 @@ mod tests {
             errors.into_inner().unwrap(),
             vec![PERMISSION_DENIED.to_string()]
         );
+    }
+
+    #[test]
+    fn write_loop_only_warns_about_a_silent_mic_while_system_audio_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let system_sound = AtomicBool::new(false);
+        let system = WavSink::create(&dir.path().join("s.wav"), 16_000).unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Msg::Audio(vec![0.5f32; 100])).unwrap();
+        drop(tx);
+        write_loop(
+            rx,
+            system,
+            1,
+            Track::System,
+            Some(&system_sound),
+            &|_| {},
+            &|_| {},
+        )
+        .unwrap();
+
+        let mic = WavSink::create(&dir.path().join("a.wav"), 16_000).unwrap();
+        let (tx, rx) = mpsc::channel();
+        for chunk in vec![0.0f32; 33_600].chunks(1_600) {
+            tx.send(Msg::Audio(chunk.to_vec())).unwrap();
+        }
+        drop(tx);
+        let errors = std::sync::Mutex::new(Vec::new());
+        write_loop(rx, mic, 1, Track::Mic, Some(&system_sound), &|_| {}, &|e| {
+            errors.lock().unwrap().push(e)
+        })
+        .unwrap();
+        assert_eq!(errors.into_inner().unwrap(), vec![MIC_SILENT.to_string()]);
     }
 
     #[test]
@@ -725,7 +791,7 @@ mod tests {
         }
         drop(tx);
         let errors = std::sync::Mutex::new(Vec::new());
-        write_loop(rx, sink, 1, Track::Mic, &|_| {}, &|e| {
+        write_loop(rx, sink, 1, Track::Mic, None, &|_| {}, &|e| {
             errors.lock().unwrap().push(e)
         })
         .unwrap();
@@ -743,7 +809,7 @@ mod tests {
         let errors = std::sync::Mutex::new(Vec::new());
         thread::scope(|scope| {
             let handle = scope.spawn(|| {
-                write_loop(rx, sink, 1, Track::System, &|_| {}, &|e| {
+                write_loop(rx, sink, 1, Track::System, None, &|_| {}, &|e| {
                     errors.lock().unwrap().push(e)
                 })
             });

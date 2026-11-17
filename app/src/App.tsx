@@ -4,6 +4,7 @@ import {
   api,
   errorText,
   events,
+  MIC_SILENT,
   PERMISSION_DENIED,
   SYSTEM_PERMISSION_DENIED,
   type JobProgress,
@@ -106,6 +107,10 @@ function Main() {
   });
   useEvent(events.jobProgress, (p) => setProgress((all) => ({ ...all, [p.id]: p })));
   useEvent(events.recordingError, (message) => {
+    if (message === MIC_SILENT) {
+      setToast(S.micSilent);
+      return;
+    }
     if (!blocked(message)) setToast(message);
     void stopRecording(recording?.speakers ?? null);
   });

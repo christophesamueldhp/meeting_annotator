@@ -31,6 +31,7 @@ export const S = {
   notice: "Let everyone in the meeting know it is being recorded.",
   micBlockedTitle: "Microphone access is off",
   micBlockedBody: "Allow Meeting Annotator to use the microphone in System Settings, then press Record again.",
+  micSilent: "The microphone is silent. Check that it isn't muted and that Meeting Annotator may use it in System Settings. The recording continues with the meeting audio.",
   openSettings: "Open System Settings",
   recordingMode: "Recording mode",
   inPerson: "In person",
