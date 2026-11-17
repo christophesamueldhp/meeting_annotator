@@ -59,6 +59,7 @@ function Main() {
   const [meetings, setMeetings] = useState<Meta[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
+  const [stopping, setStopping] = useState(false);
   const [progress, setProgress] = useState<Record<string, JobProgress>>({});
   const [toast, setToast] = useState<string | null>(null);
   const [micBlocked, setMicBlocked] = useState(false);
@@ -129,6 +130,9 @@ function Main() {
   }
 
   async function stopRecording(numSpeakers: number | null) {
+    // The Stop buttons and the recording-error handler all end here; one stop at a time.
+    if (stopping) return;
+    setStopping(true);
     // Clear only after the backend confirms, so the pane doesn't flash to StatusPane
     // in between (meta.status is still "recording" until this resolves).
     try {
@@ -142,6 +146,7 @@ function Main() {
       fail(e);
     }
     setRecording(null);
+    setStopping(false);
   }
 
   async function importFile() {
@@ -198,11 +203,12 @@ function Main() {
         speakers={recording.speakers}
         onSpeakersChange={(n) => setRecording((r) => r && { ...r, speakers: n })}
         onStop={stopRecording}
+        stopping={stopping}
         onOpenSystemSettings={() => api.openSystemAudioSettings().catch(fail)}
       />
     );
   } else if (meta.status === "recording") {
-    pane = <RecordingElsewhere key={meta.id} meta={meta} onStop={() => stopRecording(null)} />;
+    pane = <RecordingElsewhere key={meta.id} meta={meta} stopping={stopping} onStop={() => stopRecording(null)} />;
   } else if (meta.status === "queued" || meta.status === "transcribing") {
     pane = <ProgressPane meta={meta} progress={progress[meta.id]} onCancel={() => api.cancelJob(meta.id).catch(fail)} />;
   } else if (meta.status === "ready") {

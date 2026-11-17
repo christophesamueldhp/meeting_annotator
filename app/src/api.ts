@@ -24,6 +24,8 @@ export interface Segment {
   start: number;
   end: number;
   text: string;
+  /** The clip could not be transcribed; `text` holds a marker. */
+  failed?: boolean;
 }
 
 export interface Transcript {
@@ -64,11 +66,15 @@ export interface StoredNotes {
   model: string;
   created_at: number;
   edited: boolean;
+  /** Written from an earlier transcript; left out of exports until regenerated. */
+  outdated: boolean;
 }
 
 export interface MeetingDetail {
   meta: Meta;
   transcript: Transcript | null;
+  /** Why the stored transcript could not be read. */
+  transcript_error: string | null;
   speakers: Speaker[];
   audio_path: string;
   notes: StoredNotes | null;

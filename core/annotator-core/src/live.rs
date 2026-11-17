@@ -2,6 +2,7 @@ use crate::Result;
 use crate::asr::{AsrEngine, AsrOptions};
 use crate::audio;
 use crate::filters::is_hallucination;
+use crate::pipeline::CancelToken;
 use crate::vad::{StreamingVad, Utterance};
 
 /// A provisional draft line. Live events carry no speaker labels; the final pass over the full
@@ -43,7 +44,10 @@ impl<'a> LiveSession<'a> {
     fn transcribe(&self, utterances: Vec<Utterance>) -> Vec<Result<LiveEvent>> {
         let mut events = Vec::new();
         for (start, samples) in utterances {
-            match self.asr.transcribe(&samples, &self.opts) {
+            match self
+                .asr
+                .transcribe(&samples, &self.opts, &CancelToken::default())
+            {
                 Ok(text) => {
                     let text = text.trim().to_owned();
                     if !is_hallucination(&text) {
@@ -96,7 +100,12 @@ mod tests {
 
     struct Words(&'static str);
     impl AsrEngine for Words {
-        fn transcribe(&self, _clip: &[f32], _opts: &AsrOptions) -> Result<String> {
+        fn transcribe(
+            &self,
+            _clip: &[f32],
+            _opts: &AsrOptions,
+            _cancel: &crate::pipeline::CancelToken,
+        ) -> Result<String> {
             Ok(self.0.into())
         }
         fn name(&self) -> String {
@@ -167,7 +176,12 @@ mod tests {
     /// Fails on the first call, succeeds on every call after.
     struct FlakyOnce(AtomicUsize);
     impl AsrEngine for FlakyOnce {
-        fn transcribe(&self, _clip: &[f32], _opts: &AsrOptions) -> Result<String> {
+        fn transcribe(
+            &self,
+            _clip: &[f32],
+            _opts: &AsrOptions,
+            _cancel: &crate::pipeline::CancelToken,
+        ) -> Result<String> {
             let n = self.0.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
                 Err(Error::Asr("boom".into()))

@@ -157,6 +157,35 @@ mod tests {
     }
 
     #[test]
+    fn every_format_shows_a_clip_that_was_not_transcribed() {
+        let (dir, m, mut t) = setup();
+        t.segments[1] = annotator_core::transcript::Segment::failed("spk0".into(), 1.0, 2.0);
+        for (format, name) in [
+            (Format::Markdown, "out.md"),
+            (Format::Json, "out.json"),
+            (Format::Docx, "out.docx"),
+        ] {
+            let path = dir.path().join(name);
+            export(&m, &t, None, format, &path).unwrap();
+            let text = if name.ends_with("docx") {
+                let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+                let mut xml = String::new();
+                zip.by_name("word/document.xml")
+                    .unwrap()
+                    .read_to_string(&mut xml)
+                    .unwrap();
+                xml
+            } else {
+                std::fs::read_to_string(&path).unwrap()
+            };
+            assert!(
+                text.contains("text 0 [not transcribed]") || text.contains("\"failed\": true"),
+                "{name}: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn json_uses_names() {
         let (dir, m, t) = setup();
         let path = dir.path().join("out.json");

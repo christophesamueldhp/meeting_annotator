@@ -114,7 +114,7 @@ pub fn transcript_text(segments: &[Segment]) -> String {
     let mut last: Option<&str> = None;
     for seg in segments {
         let text = seg.text.trim();
-        if text.is_empty() {
+        if seg.failed || text.is_empty() {
             continue;
         }
         if last == Some(seg.speaker.as_str())
@@ -267,6 +267,7 @@ mod tests {
             start,
             end: start + 1.0,
             text: text.into(),
+            failed: false,
         }
     }
 
@@ -288,6 +289,16 @@ mod tests {
             text,
             "[00:00] Rina: Halo semua. Kita mulai.\n[01:05] Budi: Oke.\n[01:10] Rina: Lanjut."
         );
+    }
+
+    #[test]
+    fn transcript_text_leaves_out_clips_that_were_not_transcribed() {
+        let text = transcript_text(&[
+            seg("Rina", 0.0, "Halo semua."),
+            Segment::failed("Rina".into(), 2.0, 3.0),
+            seg("Rina", 4.0, "Kita mulai."),
+        ]);
+        assert_eq!(text, "[00:00] Rina: Halo semua. Kita mulai.");
     }
 
     #[test]

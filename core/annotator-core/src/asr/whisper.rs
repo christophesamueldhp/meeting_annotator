@@ -6,6 +6,7 @@ use whisper_rs::{
 };
 
 use super::{AsrEngine, AsrOptions};
+use crate::pipeline::CancelToken;
 use crate::{Error, Result};
 
 /// Route whisper.cpp/ggml logs away from stderr (they are very verbose).
@@ -37,7 +38,7 @@ impl WhisperEngine {
 }
 
 impl AsrEngine for WhisperEngine {
-    fn transcribe(&self, clip: &[f32], opts: &AsrOptions) -> Result<String> {
+    fn transcribe(&self, clip: &[f32], opts: &AsrOptions, _cancel: &CancelToken) -> Result<String> {
         // Matches the benchmarked whisper-cli defaults (beam search 5) that measured this model's WER/RTF.
         let mut params = FullParams::new(SamplingStrategy::BeamSearch {
             beam_size: 5,

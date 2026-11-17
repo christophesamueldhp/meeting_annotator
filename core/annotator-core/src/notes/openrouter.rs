@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::LlmEngine;
 use crate::openrouter::Client;
+use crate::pipeline::CancelToken;
 use crate::{Error, Result};
 
 /// Open-weight chat models allowed for notes (checked 2026-10-03): the two with the highest
@@ -35,7 +36,8 @@ impl OpenRouterLlm {
             )));
         }
         Ok(Self {
-            client: Client::new(api_key, TIMEOUT)?,
+            // Each attempt is billed, and one that timed out may still finish on the provider.
+            client: Client::new(api_key, TIMEOUT)?.without_timeout_retries(),
             model: model.into(),
             reasoning: false,
         })
@@ -49,6 +51,12 @@ impl OpenRouterLlm {
 
     pub fn with_backoff(mut self, backoff: Duration) -> Self {
         self.client = self.client.with_backoff(backoff);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.client = self.client.with_timeout(timeout);
         self
     }
 
@@ -85,6 +93,7 @@ impl LlmEngine for OpenRouterLlm {
             "chat/completions",
             "/choices/0/message/content",
             &chat_body(&self.model, system, user, self.reasoning),
+            &CancelToken::default(),
         )
     }
 
@@ -134,6 +143,25 @@ mod tests {
         assert_eq!(llm.tokens(), (100, 20));
         assert_eq!(llm.name(), "openrouter:deepseek/deepseek-v3.2");
         m.assert();
+    }
+
+    #[test]
+    fn a_timed_out_request_is_reported_without_a_second_attempt() {
+        let server = MockServer::start();
+        let m = server.mock(|when, then| {
+            when.method(POST).path("/chat/completions");
+            then.status(200)
+                .delay(Duration::from_secs(3))
+                .json_body(json!({"choices": [{"message": {"content": "late"}}]}));
+        });
+        let llm = OpenRouterLlm::new(NOTES_MODEL, "test-key")
+            .unwrap()
+            .with_base_url(&server.base_url())
+            .with_backoff(Duration::ZERO)
+            .with_timeout(Duration::from_millis(200));
+        let err = llm.complete("SYS", "USER").unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        m.assert_calls(1);
     }
 
     #[test]

@@ -38,12 +38,22 @@ const HALLUCINATION_PREFIXES: &[&str] = &[
     "captions by",
 ];
 
-/// True for empty output or a segment that consists only of a known Whisper hallucination.
+/// True for empty output or a segment made only of known Whisper hallucinations, one after another;
+/// a credit prefix ("subtitle by …") swallows the rest of the segment.
 pub fn is_hallucination(text: &str) -> bool {
-    let joined = normalize_words(text).join(" ");
-    joined.is_empty()
-        || HALLUCINATIONS.contains(&joined.as_str())
-        || HALLUCINATION_PREFIXES.iter().any(|p| joined.starts_with(p))
+    covered(&normalize_words(text))
+}
+
+fn covered(words: &[String]) -> bool {
+    let starts_with = |phrase: &str| {
+        let p: Vec<&str> = phrase.split(' ').collect();
+        words.len() >= p.len() && words.iter().zip(&p).all(|(w, p)| w == p)
+    };
+    words.is_empty()
+        || HALLUCINATION_PREFIXES.iter().any(|p| starts_with(p))
+        || HALLUCINATIONS
+            .iter()
+            .any(|h| starts_with(h) && covered(&words[h.split(' ').count()..]))
 }
 
 fn bigrams(words: &[String]) -> Vec<(String, String)> {
@@ -97,6 +107,23 @@ mod tests {
         assert!(is_hallucination(""));
         assert!(!is_hallucination("Terima kasih."));
         assert!(!is_hallucination("thanks for watching the demo today"));
+    }
+
+    #[test]
+    fn segments_made_only_of_hallucination_phrases_are_detected() {
+        assert!(is_hallucination(
+            "Terima kasih telah menonton. Jangan lupa like dan subscribe!"
+        ));
+        assert!(is_hallucination(
+            "thanks for watching please subscribe thanks for watching"
+        ));
+        assert!(is_hallucination("Thank you for watching. Subtitle by XYZ"));
+        assert!(!is_hallucination(
+            "Oke kita mulai rapatnya. Terima kasih telah menonton."
+        ));
+        assert!(!is_hallucination(
+            "Terima kasih telah menonton, sekarang kita bahas anggaran"
+        ));
     }
 
     #[test]

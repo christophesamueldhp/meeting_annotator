@@ -126,7 +126,12 @@ mod tests {
     /// Replies with the scripted results in order; `None` is an error.
     struct Script(Mutex<Vec<Option<&'static str>>>);
     impl AsrEngine for Script {
-        fn transcribe(&self, _clip: &[f32], _o: &AsrOptions) -> annotator_core::Result<String> {
+        fn transcribe(
+            &self,
+            _clip: &[f32],
+            _o: &AsrOptions,
+            _cancel: &annotator_core::pipeline::CancelToken,
+        ) -> annotator_core::Result<String> {
             match self.0.lock().unwrap().remove(0) {
                 Some(text) => Ok(text.into()),
                 None => Err(annotator_core::Error::Asr("offline".into())),

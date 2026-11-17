@@ -27,6 +27,7 @@ export const S = {
   speakers: "Speakers",
   auto: "Auto",
   stop: "Stop",
+  stopping: "Stopping…",
   notice: "Let everyone in the meeting know it is being recorded.",
   micBlockedTitle: "Microphone access is off",
   micBlockedBody: "Allow Meeting Annotator to use the microphone in System Settings, then press Record again.",
@@ -66,6 +67,7 @@ export const S = {
   cancelledBody: "The audio is kept, so you can transcribe it again.",
   recoveredTitle: "Recording recovered",
   recoveredBody: "The app closed during this recording. The audio up to that point was saved.",
+  transcriptUnreadableTitle: "Transcript can't be opened",
   recordingElsewhere: "This meeting is still recording.",
   transcribe: "Transcribe",
 
@@ -80,6 +82,10 @@ export const S = {
   transcribeAgain: "Transcribe again",
   newSpeaker: "New speaker…",
   playFrom: (time: string) => `Play from ${time}`,
+  failedClips: (n: number) =>
+    n === 1
+      ? "1 clip could not be transcribed and is marked [not transcribed]."
+      : `${n} clips could not be transcribed and are marked [not transcribed].`,
   speakerFor: (time: string) => `Speaker at ${time}`,
   confirmRetranscribeTitle: "Transcribe again?",
   confirmRetranscribeBody: "Your edits to this transcript will be replaced.",
@@ -100,6 +106,7 @@ export const S = {
     en: { summary: "Summary", decisions: "Decisions", actions: "Action items", topics: "Topics" },
   },
   notesEmpty: "Summary, decisions and action items from this transcript.",
+  notesOutdated: "These notes are from an earlier transcript and are left out of exports until you regenerate them.",
   regenerateNotesLabel: "Regenerate notes",
   transcript: "Transcript",
   play: "Play",

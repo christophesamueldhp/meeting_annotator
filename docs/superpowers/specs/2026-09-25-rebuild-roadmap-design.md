@@ -74,6 +74,8 @@ Findings that shape sub-project 1:
 
 OpenRouter ASR benchmark (sub-project 1, `eval/results/REPORT.md`): open-weight audio models on OpenRouter do not beat local Whisper on Indonesian. MiMo-v2.5 scores fleurs-id WER 7.2 % / CER 3.6 % and fleurs-en 3.5 % / 1.6 %; Voxtral-small is much weaker on Indonesian (fleurs-id 31.0 % / 23.0 %) despite a strong fleurs-en score (4.2 % / 2.2 %). Whisper large-v3 q5 local stays best on Indonesian (6.1 % / 1.9 %). Nemotron-3-Nano-Omni could not be benchmarked: its paid OpenRouter endpoint no longer exists, only a `:free` variant remains. Cloud ASR is not adopted as a result.
 
+Superseded for the developer phase (user decision, recorded in `2026-09-27-desktop-app-design.md` §3 and `2026-09-26-core-pipeline-design.md` §4.3): the desktop app uses Whisper via OpenRouter (`openai/whisper-large-v3` final pass, `-turbo` live draft) whenever `OPENROUTER_API_KEY` is set, until a self-hosted inference server exists; local Whisper stays the fallback and the CLI default. Which ASR path ships to employees is still open.
+
 ## 7. Cloud option: OpenRouter with open-weight models only (user decision 2026-09-26)
 
 - OpenRouter is the approved Model-as-a-Service option alongside fully local processing, through its OpenAI-compatible API.

@@ -114,7 +114,9 @@ As built, there is no `poll()` or `LiveOptions`: `push` is synchronous and retur
   - 60 s timeout per request
   - retry with exponential backoff (max 4 attempts) on 429/408/5xx responses, on transport errors (timeout/connect/request), and on a 2xx response whose body carries an `error` object (a provider can fail after sending headers)
   - an integer `Retry-After` header on 429/503 is honoured over the backoff, capped at 30 s
-  - any clip still failing aborts the run with a clear error; no silent gaps
+  - a clip still failing is tried once more after the other clips of its track. If it fails again it stays in the transcript as a segment with text `[not transcribed]` and `"failed": true`, and the run warns how many clips failed (changed 2026-11-17 by the user; before, one failed clip discarded the whole run). The run still fails when no clip at all was transcribed, when the first 3 clips fail before any succeeds (the engine is most likely unreachable), and on HTTP 401/402/403 (`Error::Refused`), which stops at the first clip. The retry pass stops after 3 failed retries in a row and leaves the remaining failed clips marked
+  - a cancel takes effect within about 100 ms, also while a request is in flight (it runs on a helper thread that is abandoned) or waiting to retry
+  - notes requests (300 s timeout) are not retried after a timeout, since each attempt is billed
 - **Output cleanup (chat models):** strip wrapping quotes and leading labels such as "Transcript:".
 - **Usage log:** the CLI prints the total audio seconds sent, and the token usage when the response reports it (`prompt_tokens`/`completion_tokens` for chat, `input_tokens`/`output_tokens` for transcriptions), so users can see the cost.
 
@@ -147,6 +149,7 @@ JSON output schema, version 1:
  "engine": {"asr": "local:whisper-large-v3-q5_0", "diarizer": "sherpa:seg30+campplus"},
  "segments": [{"speaker": "spk0", "start": 1.2, "end": 5.8, "text": "..."}]}
 ```
+A segment of a clip that could not be transcribed also carries `"failed": true` (the key is left out otherwise) and has the text `[not transcribed]`; notes leave it out.
 The Markdown export groups consecutive segments of the same speaker under `**spk0** [00:01]` headings.
 
 ## 5. Error handling
@@ -156,9 +159,18 @@ The Markdown export groups consecutive segments of the same speaker under `**spk
 - **Dual-track inputs:** duration differences above 2 s produce a warning; the shorter track is zero-padded.
 - **OpenRouter:**
   - missing API key, a model not on the allowlist, or network failure after retries → a clear error, non-zero exit
-  - HTTP 401/402 (auth/credits) are reported as such and are not retried
-- **Cancellation:** a `CancelToken` is checked between clips; a cancelled run returns `Err(Cancelled)` and writes no partial output.
-- **Long audio:** audio is held in memory. Above 2 h the CLI warns about memory; it does not refuse.
+  - HTTP 401/402/403 (key, credits, access) are reported as such, are not retried and end the run
+  - other clip failures leave `[not transcribed]` segments instead of failing the run (§4.3 Reliability)
+- **Cancellation:** a `CancelToken` is checked between stages and clips, and OpenRouter requests and retry waits watch it too; a cancelled run returns `Err(Cancelled)` and writes no partial output.
+- **Long audio:** audio is held in memory, about 460 MB per track for 2 h at 16 kHz. Above 2 h the CLI warns about memory; it does not refuse. Peak memory footprint of a 2 h final pass (2026-11-17, Apple Silicon, real VAD and diarizer, stand-in ASR, `examples/final_pass.rs` under `/usr/bin/time -l`; looped speech):
+
+  | Input | Before | After |
+  |---|---|---|
+  | single track, 16 kHz WAV | 1.31 GB | 1.32 GB |
+  | dual track, 16 kHz WAV | 1.86 GB | 1.41 GB |
+  | single track, 48 kHz AAC (M4A import) | 1.88 GB | 1.33 GB |
+
+  The changes: audio is resampled while it is decoded (no full copy at the native rate, and none for a 16 kHz file), offline voice detection keeps only times, and the echo-cancelled mic is dropped before the system track is diarized. The single-track peak did not move. The harness samples memory only at stage starts, so where it occurs is inferred: most likely inside the diarizer (sherpa-onnx), which ran for most of the 17-30 min, not in the audio copies. The dual-track and M4A peaks came from those copies.
 
 ## 6. Testing
 
