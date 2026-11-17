@@ -36,13 +36,22 @@ pub fn run() {
     }
     let asr = setup::Asr::from_env();
     let library = Library::new(Library::default_root());
-    if let Err(e) = library.recover_after_crash(recorder::recover) {
-        eprintln!("crash recovery failed: {e:#}");
-    }
     let store = ModelStore::new(ModelStore::default_dir()).expect("model store");
     tauri::Builder::default()
+        // Registered first: a second launch exits here and focuses the running window.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
+            // In setup, so only the single running instance recovers: a second launch would
+            // take the recording in progress for a crashed one.
+            if let Err(e) = library.recover_after_crash(recorder::recover) {
+                eprintln!("crash recovery failed: {e:#}");
+            }
             let handle = app.handle().clone();
             let notify: jobs::Notify = Arc::new(move |event| {
                 let _ = match event {
