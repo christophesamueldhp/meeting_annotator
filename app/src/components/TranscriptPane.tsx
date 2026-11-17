@@ -12,6 +12,7 @@ import { NotesPanel } from "./NotesPanel";
 import { PaneHeader } from "./PaneHeader";
 import { SpeakerLanes } from "./SpeakerLanes";
 import { SpeakersSelect } from "./SpeakersSelect";
+import { StatusPane } from "./StatusPane";
 import { useEvent } from "../useEvent";
 
 const EXPORTS: { format: ExportFormat; label: string; ext: string }[] = [
@@ -52,6 +53,11 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
   });
 
   const transcript = detail?.transcript;
+  if (detail?.transcript_error) {
+    return (
+      <StatusPane meta={meta} transcriptError={detail.transcript_error} onTranscribe={onTranscribe} onDelete={onDelete} />
+    );
+  }
   if (!detail || !transcript) return null;
   const id = meta.id;
   const colorOf = new Map(detail.speakers.map((s, i) => [s.label, speakerColor(i)]));

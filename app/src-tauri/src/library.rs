@@ -73,6 +73,9 @@ pub struct StoredNotes {
     pub model: String,
     pub created_at: u64,
     pub edited: bool,
+    /// The meeting was transcribed again after these notes were written.
+    #[serde(default)]
+    pub outdated: bool,
 }
 
 #[derive(Clone)]
@@ -271,6 +274,16 @@ impl Library {
         stored.edited = true;
         self.save_notes_locked(id, &stored)?;
         Ok(stored)
+    }
+
+    /// Flags existing notes as written from an earlier transcript; no notes is not an error.
+    pub fn mark_notes_outdated(&self, id: &str) -> Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        let Some(mut stored) = self.load_notes(id)? else {
+            return Ok(());
+        };
+        stored.outdated = true;
+        self.save_notes_locked(id, &stored)
     }
 
     /// Removes the meeting folder with its audio and all derived data.
@@ -631,7 +644,7 @@ pub(crate) mod tests {
         assert_eq!(lib.load_transcript(&m.id).unwrap(), Some(t));
     }
 
-    fn sample_notes() -> annotator_core::notes::Notes {
+    pub(crate) fn sample_notes() -> annotator_core::notes::Notes {
         use annotator_core::notes::{ActionItem, Notes, NotesLang};
         Notes {
             lang: NotesLang::Id,
@@ -658,6 +671,7 @@ pub(crate) mod tests {
             model: "m".into(),
             created_at: 7,
             edited: false,
+            outdated: false,
         };
         lib.save_notes(&m.id, &stored).unwrap();
         assert_eq!(lib.load_notes(&m.id).unwrap(), Some(stored.clone()));
@@ -678,6 +692,53 @@ pub(crate) mod tests {
             .create("T", Source::Recorded, "wav", None, Status::Ready)
             .unwrap();
         assert!(lib.edit_notes(&m.id, sample_notes()).is_err());
+    }
+
+    #[test]
+    fn marking_notes_outdated_keeps_their_content() {
+        let (_dir, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        lib.mark_notes_outdated(&m.id).unwrap();
+        assert_eq!(lib.load_notes(&m.id).unwrap(), None);
+
+        let stored = StoredNotes {
+            notes: sample_notes(),
+            model: "m".into(),
+            created_at: 7,
+            edited: true,
+            outdated: false,
+        };
+        lib.save_notes(&m.id, &stored).unwrap();
+        lib.mark_notes_outdated(&m.id).unwrap();
+        let loaded = lib.load_notes(&m.id).unwrap().unwrap();
+        assert!(loaded.outdated);
+        assert_eq!(loaded.notes, stored.notes);
+        assert!(loaded.edited);
+    }
+
+    #[test]
+    fn notes_saved_without_the_outdated_flag_load_as_current() {
+        let (dir, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let mut old = serde_json::to_value(StoredNotes {
+            notes: sample_notes(),
+            model: "m".into(),
+            created_at: 7,
+            edited: false,
+            outdated: false,
+        })
+        .unwrap();
+        old.as_object_mut().unwrap().remove("outdated");
+        fs::write(
+            dir.path().join("meetings").join(&m.id).join("notes.json"),
+            old.to_string(),
+        )
+        .unwrap();
+        assert!(!lib.load_notes(&m.id).unwrap().unwrap().outdated);
     }
 
     #[test]

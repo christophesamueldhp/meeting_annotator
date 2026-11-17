@@ -18,6 +18,8 @@ interface Props {
   speakers: number | null;
   onSpeakersChange: (n: number | null) => void;
   onStop: (numSpeakers: number | null) => void;
+  /** A stop is in flight; finishing the audio files can take a while after a long meeting. */
+  stopping: boolean;
   onOpenSystemSettings: () => void;
 }
 
@@ -93,6 +95,7 @@ export function RecordingPane({
   speakers,
   onSpeakersChange,
   onStop,
+  stopping,
   onOpenSystemSettings,
 }: Props) {
   const online = systemDevice !== null;
@@ -138,11 +141,11 @@ export function RecordingPane({
           </div>
           <div className="recording-controls">
             <SpeakersSelect value={speakers} onChange={onSpeakersChange} online={online} stacked />
-            <button className="btn btn-primary btn-large" onClick={() => onStop(speakers)}>
+            <button className="btn btn-primary btn-large" disabled={stopping} onClick={() => onStop(speakers)}>
               <span className="stop-mark">
                 <Icon name="stop" size={14} />
               </span>
-              {S.stop}
+              {stopping ? S.stopping : S.stop}
             </button>
           </div>
         </div>
@@ -185,18 +188,18 @@ export function RecordingPane({
 }
 
 /** A meeting stuck showing `recording` that isn't this session's active recording, e.g. after a webview reload. */
-export function RecordingElsewhere({ meta, onStop }: { meta: Meta; onStop: () => void }) {
+export function RecordingElsewhere({ meta, stopping, onStop }: { meta: Meta; stopping: boolean; onStop: () => void }) {
   return (
     <div className="pane-body">
       <PaneHeader meta={meta} />
       <div className="status">
         <p className="muted">{S.recordingElsewhere}</p>
         <div className="actions-row">
-          <button className="btn btn-primary" onClick={onStop}>
+          <button className="btn btn-primary" disabled={stopping} onClick={onStop}>
             <span className="stop-mark">
               <Icon name="stop" size={14} />
             </span>
-            {S.stop}
+            {stopping ? S.stopping : S.stop}
           </button>
         </div>
       </div>

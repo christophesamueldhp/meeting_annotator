@@ -7,20 +7,25 @@ import { SpeakersSelect } from "./SpeakersSelect";
 
 interface Props {
   meta: Meta;
+  /** The stored transcript could not be read; shown instead of the status. */
+  transcriptError?: string;
   onTranscribe: (numSpeakers: number | null) => void;
   onDelete: () => void;
 }
 
-export function StatusPane({ meta, onTranscribe, onDelete }: Props) {
+export function StatusPane({ meta, transcriptError, onTranscribe, onDelete }: Props) {
   const [speakers, setSpeakers] = useState<number | null>(meta.num_speakers);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const { title, body } = describe(meta);
+  const { title, body } = transcriptError
+    ? { title: S.transcriptUnreadableTitle, body: transcriptError }
+    : describe(meta);
+  const isError = transcriptError !== undefined || meta.status === "failed";
   return (
     <div className="pane-body">
       <PaneHeader meta={meta} />
       <div className="status">
         <h2 className="section-title">{title}</h2>
-        {body && <p className={meta.status === "failed" ? "error-text" : "muted"}>{body}</p>}
+        {body && <p className={isError ? "error-text" : "muted"}>{body}</p>}
         <div className="actions-row">
           <SpeakersSelect value={speakers} onChange={setSpeakers} online={meta.system_audio_file !== null} />
           <button className="btn btn-primary" onClick={() => onTranscribe(speakers)}>

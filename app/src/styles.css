@@ -191,6 +191,7 @@ select { height: 32px; border: 1px solid var(--line); border-radius: 8px; paddin
 .section-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .section-tools { display: flex; gap: 6px; align-items: center; }
 .notes-hint { font-size: 15px; color: var(--muted); }
+.notes-outdated { display: flex; align-items: center; gap: 12px; }
 .notes-lead { font-size: 16px; line-height: 1.6; color: var(--text); }
 .notes-block { display: flex; flex-direction: column; gap: 6px; }
 .notes-block h3 { font-size: 13px; font-weight: 700; color: var(--muted); }

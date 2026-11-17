@@ -92,6 +92,9 @@ fn err(e: anyhow::Error) -> String {
 pub struct MeetingDetail {
     meta: Meta,
     transcript: Option<Transcript>,
+    /// Why `transcript.json` could not be read; the meeting stays openable so it can be deleted or
+    /// transcribed again.
+    transcript_error: Option<String>,
     speakers: Vec<Speaker>,
     audio_path: String,
     notes: Option<StoredNotes>,
@@ -113,7 +116,10 @@ fn detail(
     id: &str,
 ) -> anyhow::Result<MeetingDetail> {
     let meta = lib.load(id)?;
-    let transcript = lib.load_transcript(id)?;
+    let (transcript, transcript_error) = match lib.load_transcript(id) {
+        Ok(t) => (t, None),
+        Err(e) => (None, Some(err(e))),
+    };
     let speakers = transcript
         .as_ref()
         .map(|t| library::speakers(&meta, t))
@@ -123,6 +129,7 @@ fn detail(
     Ok(MeetingDetail {
         meta,
         transcript,
+        transcript_error,
         speakers,
         audio_path,
         notes,
@@ -137,6 +144,11 @@ fn readable_notes(lib: &Library, id: &str) -> Option<StoredNotes> {
         eprintln!("ignoring unreadable notes of meeting {id}: {e:#}");
         None
     })
+}
+
+/// Notes that match the current transcript; outdated notes stay out of exports until regenerated.
+fn exportable_notes(lib: &Library, id: &str) -> Option<StoredNotes> {
+    readable_notes(lib, id).filter(|n| !n.outdated)
 }
 
 /// Slices per meeting in the sidebar strip.
@@ -431,10 +443,11 @@ pub fn save_on_exit(state: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tauri::command]
+/// `async` so joining the writers and scanning a silent track run off the main thread.
+#[tauri::command(async)]
 pub fn stop_recording(
     app: AppHandle,
-    state: State<AppState>,
+    state: State<'_, AppState>,
     num_speakers: Option<usize>,
 ) -> Res<Option<Meta>> {
     stop(&app, &state, num_speakers).map_err(err)
@@ -554,7 +567,7 @@ pub fn export_meeting(
         .load_transcript(&id)
         .map_err(err)?
         .ok_or("This meeting has no transcript yet.")?;
-    let notes = readable_notes(&state.library, &id);
+    let notes = exportable_notes(&state.library, &id);
     export::export(
         &meta,
         &transcript,
@@ -585,6 +598,7 @@ fn make_notes(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
         edited: false,
+        outdated: false,
     };
     lib.save_notes(id, &stored)?;
     Ok(stored)
@@ -801,6 +815,85 @@ mod tests {
         assert!(!detail(&lib, &busy, &m.id).unwrap().notes_busy);
         busy.lock().unwrap().insert(m.id.clone());
         assert!(detail(&lib, &busy, &m.id).unwrap().notes_busy);
+    }
+
+    #[test]
+    fn detail_of_an_unreadable_transcript_reports_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("meetings");
+        let lib = Library::new(&root);
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        fs::write(root.join(&m.id).join("transcript.json"), "{").unwrap();
+
+        let d = detail(&lib, &Mutex::new(HashSet::new()), &m.id).unwrap();
+        assert!(d.transcript.is_none());
+        assert!(d.transcript_error.unwrap().contains("transcript.json"));
+    }
+
+    #[test]
+    fn detail_of_a_readable_transcript_has_no_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("meetings"));
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        lib.save_transcript(&m.id, &crate::library::tests::transcript(&["spk0"]))
+            .unwrap();
+
+        let d = detail(&lib, &Mutex::new(HashSet::new()), &m.id).unwrap();
+        assert!(d.transcript.is_some());
+        assert!(d.transcript_error.is_none());
+    }
+
+    #[test]
+    fn exports_leave_out_outdated_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("meetings"));
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let mut stored = StoredNotes {
+            notes: crate::library::tests::sample_notes(),
+            model: "m".into(),
+            created_at: 7,
+            edited: false,
+            outdated: false,
+        };
+        lib.save_notes(&m.id, &stored).unwrap();
+        assert!(exportable_notes(&lib, &m.id).is_some());
+
+        stored.outdated = true;
+        lib.save_notes(&m.id, &stored).unwrap();
+        assert!(exportable_notes(&lib, &m.id).is_none());
+    }
+
+    #[test]
+    fn regenerated_notes_are_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("meetings"));
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        lib.save_transcript(&m.id, &crate::library::tests::transcript(&["spk0"]))
+            .unwrap();
+        lib.save_notes(
+            &m.id,
+            &StoredNotes {
+                notes: crate::library::tests::sample_notes(),
+                model: "m".into(),
+                created_at: 7,
+                edited: true,
+                outdated: true,
+            },
+        )
+        .unwrap();
+
+        make_notes(&lib, &m.id, NotesLang::Id, &EchoLlm, "m").unwrap();
+        let loaded = lib.load_notes(&m.id).unwrap().unwrap();
+        assert!(!loaded.outdated);
+        assert!(!loaded.edited);
     }
 
     #[test]

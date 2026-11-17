@@ -185,6 +185,11 @@ impl Worker {
             let mut shared = self.shared.lock().unwrap();
             // A re-run's cancel/failure must not hide a transcript from an earlier successful run.
             let has_transcript = self.library.has_transcript(id);
+            if result.is_ok()
+                && let Err(e) = self.library.mark_notes_outdated(id)
+            {
+                eprintln!("meeting {id}: failed to mark notes outdated: {e:#}");
+            }
             let updated = self.library.update(id, |m| match &result {
                 Ok(duration) => {
                     m.status = Status::Ready;
@@ -672,6 +677,60 @@ mod tests {
         let done = wait_for(&s.lib, &m.id, Status::Ready);
         assert!(done.speaker_names.is_empty());
         assert!(done.error.is_none());
+    }
+
+    fn save_current_notes(lib: &Library, id: &str) {
+        lib.save_notes(
+            id,
+            &crate::library::StoredNotes {
+                notes: crate::library::tests::sample_notes(),
+                model: "m".into(),
+                created_at: 7,
+                edited: false,
+                outdated: false,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_successful_rerun_marks_existing_notes_outdated() {
+        let s = setup(None, false, false);
+        let m = meeting(&s.lib);
+        s.jobs.enqueue(&m.id, None).unwrap();
+        wait_for(&s.lib, &m.id, Status::Ready);
+        save_current_notes(&s.lib, &m.id);
+
+        s.jobs.enqueue(&m.id, None).unwrap();
+        wait_for(&s.lib, &m.id, Status::Ready);
+        assert!(s.lib.load_notes(&m.id).unwrap().unwrap().outdated);
+    }
+
+    #[test]
+    fn a_rerun_replaces_an_unreadable_transcript() {
+        let s = setup(None, false, false);
+        let m = meeting(&s.lib);
+        std::fs::write(s.lib.audio_path(&m).with_file_name("transcript.json"), "{").unwrap();
+        assert!(s.lib.load_transcript(&m.id).is_err());
+
+        s.jobs.enqueue(&m.id, None).unwrap();
+        let done = wait_for(&s.lib, &m.id, Status::Ready);
+        assert!(done.error.is_none());
+        assert!(s.lib.load_transcript(&m.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_failed_rerun_keeps_notes_current() {
+        let s = setup(None, true, false);
+        let m = meeting(&s.lib);
+        s.lib
+            .save_transcript(&m.id, &crate::library::tests::transcript(&["spk0"]))
+            .unwrap();
+        save_current_notes(&s.lib, &m.id);
+
+        s.jobs.enqueue(&m.id, None).unwrap();
+        wait_for(&s.lib, &m.id, Status::Ready);
+        assert!(!s.lib.load_notes(&m.id).unwrap().unwrap().outdated);
     }
 
     #[test]

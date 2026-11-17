@@ -36,6 +36,9 @@ export function NotesPanel({ id, stored, speakers, generating, onError, onChange
     setBusy(false);
   }
 
+  // Edits would be lost, so ask first.
+  const regenerate = () => (stored?.edited || saving.current > 0 ? setConfirming(true) : generate());
+
   const save = (notes: Notes) => {
     saving.current += 1;
     api
@@ -60,7 +63,7 @@ export function NotesPanel({ id, stored, speakers, generating, onError, onChange
               aria-label={S.regenerateNotesLabel}
               title={S.regenerateNotesLabel}
               disabled={busy}
-              onClick={() => (stored.edited || saving.current > 0 ? setConfirming(true) : generate())}
+              onClick={regenerate}
             >
               <Icon name="regenerate" size={14} />
             </button>
@@ -73,6 +76,14 @@ export function NotesPanel({ id, stored, speakers, generating, onError, onChange
       </div>
       {!stored && !busy && <p className="notes-hint">{S.notesEmpty}</p>}
       {stored && busy && <p className="notes-hint">{S.generatingNotes}</p>}
+      {stored?.outdated && !busy && (
+        <div className="notes-outdated" role="status">
+          <p className="notes-hint">{S.notesOutdated}</p>
+          <button className="btn btn-secondary" onClick={regenerate}>
+            {S.regenerateNotes}
+          </button>
+        </div>
+      )}
       {stored && !busy && <NotesBody notes={stored.notes} names={speakers.map((s) => s.name)} onSave={save} />}
       {confirming && (
         <Confirm
