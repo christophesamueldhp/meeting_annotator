@@ -60,7 +60,8 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
   }
   if (!detail || !transcript) return null;
   const id = meta.id;
-  const audioDeleted = meta.audio_deleted_at !== null;
+  const audioDeletedNote = meta.audio_deleted_at !== null ? S.audioDeleted(formatLongDate(meta.audio_deleted_at)) : undefined;
+  const audioDeleted = audioDeletedNote !== undefined;
   const colorOf = new Map(detail.speakers.map((s, i) => [s.label, speakerColor(i)]));
   // Nothing is highlighted until playback has started.
   const playingIndex = current > 0 || playing ? currentIndex(transcript.segments, current) : -1;
@@ -197,7 +198,7 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
         onToggle={toggle}
         onSeek={seek}
         onRename={(label, name) => update(api.renameSpeaker(id, label, name))}
-        unavailable={meta.audio_deleted_at !== null ? S.audioDeleted(formatLongDate(meta.audio_deleted_at)) : undefined}
+        unavailable={audioDeletedNote}
       />
 
       <div className="columns">
