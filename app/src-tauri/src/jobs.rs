@@ -321,7 +321,12 @@ mod tests {
 
     struct FakeAsr(Arc<AtomicUsize>);
     impl AsrEngine for FakeAsr {
-        fn transcribe(&self, _clip: &[f32], _o: &AsrOptions) -> annotator_core::Result<String> {
+        fn transcribe(
+            &self,
+            _clip: &[f32],
+            _o: &AsrOptions,
+            _cancel: &annotator_core::pipeline::CancelToken,
+        ) -> annotator_core::Result<String> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok("rapat dimulai".into())
         }
@@ -332,7 +337,12 @@ mod tests {
 
     struct PanicAsr;
     impl AsrEngine for PanicAsr {
-        fn transcribe(&self, _clip: &[f32], _o: &AsrOptions) -> annotator_core::Result<String> {
+        fn transcribe(
+            &self,
+            _clip: &[f32],
+            _o: &AsrOptions,
+            _cancel: &annotator_core::pipeline::CancelToken,
+        ) -> annotator_core::Result<String> {
             panic!("asr exploded");
         }
         fn name(&self) -> String {
@@ -584,6 +594,86 @@ mod tests {
         assert_eq!(s.asr_calls.load(Ordering::SeqCst), 1);
     }
 
+    /// A short and a long utterance, each by its own speaker.
+    struct TwoUtterances;
+    impl VoiceDetector for TwoUtterances {
+        fn regions(&self, _pcm: &[f32]) -> annotator_core::Result<Vec<Speech>> {
+            Ok(vec![
+                Speech {
+                    start: 0.0,
+                    end: 0.6,
+                },
+                Speech {
+                    start: 1.0,
+                    end: 2.0,
+                },
+            ])
+        }
+    }
+    impl Diarizer for TwoUtterances {
+        fn diarize(&self, pcm: &[f32], _n: Option<usize>) -> annotator_core::Result<Vec<Turn>> {
+            Ok(self
+                .regions(pcm)?
+                .iter()
+                .enumerate()
+                .map(|(i, s)| Turn {
+                    speaker: i,
+                    start: s.start,
+                    end: s.end,
+                })
+                .collect())
+        }
+        fn name(&self) -> String {
+            "two".into()
+        }
+    }
+
+    /// Fails every clip under a second.
+    struct FailsShortClips;
+    impl AsrEngine for FailsShortClips {
+        fn transcribe(
+            &self,
+            clip: &[f32],
+            _o: &AsrOptions,
+            _cancel: &CancelToken,
+        ) -> annotator_core::Result<String> {
+            if clip.len() < 16_000 {
+                return Err(annotator_core::Error::Asr("boom".into()));
+            }
+            Ok("rapat dimulai".into())
+        }
+        fn name(&self) -> String {
+            "short-fails".into()
+        }
+    }
+
+    #[test]
+    fn a_clip_that_fails_is_marked_on_a_ready_meeting() {
+        let loader: Loader = Box::new(|| {
+            Ok(LoadedEngines {
+                asr: Box::new(FailsShortClips),
+                concurrency: 1,
+                diarizer: Box::new(TwoUtterances),
+                vad: Box::new(TwoUtterances),
+            })
+        });
+        let s = start(loader, Arc::new(AtomicUsize::new(0)));
+        let m = meeting(&s.lib);
+        s.jobs.enqueue(&m.id, None).unwrap();
+        let done = wait_for(&s.lib, &m.id, Status::Ready);
+        assert_eq!(done.error, None);
+        let t = s.lib.load_transcript(&m.id).unwrap().unwrap();
+        let texts: Vec<(&str, bool)> = t
+            .segments
+            .iter()
+            .map(|s| (s.text.as_str(), s.failed))
+            .collect();
+        assert_eq!(
+            texts,
+            vec![("[not transcribed]", true), ("rapat dimulai", false)]
+        );
+    }
+
     #[test]
     fn engine_error_fails_the_job_with_its_message() {
         let s = setup(None, true, false);
@@ -633,6 +723,69 @@ mod tests {
         assert_eq!(
             done.speaker_names.get("spk0").map(String::as_str),
             Some("Budi")
+        );
+        assert_eq!(s.lib.load_transcript(&m.id).unwrap().unwrap(), original);
+    }
+
+    /// Succeeds on the first call, then hangs like a stalled request until cancelled.
+    struct HangsAfterFirst(Arc<AtomicUsize>);
+    impl AsrEngine for HangsAfterFirst {
+        fn transcribe(
+            &self,
+            _clip: &[f32],
+            _o: &AsrOptions,
+            cancel: &CancelToken,
+        ) -> annotator_core::Result<String> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok("rapat dimulai".into());
+            }
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(annotator_core::Error::Cancelled)
+        }
+        fn name(&self) -> String {
+            "hangs".into()
+        }
+    }
+
+    #[test]
+    fn cancel_during_a_hanging_request_promptly_restores_the_previous_transcript() {
+        let asr_calls = Arc::new(AtomicUsize::new(0));
+        let calls = asr_calls.clone();
+        let loader: Loader = Box::new(move || {
+            Ok(LoadedEngines {
+                asr: Box::new(HangsAfterFirst(calls.clone())),
+                concurrency: 1,
+                diarizer: Box::new(FakeDiarizer {
+                    gate: None,
+                    fail: false,
+                }),
+                vad: Box::new(FakeVad),
+            })
+        });
+        let s = start(loader, asr_calls);
+        let m = meeting(&s.lib);
+        s.jobs.enqueue(&m.id, None).unwrap();
+        wait_for(&s.lib, &m.id, Status::Ready);
+        let original = s.lib.load_transcript(&m.id).unwrap().unwrap();
+
+        s.jobs.enqueue(&m.id, None).unwrap();
+        let start = Instant::now();
+        while s.asr_calls.load(Ordering::SeqCst) < 2 {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "no second request"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let cancelled_at = Instant::now();
+        s.jobs.cancel(&m.id).unwrap();
+        let done = wait_for(&s.lib, &m.id, Status::Ready);
+        assert!(cancelled_at.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            done.error.as_deref(),
+            Some("Transcription cancelled; showing the previous transcript.")
         );
         assert_eq!(s.lib.load_transcript(&m.id).unwrap().unwrap(), original);
     }

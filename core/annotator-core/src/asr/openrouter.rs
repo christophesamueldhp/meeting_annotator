@@ -9,6 +9,7 @@ use super::{AsrEngine, AsrOptions, Lang};
 use crate::audio::{SAMPLE_RATE, wav_bytes_16k};
 use crate::openrouter::Client;
 pub use crate::openrouter::{DEFAULT_BASE_URL, MAX_ATTEMPTS};
+use crate::pipeline::CancelToken;
 use crate::{Error, Result};
 
 /// Open-weight, audio-capable models on OpenRouter (checked 2026-09-26). Changing this list is a code change.
@@ -148,7 +149,7 @@ pub fn clean_output(text: &str) -> String {
 }
 
 impl AsrEngine for OpenRouterEngine {
-    fn transcribe(&self, clip: &[f32], opts: &AsrOptions) -> Result<String> {
+    fn transcribe(&self, clip: &[f32], opts: &AsrOptions, cancel: &CancelToken) -> Result<String> {
         // Counted once per call, not per HTTP attempt: retries resend the same audio.
         self.audio_samples_sent
             .fetch_add(clip.len(), Ordering::Relaxed);
@@ -157,7 +158,7 @@ impl AsrEngine for OpenRouterEngine {
             let body = transcription_body(&self.model, opts, &wav);
             Ok(self
                 .client
-                .call("audio/transcriptions", "/text", &body)?
+                .call("audio/transcriptions", "/text", &body, cancel)?
                 .trim()
                 .to_owned())
         } else {
@@ -166,6 +167,7 @@ impl AsrEngine for OpenRouterEngine {
                 "chat/completions",
                 "/choices/0/message/content",
                 &body,
+                cancel,
             )?))
         }
     }
@@ -222,7 +224,11 @@ mod tests {
             .unwrap()
             .with_base_url(&server.base_url());
         let text = engine
-            .transcribe(&[0.0; 1600], &AsrOptions::default())
+            .transcribe(
+                &[0.0; 1600],
+                &AsrOptions::default(),
+                &CancelToken::default(),
+            )
             .unwrap();
         // Whisper output is plain text: only trimmed, unlike chat replies.
         assert_eq!(text, "\"Halo,\" katanya.");
@@ -257,7 +263,11 @@ mod tests {
             }));
         });
         let text = engine(&server)
-            .transcribe(&[0.0; 1600], &AsrOptions::default())
+            .transcribe(
+                &[0.0; 1600],
+                &AsrOptions::default(),
+                &CancelToken::default(),
+            )
             .unwrap();
         assert_eq!(text, "halo semua");
         m.assert();
@@ -272,7 +282,11 @@ mod tests {
                 .json_body(serde_json::json!({"error": {"code": 429, "message": "slow down"}}));
         });
         let err = engine(&server)
-            .transcribe(&[0.0; 1600], &AsrOptions::default())
+            .transcribe(
+                &[0.0; 1600],
+                &AsrOptions::default(),
+                &CancelToken::default(),
+            )
             .unwrap_err();
         assert!(err.to_string().contains("gave up"), "{err}");
         m.assert_calls(MAX_ATTEMPTS as usize);
@@ -288,7 +302,11 @@ mod tests {
             );
         });
         let err = engine(&server)
-            .transcribe(&[0.0; 1600], &AsrOptions::default())
+            .transcribe(
+                &[0.0; 1600],
+                &AsrOptions::default(),
+                &CancelToken::default(),
+            )
             .unwrap_err();
         assert!(err.to_string().contains("gave up"), "{err}");
         m.assert_calls(MAX_ATTEMPTS as usize);
@@ -304,9 +322,14 @@ mod tests {
             );
         });
         let err = engine(&server)
-            .transcribe(&[0.0; 1600], &AsrOptions::default())
+            .transcribe(
+                &[0.0; 1600],
+                &AsrOptions::default(),
+                &CancelToken::default(),
+            )
             .unwrap_err();
         assert!(err.to_string().contains("401"), "{err}");
+        assert!(err.ends_run(), "{err:?}");
         m.assert();
     }
 
@@ -329,7 +352,11 @@ mod tests {
             }));
         });
         let text = engine(&server)
-            .transcribe(&[0.0; 1600], &AsrOptions::default())
+            .transcribe(
+                &[0.0; 1600],
+                &AsrOptions::default(),
+                &CancelToken::default(),
+            )
             .unwrap();
         assert_eq!(text, "halo");
         m1.assert();
@@ -347,7 +374,11 @@ mod tests {
             }));
         });
         let text = engine(&server)
-            .transcribe(&[0.0; 1600], &AsrOptions::default())
+            .transcribe(
+                &[0.0; 1600],
+                &AsrOptions::default(),
+                &CancelToken::default(),
+            )
             .unwrap();
         assert_eq!(text, "halo");
         m.assert();
@@ -378,7 +409,11 @@ mod tests {
             .with_backoff(Duration::from_secs(2));
         let start = std::time::Instant::now();
         let text = eng
-            .transcribe(&[0.0; 1600], &AsrOptions::default())
+            .transcribe(
+                &[0.0; 1600],
+                &AsrOptions::default(),
+                &CancelToken::default(),
+            )
             .unwrap();
         assert_eq!(text, "ok");
         assert!(
@@ -388,6 +423,55 @@ mod tests {
         );
         m1.assert();
         m2.assert();
+    }
+
+    /// Runs `transcribe`, cancels it after 300 ms and returns the error and how long it took.
+    fn cancel_mid_call(eng: &OpenRouterEngine) -> (Error, Duration) {
+        let cancel = CancelToken::default();
+        let start = std::time::Instant::now();
+        let err = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                cancel.cancel();
+            });
+            eng.transcribe(&[0.0; 1600], &AsrOptions::default(), &cancel)
+                .unwrap_err()
+        });
+        (err, start.elapsed())
+    }
+
+    #[test]
+    fn cancel_stops_a_slow_request() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/chat/completions");
+            then.status(200)
+                .delay(Duration::from_secs(10))
+                .json_body(serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": "late"}}]
+                }));
+        });
+        let (err, elapsed) = cancel_mid_call(&engine(&server));
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        assert!(elapsed < Duration::from_secs(2), "elapsed {elapsed:?}");
+    }
+
+    #[test]
+    fn cancel_stops_a_retry_wait() {
+        let server = MockServer::start();
+        let m = server.mock(|when, then| {
+            when.method(POST).path("/chat/completions");
+            then.status(429)
+                .json_body(serde_json::json!({"error": {"message": "slow down"}}));
+        });
+        let eng = OpenRouterEngine::new(MODEL, "test-key")
+            .unwrap()
+            .with_base_url(&server.base_url())
+            .with_backoff(Duration::from_secs(60));
+        let (err, elapsed) = cancel_mid_call(&eng);
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        assert!(elapsed < Duration::from_secs(2), "elapsed {elapsed:?}");
+        m.assert_calls(1);
     }
 
     #[test]
@@ -409,10 +493,18 @@ mod tests {
             }));
         });
         let eng = engine(&server);
-        eng.transcribe(&[0.0; 1600], &AsrOptions::default())
-            .unwrap();
-        eng.transcribe(&[0.0; 3200], &AsrOptions::default())
-            .unwrap();
+        eng.transcribe(
+            &[0.0; 1600],
+            &AsrOptions::default(),
+            &CancelToken::default(),
+        )
+        .unwrap();
+        eng.transcribe(
+            &[0.0; 3200],
+            &AsrOptions::default(),
+            &CancelToken::default(),
+        )
+        .unwrap();
         let usage = eng.usage();
         assert_eq!(usage.prompt_tokens, 20);
         assert_eq!(usage.completion_tokens, 6);

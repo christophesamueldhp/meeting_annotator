@@ -81,7 +81,11 @@ fn tiny_whisper() -> WhisperEngine {
 fn whisper_transcribes_a_clip() {
     let pcm = audio::load_16k(&fixture("two_speakers.wav")).unwrap();
     let text = tiny_whisper()
-        .transcribe(audio::slice(&pcm, 0.8, 9.0), &AsrOptions::default())
+        .transcribe(
+            audio::slice(&pcm, 0.8, 9.0),
+            &AsrOptions::default(),
+            &CancelToken::default(),
+        )
         .unwrap();
     assert!(!text.trim().is_empty());
 }

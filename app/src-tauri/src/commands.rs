@@ -799,7 +799,7 @@ mod tests {
             "The transcript is empty."
         );
         assert_eq!(
-            notes_error(Error::OpenRouter("HTTP 401".into()).into()),
+            notes_error(Error::Refused("HTTP 401".into()).into()),
             "openrouter: HTTP 401"
         );
     }

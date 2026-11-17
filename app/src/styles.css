@@ -219,6 +219,7 @@ select { height: 32px; border: 1px solid var(--line); border-radius: 8px; paddin
 .speaker-select { appearance: none; height: auto; max-width: 220px; border: 0; background: none; padding: 0; font-size: 13px; font-weight: 700; cursor: pointer; }
 .segment-text { min-height: 1.6em; border-radius: 4px; font-size: 15px; line-height: 1.6; color: var(--text); }
 .segment-text:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
+.segment-text.failed { color: var(--muted); font-style: italic; }
 
 /* Recording */
 .recording { padding: 56px 48px; display: flex; justify-content: center; }

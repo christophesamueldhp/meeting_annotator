@@ -1,11 +1,13 @@
 //! HTTP client shared by the OpenRouter engines (speech and notes): API key, retries, usage.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::sleep;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::pipeline::{CANCEL_POLL, CancelToken};
 use crate::{Error, Result};
 
 pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
@@ -17,9 +19,17 @@ pub(crate) struct Client {
     base_url: String,
     api_key: String,
     backoff: Duration,
+    retry_timeouts: bool,
     prompt_tokens: AtomicU64,
     completion_tokens: AtomicU64,
 }
+
+/// Status, `Retry-After` and body of one HTTP exchange.
+type Reply = (
+    reqwest::StatusCode,
+    Option<Duration>,
+    reqwest::Result<Vec<u8>>,
+);
 
 impl Client {
     pub(crate) fn new(api_key: &str, timeout: Duration) -> Result<Self> {
@@ -28,18 +38,27 @@ impl Client {
                 "OPENROUTER_API_KEY is not set (see .env.example)".into(),
             ));
         }
-        let http = reqwest::blocking::Client::builder()
-            .timeout(timeout)
-            .build()
-            .map_err(|e| Error::OpenRouter(e.to_string()))?;
         Ok(Self {
-            http,
+            http: http_client(timeout)?,
             base_url: DEFAULT_BASE_URL.into(),
             api_key: api_key.trim().into(),
             backoff: Duration::from_secs(2),
+            retry_timeouts: true,
             prompt_tokens: AtomicU64::new(0),
             completion_tokens: AtomicU64::new(0),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.http = http_client(timeout).unwrap();
+        self
+    }
+
+    /// A request that times out is reported instead of sent again.
+    pub(crate) fn without_timeout_retries(mut self) -> Self {
+        self.retry_timeouts = false;
+        self
     }
 
     /// Overrides the API base URL; only meant for pointing tests at a mock server.
@@ -62,15 +81,22 @@ impl Client {
     }
 
     /// POSTs `body` to `path` and returns the string at JSON pointer `text_at`, retrying rate
-    /// limits, timeouts and server errors up to `MAX_ATTEMPTS` times.
-    pub(crate) fn call(&self, path: &str, text_at: &str, body: &Value) -> Result<String> {
+    /// limits, timeouts and server errors up to `MAX_ATTEMPTS` times. Returns `Error::Cancelled`
+    /// soon after `cancel` fires, also mid-request or while waiting to retry.
+    pub(crate) fn call(
+        &self,
+        path: &str,
+        text_at: &str,
+        body: &Value,
+        cancel: &CancelToken,
+    ) -> Result<String> {
         let mut last = String::new();
         let mut wait = None;
         for attempt in 0..MAX_ATTEMPTS {
             if attempt > 0 {
-                sleep(wait.take().unwrap_or(self.backoff * 2u32.pow(attempt - 1)));
+                cancel.sleep(wait.take().unwrap_or(self.backoff * 2u32.pow(attempt - 1)))?;
             }
-            match self.attempt(path, text_at, body)? {
+            match self.attempt(path, text_at, body, cancel)? {
                 Attempt::Done {
                     text,
                     prompt_tokens,
@@ -96,27 +122,28 @@ impl Client {
         )))
     }
 
-    fn attempt(&self, path: &str, text_at: &str, body: &Value) -> Result<Attempt> {
-        let sent = self
+    fn attempt(
+        &self,
+        path: &str,
+        text_at: &str,
+        body: &Value,
+        cancel: &CancelToken,
+    ) -> Result<Attempt> {
+        let request = self
             .http
             .post(format!("{}/{path}", self.base_url))
             .bearer_auth(&self.api_key)
             .header("X-Title", "meeting-annotator")
-            .json(body)
-            .send();
-        let response = match sent {
-            Ok(r) => r,
-            Err(e) if e.is_timeout() || e.is_connect() || e.is_request() => {
-                return Ok(Attempt::Retry {
-                    message: e.to_string(),
-                    retry_after: None,
-                });
-            }
-            Err(e) => return Err(Error::OpenRouter(e.to_string())),
+            .json(body);
+        let (status, retry_after, read) = match send(request, cancel)? {
+            Ok(reply) => reply,
+            Err(e) => return self.transport_error(e),
         };
-        let status = response.status();
-        let retry_after = retry_after_header(&response, status);
-        let parsed: reqwest::Result<Value> = response.json();
+        let parsed = match read {
+            Ok(bytes) => serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string()),
+            Err(e) if e.is_timeout() => return self.transport_error(e),
+            Err(e) => Err(e.to_string()),
+        };
         if status.is_success() {
             let v = match parsed {
                 Ok(v) => v,
@@ -169,8 +196,58 @@ impl Client {
                 message,
                 retry_after,
             })
+        } else if matches!(status.as_u16(), 401..=403) {
+            Err(Error::Refused(message))
         } else {
-            Err(Error::OpenRouter(message)) // 400/401/402/403: retrying cannot help
+            Err(Error::OpenRouter(message)) // e.g. 400: retrying cannot help
+        }
+    }
+
+    fn transport_error(&self, e: reqwest::Error) -> Result<Attempt> {
+        if e.is_timeout() && !self.retry_timeouts {
+            return Err(Error::OpenRouter(format!("request timed out: {e}")));
+        }
+        if e.is_timeout() || e.is_connect() || e.is_request() {
+            return Ok(Attempt::Retry {
+                message: e.to_string(),
+                retry_after: None,
+            });
+        }
+        Err(Error::OpenRouter(e.to_string()))
+    }
+}
+
+fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| Error::OpenRouter(e.to_string()))
+}
+
+/// Sends `request` and reads the body on a helper thread, so a cancel takes effect while the
+/// request is in flight. A cancelled request's thread finishes or times out on its own.
+fn send(
+    request: reqwest::blocking::RequestBuilder,
+    cancel: &CancelToken,
+) -> Result<reqwest::Result<Reply>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let reply = request.send().map(|response| {
+            let status = response.status();
+            let retry_after = retry_after_header(&response, status);
+            (status, retry_after, response.bytes().map(|b| b.to_vec()))
+        });
+        let _ = tx.send(reply);
+    });
+    loop {
+        match rx.recv_timeout(CANCEL_POLL) {
+            Ok(reply) => return Ok(reply),
+            Err(RecvTimeoutError::Timeout) => cancel.check()?,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(Error::OpenRouter(
+                    "the request ended without a reply".into(),
+                ));
+            }
         }
     }
 }

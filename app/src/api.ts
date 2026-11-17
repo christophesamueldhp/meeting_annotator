@@ -24,6 +24,8 @@ export interface Segment {
   start: number;
   end: number;
   text: string;
+  /** The clip could not be transcribed; `text` holds a marker. */
+  failed?: boolean;
 }
 
 export interface Transcript {

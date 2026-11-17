@@ -390,6 +390,7 @@ pub fn move_segment(
 pub fn set_text(t: &mut Transcript, index: usize, text: &str) -> Result<()> {
     let seg = t.segments.get_mut(index).context("segment not found")?;
     seg.text = text.trim().to_string();
+    seg.failed = false;
     Ok(())
 }
 
@@ -517,6 +518,7 @@ pub(crate) mod tests {
                     start: i as f64,
                     end: i as f64 + 1.0,
                     text: format!("text {i}"),
+                    failed: false,
                 })
                 .collect(),
         }
@@ -858,6 +860,14 @@ pub(crate) mod tests {
         assert_eq!(t.segments[0].speaker, "spk4");
         assert!(move_segment(&mut t, 9, Some("spk0"), &BTreeMap::new()).is_err());
         assert!(set_text(&mut t, 9, "x").is_err());
+    }
+
+    #[test]
+    fn typing_the_text_of_a_failed_clip_clears_its_marker() {
+        let mut t = transcript(&["spk0"]);
+        t.segments[0] = Segment::failed("spk0".into(), 0.0, 1.0);
+        set_text(&mut t, 0, "diisi manual").unwrap();
+        assert!(!t.segments[0].failed);
     }
 
     #[test]

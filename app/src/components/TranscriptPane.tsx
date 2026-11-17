@@ -63,6 +63,7 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
   const colorOf = new Map(detail.speakers.map((s, i) => [s.label, speakerColor(i)]));
   // Nothing is highlighted until playback has started.
   const playingIndex = current > 0 || playing ? currentIndex(transcript.segments, current) : -1;
+  const failedClips = transcript.segments.filter((s) => s.failed).length;
 
   const update = (request: Promise<MeetingDetail>) => request.then(setDetail).catch(onError);
 
@@ -158,6 +159,7 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
         </div>
       </header>
       {meta.error && <p className="muted">{meta.error}</p>}
+      {failedClips > 0 && <p className="muted">{S.failedClips(failedClips)}</p>}
 
       <audio
         ref={audio}
@@ -275,7 +277,7 @@ const SegmentRow = memo(
           </span>
           <div
             key={seg.text}
-            className="segment-text"
+            className={seg.failed ? "segment-text failed" : "segment-text"}
             contentEditable="plaintext-only"
             suppressContentEditableWarning
             spellCheck={false}

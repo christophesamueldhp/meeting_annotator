@@ -113,17 +113,18 @@ impl SileroVad {
 impl VoiceDetector for SileroVad {
     fn regions(&self, pcm: &[f32]) -> Result<Vec<Speech>> {
         let mut stream = SileroStream::new(&self.model, 0.25, 30.0)?;
-        let mut utterances = Vec::new();
-        for chunk in pcm.chunks(SAMPLE_RATE as usize * 10) {
-            utterances.extend(stream.push(chunk));
-        }
-        utterances.extend(stream.flush());
-        Ok(utterances
-            .into_iter()
-            .map(|(start, s)| Speech {
+        // Only the times are kept: holding every utterance's samples would copy all the speech.
+        let mut regions = Vec::new();
+        let mut keep = |utterances: Vec<Utterance>| {
+            regions.extend(utterances.into_iter().map(|(start, s)| Speech {
                 start,
                 end: start + s.len() as f64 / SAMPLE_RATE as f64,
-            })
-            .collect())
+            }))
+        };
+        for chunk in pcm.chunks(SAMPLE_RATE as usize * 10) {
+            keep(stream.push(chunk));
+        }
+        keep(stream.flush());
+        Ok(regions)
     }
 }

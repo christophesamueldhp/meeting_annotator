@@ -20,6 +20,20 @@ fn audio_err(path: &Path, e: impl std::fmt::Display) -> Error {
 
 /// Decode WAV/MP3/M4A/FLAC/OGG to mono f32 at the file's native sample rate.
 pub fn decode_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
+    let mut mono = Vec::new();
+    let rate = decode_packets(path, |_, _, samples| {
+        mono.extend_from_slice(samples);
+        Ok(())
+    })?;
+    Ok((mono, rate))
+}
+
+/// Decodes `path` packet by packet, handing `on_samples` the sample rate, the track's frame
+/// count when the container states it, and the packet's mono samples. Returns the sample rate.
+fn decode_packets(
+    path: &Path,
+    mut on_samples: impl FnMut(u32, Option<u64>, &[f32]) -> Result<()>,
+) -> Result<u32> {
     let file = File::open(path).map_err(|e| audio_err(path, e))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -38,6 +52,7 @@ pub fn decode_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
         .default_track(TrackType::Audio)
         .ok_or_else(|| audio_err(path, "no audio track"))?;
     let track_id = track.id;
+    let frames = track.num_frames;
     let params = track
         .codec_params
         .as_ref()
@@ -63,16 +78,18 @@ pub fn decode_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
         rate = buf.spec().rate();
         let channels = buf.spec().channels().count();
         buf.copy_to_vec_interleaved(&mut interleaved); // resizes and overwrites
+        mono.clear();
         mono.extend(
             interleaved
                 .chunks_exact(channels)
                 .map(|f| f.iter().sum::<f32>() / channels as f32),
         );
+        on_samples(rate, frames, &mono)?;
     }
     if rate == 0 {
         return Err(audio_err(path, "no audio decoded"));
     }
-    Ok((mono, rate))
+    Ok(rate)
 }
 
 pub fn resample(input: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
@@ -223,9 +240,34 @@ fn process_chunk(
 }
 
 /// Decode and resample to 16 kHz mono.
+/// Resamples while decoding, so the audio is never held at its native rate as well.
 pub fn load_16k(path: &Path) -> Result<Vec<f32>> {
-    let (pcm, rate) = decode_mono(path)?;
-    resample(&pcm, rate, SAMPLE_RATE)
+    let mut out = Vec::new();
+    let mut stream: Option<StreamResampler> = None;
+    decode_packets(path, |rate, frames, samples| {
+        if out.capacity() == 0
+            && let Some(frames) = frames
+        {
+            // Sized once: growing by doubling would briefly need up to three times the audio.
+            // A wrong header must not abort on a huge request, so a failure is ignored.
+            let _ =
+                out.try_reserve_exact((frames * SAMPLE_RATE as u64).div_ceil(rate as u64) as usize);
+        }
+        if rate == SAMPLE_RATE {
+            out.extend_from_slice(samples);
+        } else {
+            let stream = match &mut stream {
+                Some(s) => s,
+                None => stream.insert(StreamResampler::new(rate)?),
+            };
+            out.extend(stream.push(samples)?);
+        }
+        Ok(())
+    })?;
+    if let Some(stream) = stream {
+        out.extend(stream.finish()?);
+    }
+    Ok(out)
 }
 
 pub fn seconds(samples: usize) -> f64 {
@@ -297,6 +339,25 @@ mod tests {
         std::fs::write(&path, wav_bytes(&sine(44_100, 1.0), 44_100)).unwrap();
         let pcm = load_16k(&path).unwrap();
         assert!((pcm.len() as i64 - 16_000).abs() <= 1, "len {}", pcm.len());
+    }
+
+    #[test]
+    fn load_16k_equals_decoding_then_resampling() {
+        let dir = tempfile::tempdir().unwrap();
+        for rate in [16_000, 44_100, 48_000] {
+            let path = dir.path().join(format!("{rate}.wav"));
+            std::fs::write(&path, wav_bytes(&sine(rate, 3.0), rate)).unwrap();
+            let (decoded, _) = decode_mono(&path).unwrap();
+            let expected = resample(&decoded, rate, SAMPLE_RATE).unwrap();
+            let pcm = load_16k(&path).unwrap();
+            assert_eq!(pcm.len(), expected.len(), "{rate} Hz");
+            let max_diff = pcm
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(max_diff < 1e-6, "{rate} Hz: max diff {max_diff}");
+        }
     }
 
     /// Resamples `n` frames of the 220 Hz test sine and checks size and every sample

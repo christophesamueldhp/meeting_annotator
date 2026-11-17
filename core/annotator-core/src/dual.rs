@@ -76,6 +76,7 @@ mod tests {
             start,
             end,
             text: text.into(),
+            failed: false,
         }
     }
 

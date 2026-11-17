@@ -2,12 +2,30 @@ use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Text of a clip that could not be transcribed, so the gap shows wherever the text is shown.
+pub const FAILED_CLIP_TEXT: &str = "[not transcribed]";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Segment {
     pub speaker: String,
     pub start: f64,
     pub end: f64,
     pub text: String,
+    /// The clip could not be transcribed; `text` is `FAILED_CLIP_TEXT` until someone edits it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
+}
+
+impl Segment {
+    pub fn failed(speaker: String, start: f64, end: f64) -> Self {
+        Self {
+            speaker,
+            start,
+            end,
+            text: FAILED_CLIP_TEXT.into(),
+            failed: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,6 +104,7 @@ mod tests {
             start,
             end,
             text: text.into(),
+            failed: false,
         }
     }
 
@@ -133,6 +152,22 @@ mod tests {
         assert_eq!(v["engine"]["asr"], "local:x");
         let back: Transcript = serde_json::from_str(&t.to_json()).unwrap();
         assert_eq!(back, t);
+    }
+
+    #[test]
+    fn only_failed_segments_carry_the_failed_flag_in_json() {
+        let t = transcript(vec![
+            seg("spk0", 0.0, 1.0, "halo"),
+            Segment::failed("spk0".into(), 1.0, 2.0),
+        ]);
+        let v: serde_json::Value = serde_json::from_str(&t.to_json()).unwrap();
+        assert!(v["segments"][0].get("failed").is_none());
+        assert_eq!(v["segments"][1]["failed"], true);
+        assert_eq!(Transcript::from_json(&t.to_json()).unwrap(), t);
+        assert_eq!(
+            t.to_markdown(),
+            "**spk0** [00:00]\n\nhalo [not transcribed]\n"
+        );
     }
 
     #[test]

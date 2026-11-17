@@ -2,6 +2,7 @@ pub mod openrouter;
 pub mod whisper;
 
 use crate::Result;
+use crate::pipeline::CancelToken;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -47,8 +48,9 @@ impl Default for AsrOptions {
 }
 
 pub trait AsrEngine: Send + Sync {
-    /// Transcribe one clip of 16 kHz mono audio (at most about 30 s).
-    fn transcribe(&self, clip: &[f32], opts: &AsrOptions) -> Result<String>;
+    /// Transcribe one clip of 16 kHz mono audio (at most about 30 s). Engines that wait on the
+    /// network return `Error::Cancelled` soon after `cancel` fires.
+    fn transcribe(&self, clip: &[f32], opts: &AsrOptions, cancel: &CancelToken) -> Result<String>;
     fn name(&self) -> String;
 }
 
