@@ -85,11 +85,18 @@ impl Jobs {
             if shared.pending.contains(id) || is_running(&shared, id) {
                 bail!("This meeting is already being transcribed.");
             }
+            // Checked inside the update, so a deletion can't slip in between.
             let meta = self.library.update(id, |m| {
+                if m.audio_deleted_at.is_some() {
+                    return;
+                }
                 m.status = Status::Queued;
                 m.error = None;
                 m.num_speakers = num_speakers;
             })?;
+            if meta.audio_deleted_at.is_some() {
+                bail!("The audio of this meeting was deleted, so it can't be transcribed again.");
+            }
             shared.pending.insert(id.to_string());
             if let Err(e) = self.tx.send(id.to_string()) {
                 shared.pending.remove(id);
@@ -924,5 +931,18 @@ mod tests {
         let playback = s.lib.playback_path(&m);
         assert!(playback.ends_with("playback.wav"));
         assert!(playback.exists());
+    }
+
+    #[test]
+    fn a_meeting_without_audio_is_not_transcribed_again() {
+        let s = setup(None, false, false);
+        let m = meeting(&s.lib);
+        s.jobs.enqueue(&m.id, None).unwrap();
+        wait_for(&s.lib, &m.id, Status::Ready);
+        let deleted = s.lib.delete_audio(&m.id).unwrap();
+
+        assert!(s.jobs.enqueue(&m.id, Some(3)).is_err());
+        assert!(!s.jobs.is_busy(&m.id));
+        assert_eq!(s.lib.load(&m.id).unwrap(), deleted);
     }
 }

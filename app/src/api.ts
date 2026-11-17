@@ -17,6 +17,8 @@ export interface Meta {
   error: string | null;
   num_speakers: number | null;
   speaker_names: Record<string, string>;
+  /** Unix seconds; set once the audio files were removed. The transcript and notes stay. */
+  audio_deleted_at: number | null;
 }
 
 export interface Segment {
@@ -160,6 +162,7 @@ export const api = {
   editSegmentText: (id: string, index: number, text: string) =>
     invoke<MeetingDetail>("edit_segment_text", { id, index, text }),
   deleteMeeting: (id: string) => invoke<void>("delete_meeting", { id }),
+  deleteAudio: (id: string) => invoke<Meta>("delete_audio", { id }),
   exportMeeting: (id: string, format: ExportFormat, path: string) =>
     invoke<void>("export_meeting", { id, format, path }),
   generateNotes: (id: string, lang: NotesLang) => invoke<StoredNotes>("generate_notes", { id, lang }),

@@ -90,6 +90,7 @@ pub fn run() {
             commands::move_segment,
             commands::edit_segment_text,
             commands::delete_meeting,
+            commands::delete_audio,
             commands::export_meeting,
             commands::generate_notes,
             commands::save_notes,
