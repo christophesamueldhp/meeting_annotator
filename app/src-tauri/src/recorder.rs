@@ -215,11 +215,37 @@ pub fn mix(a: &Path, b: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Error texts the UI recognizes to offer opening the macOS privacy settings.
-pub const PERMISSION_DENIED: &str = "microphone-permission-denied";
-pub const SYSTEM_PERMISSION_DENIED: &str = "system-audio-permission-denied";
+/// Error texts for a blocked permission, where the UI offers the macOS privacy settings.
+const PERMISSION_DENIED: &str = "microphone-permission-denied";
+const SYSTEM_PERMISSION_DENIED: &str = "system-audio-permission-denied";
 /// Warning the UI shows without stopping: the microphone is silent while system audio arrives.
-pub const MIC_SILENT: &str = "microphone-silent";
+const MIC_SILENT: &str = "microphone-silent";
+
+/// A recording problem as the UI receives it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Problem {
+    MicBlocked,
+    SystemBlocked,
+    /// The recording goes on.
+    MicSilent,
+    Other {
+        message: String,
+    },
+}
+
+impl Problem {
+    pub fn from_message(message: &str) -> Self {
+        match message {
+            PERMISSION_DENIED => Self::MicBlocked,
+            SYSTEM_PERMISSION_DENIED => Self::SystemBlocked,
+            MIC_SILENT => Self::MicSilent,
+            other => Self::Other {
+                message: other.to_string(),
+            },
+        }
+    }
+}
 const LEVEL_INTERVAL: Duration = Duration::from_millis(100);
 /// How long the microphone must be exactly silent (real mics always carry some noise) before
 /// we suspect macOS denied access without reporting an error.
@@ -666,6 +692,25 @@ mod tests {
         assert!(!has_sound(&silent));
         assert!(has_sound(&sound));
         assert!(!has_sound(&dir.path().join("missing.wav")));
+    }
+
+    #[test]
+    fn the_ui_receives_a_blocked_permission_and_a_silent_microphone_as_kinds() {
+        let sent = |message: &str| serde_json::to_value(Problem::from_message(message)).unwrap();
+        let denied = || cpal::Error::from(cpal::ErrorKind::PermissionDenied);
+        assert_eq!(
+            sent(&start_err(Track::Mic, denied()).to_string()),
+            serde_json::json!({"kind": "mic_blocked"})
+        );
+        assert_eq!(
+            sent(&start_err(Track::System, denied()).to_string()),
+            serde_json::json!({"kind": "system_blocked"})
+        );
+        assert_eq!(sent(MIC_SILENT), serde_json::json!({"kind": "mic_silent"}));
+        assert_eq!(
+            sent("No microphone found."),
+            serde_json::json!({"kind": "other", "message": "No microphone found."})
+        );
     }
 
     #[test]

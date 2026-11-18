@@ -6,11 +6,14 @@ A desktop app that records or imports a meeting, turns it into a transcript per 
 
 **Meeting**:
 One recorded or imported conversation, with its audio, transcript and notes.
-_Avoid_: Session, recording (for the whole thing)
+_Avoid_: Recording (for the whole thing)
 
 **Recording**:
 The act of capturing a meeting's audio, from Record to Stop.
-_Avoid_: Capture, session
+
+**Track**:
+One audio source captured during a recording: the microphone or the system audio.
+_Avoid_: Channel, stream
 
 **Online meeting**:
 A meeting recorded with two tracks: the microphone for the owner and the system audio for the remote participants.

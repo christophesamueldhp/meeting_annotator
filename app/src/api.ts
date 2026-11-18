@@ -144,12 +144,13 @@ export interface DraftLine {
   text: string;
 }
 
-/** Error text `start_recording` returns when macOS blocks the microphone. */
-export const PERMISSION_DENIED = "microphone-permission-denied";
-/** Recording warning: the microphone is silent while system audio arrives; the recording goes on. */
-export const MIC_SILENT = "microphone-silent";
-/** Error text when macOS blocks system-audio recording. */
-export const SYSTEM_PERMISSION_DENIED = "system-audio-permission-denied";
+/** A recording problem, as `start_recording` rejects with and `recording-error` carries. */
+export type RecordingProblem =
+  | { kind: "mic_blocked" }
+  | { kind: "system_blocked" }
+  /** The microphone is silent while system audio arrives; the recording goes on. */
+  | { kind: "mic_silent" }
+  | { kind: "other"; message: string };
 
 export function errorText(e: unknown): string {
   if (typeof e === "string") return e;
@@ -199,7 +200,7 @@ export const events = {
   recordingLevel: (cb: Handler<Level>) => listen<Level>("recording-level", (e) => cb(e.payload)),
   liveDraft: (cb: Handler<DraftLine>) => listen<DraftLine>("live-draft", (e) => cb(e.payload)),
   liveDraftError: (cb: Handler<string>) => listen<string>("live-draft-error", (e) => cb(e.payload)),
-  recordingError: (cb: Handler<string>) => listen<string>("recording-error", (e) => cb(e.payload)),
+  recordingError: (cb: Handler<RecordingProblem>) => listen<RecordingProblem>("recording-error", (e) => cb(e.payload)),
   setupProgress: (cb: Handler<DownloadProgress>) =>
     listen<DownloadProgress>("setup-progress", (e) => cb(e.payload)),
   setupDone: (cb: Handler<null>) => listen<null>("setup-done", (e) => cb(e.payload)),
