@@ -189,6 +189,7 @@ pub fn generate(lines: &[Line], lang: NotesLang, llm: &dyn LlmEngine) -> Result<
 - An unreadable `notes.json` is ignored (logged to stderr), so it cannot hide the transcript or block export.
 - The notes are hidden while (re)generating, so edits cannot be made and then silently overwritten.
 - Follow-up (2026-10-04): `MeetingDetail.notes_busy` says whether notes are being generated, and `generate_notes` emits `notes-done` (the meeting id) after clearing its busy mark. A pane reopened during generation shows "Generating notes…" and reloads the meeting on the event, so notes made while the user was elsewhere appear.
+- Follow-up (2026-11-18): notes and a final pass for the same meeting refuse each other, because a pass that finished during generation left notes from the old transcript saved as current (#29). The busy mark lives in the job queue (`Jobs::begin_notes`), behind the same lock as the queue, and "Transcribe again" is disabled while notes are being generated.
 - `eval/meeting_eval/notes.py` still lists the four candidates; re-running the comparison above needs them back on `NOTES_MODELS`.
 
 **Reasoning (user decision 2026-10-04).** DeepSeek V3.2 with OpenRouter's `reasoning: {"enabled": true}` against without, two runs each on the four transcript/language pairs above (8 runs per mode):

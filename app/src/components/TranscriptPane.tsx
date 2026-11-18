@@ -53,6 +53,7 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
   const [speakers, setSpeakers] = useState<number | null>(meta.num_speakers);
   const [current, setCurrent] = useState(0);
   const [playing, setPlaying] = useState(false);
+  const [generatingNotes, setGeneratingNotes] = useState(false);
   const audio = useRef<HTMLAudioElement>(null);
   const titleId = useId();
 
@@ -84,6 +85,8 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
   // Nothing is highlighted until playback has started.
   const playingIndex = current > 0 || playing ? currentIndex(transcript.segments, current) : -1;
   const failedClips = transcript.segments.filter((s) => s.failed).length;
+  // The backend refuses a final pass while notes are being generated.
+  const notesBusy = generatingNotes || detail.notes_busy;
 
   const update = (request: Promise<MeetingDetail>) => request.then(setDetail).catch(onError);
 
@@ -183,7 +186,11 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
           </Menu>
           <Menu summaryClass="icon-btn" label={S.moreMenu} summary={<Icon name="more" />}>
             <button onClick={() => setRenaming(true)}>{S.renameMeeting}</button>
-            <button onClick={() => setDialog("retranscribe")} disabled={!meta.can_transcribe}>
+            <button
+              onClick={() => setDialog("retranscribe")}
+              disabled={!meta.can_transcribe || notesBusy}
+              title={notesBusy ? S.waitForNotes : undefined}
+            >
               {S.transcribeAgain}
             </button>
             {!audioDeleted && <button onClick={() => setDialog("deleteAudio")}>{S.deleteAudio}</button>}
@@ -225,7 +232,8 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
           id={id}
           stored={detail.notes}
           speakers={detail.speakers}
-          generating={detail.notes_busy}
+          busy={notesBusy}
+          onGenerating={setGeneratingNotes}
           onError={onError}
           onChange={(notes) => setDetail((d) => d && { ...d, notes })}
         />

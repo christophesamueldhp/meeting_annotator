@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { api, type Notes, type NotesLang, type Speaker, type StoredNotes } from "../api";
 import { ownerIndex, speakerColor, speakerInk } from "../lib/timeline";
 import { S } from "../strings";
@@ -10,30 +10,30 @@ interface Props {
   stored: StoredNotes | null;
   /** Owners named like a speaker get that speaker's colour. */
   speakers: Speaker[];
-  /** The backend is generating notes for this meeting, e.g. from before the pane was reopened. */
-  generating: boolean;
+  /** Notes are being generated, by this panel or by a request from before the pane was reopened. */
+  busy: boolean;
+  /** This panel's own request started or ended. */
+  onGenerating: (generating: boolean) => void;
   onError: (e: unknown) => void;
   onChange: (stored: StoredNotes) => void;
 }
 
 /** Generate, show and edit a meeting's notes (meeting-notes spec §4.4). */
-export function NotesPanel({ id, stored, speakers, generating, onError, onChange }: Props) {
+export function NotesPanel({ id, stored, speakers, busy, onGenerating, onError, onChange }: Props) {
   const [lang, setLang] = useState<NotesLang>(stored?.notes.lang ?? "id");
-  const [busy, setBusy] = useState(generating);
-  useEffect(() => setBusy(generating), [generating]);
   const [confirming, setConfirming] = useState(false);
   // Saves still in flight count as edits, so Regenerate right after an edit still asks first.
   const saving = useRef(0);
 
   async function generate() {
     setConfirming(false);
-    setBusy(true);
+    onGenerating(true);
     try {
       onChange(await api.generateNotes(id, lang));
     } catch (e) {
       onError(e);
     }
-    setBusy(false);
+    onGenerating(false);
   }
 
   // Edits would be lost, so ask first.
