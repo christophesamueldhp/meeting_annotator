@@ -4,9 +4,6 @@ import {
   api,
   errorText,
   events,
-  MIC_SILENT,
-  PERMISSION_DENIED,
-  SYSTEM_PERMISSION_DENIED,
   type JobProgress,
   type Meta,
   type MissingModel,
@@ -26,6 +23,7 @@ import { Toast } from "./components/Toast";
 import { TranscriptPane } from "./components/TranscriptPane";
 import { meetingTitle } from "./format";
 import { choosePane } from "./lib/pane";
+import { isProblem, reactTo, type Reaction } from "./lib/recording";
 import type { Strip } from "./lib/timeline";
 import { S } from "./strings";
 import { useEvent } from "./useEvent";
@@ -85,12 +83,10 @@ function Main() {
       // storage unavailable; the choice lasts for this session only
     }
   }
-  /** Shows the matching permission pane; false for other errors. */
-  function blocked(message: string): boolean {
-    if (message === PERMISSION_DENIED) setMicBlocked(true);
-    else if (message === SYSTEM_PERMISSION_DENIED) setSystemBlocked(true);
-    else return false;
-    return true;
+  function show({ blocked, toast }: Reaction) {
+    if (blocked === "mic") setMicBlocked(true);
+    if (blocked === "system") setSystemBlocked(true);
+    if (toast !== null) setToast(toast);
   }
   const fail = (e: unknown) => setToast(errorText(e));
   // Strips change when a transcript is (re)made or a segment moves to another speaker.
@@ -117,13 +113,10 @@ function Main() {
     if (meta.status === "ready") loadStrips();
   });
   useEvent(events.jobProgress, (p) => setProgress((all) => ({ ...all, [p.id]: p })));
-  useEvent(events.recordingError, (message) => {
-    if (message === MIC_SILENT) {
-      setToast(S.micSilent);
-      return;
-    }
-    if (!blocked(message)) setToast(message);
-    void stopRecording(recording?.speakers ?? null);
+  useEvent(events.recordingError, (problem) => {
+    const reaction = reactTo(problem);
+    show(reaction);
+    if (reaction.stop) void stopRecording(recording?.speakers ?? null);
   });
 
   /** Runs once the user confirmed the participants were told. */
@@ -143,7 +136,7 @@ function Main() {
       });
       setSelected(started.meta.id);
     } catch (e) {
-      if (!blocked(errorText(e))) fail(e);
+      show(reactTo(isProblem(e) ? e : { kind: "other", message: errorText(e) }));
     }
   }
 

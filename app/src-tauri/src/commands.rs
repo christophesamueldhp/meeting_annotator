@@ -19,11 +19,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::export::{self, Format};
 use crate::jobs::Jobs;
-use crate::library::{
-    self, Library, MeetingView, Meta, RecordingEnd, Source, Speaker, Status, StoredNotes,
-};
+use crate::library::{self, Library, MeetingView, Meta, Source, Speaker, Status, StoredNotes};
 use crate::live::{self, LiveMsg};
-use crate::recorder::{self, Recorder, Track};
+use crate::recorder::{Problem, Recorder, Track};
+use crate::session::{Capture, Session};
 use crate::settings::{Retention, Settings};
 use crate::setup::{self, MissingModel};
 
@@ -50,25 +49,6 @@ pub struct AppState {
     pub jobs: Jobs,
     pub recording: Mutex<Option<Session>>,
     pub downloading: AtomicBool,
-}
-
-pub struct Session {
-    id: String,
-    mic: Recorder,
-    system: Option<Recorder>,
-}
-
-impl Session {
-    /// Stops both tracks. Returns the microphone duration and whether the system
-    /// track, if any, was saved.
-    fn stop(self) -> (anyhow::Result<f64>, bool) {
-        let system = self.system.map(|r| (r.path().to_path_buf(), r.stop()));
-        let mic = self.mic.stop();
-        // Scanned only after both tracks stopped: a silent track is read to the end.
-        let system_kept =
-            system.is_none_or(|(path, d)| d.is_ok_and(|d| d > 0.0) && recorder::has_sound(&path));
-        (mic, system_kept)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -201,7 +181,7 @@ fn is_recording(state: &AppState, id: &str) -> bool {
         .lock()
         .unwrap()
         .as_ref()
-        .is_some_and(|s| s.id == id)
+        .is_some_and(|s| s.id() == id)
 }
 
 #[tauri::command]
@@ -281,7 +261,7 @@ fn start_track(
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_some_and(|s| s.id == id);
+                .is_some_and(|s| s.id() == id);
             if !current {
                 return;
             }
@@ -303,49 +283,9 @@ fn start_track(
             let _ = level_app.emit(RECORDING_LEVEL, Level { track, rms });
         },
         move |message| {
-            let _ = error_app.emit(RECORDING_ERROR, message);
+            let _ = error_app.emit(RECORDING_ERROR, Problem::from_message(&message));
         },
     )
-}
-
-/// Starts the microphone and, for online meetings, the system track, both aligned to one start instant.
-fn start_session(
-    app: &AppHandle,
-    lib: &Library,
-    meta: &Meta,
-    live: Option<&(String, PathBuf)>,
-) -> anyhow::Result<Session> {
-    let t0 = Instant::now();
-    let system_path = lib.system_audio_path(meta);
-    let system_sound = system_path
-        .as_ref()
-        .map(|_| Arc::new(AtomicBool::new(false)));
-    let mic = start_track(
-        app,
-        Track::Mic,
-        &lib.audio_path(meta),
-        t0,
-        live,
-        system_sound.clone(),
-        &meta.id,
-    )?;
-    let system = match system_path {
-        Some(path) => {
-            match start_track(app, Track::System, &path, t0, live, system_sound, &meta.id) {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    let _ = mic.stop();
-                    return Err(e);
-                }
-            }
-        }
-        None => None,
-    };
-    Ok(Session {
-        id: meta.id.clone(),
-        mic,
-        system,
-    })
 }
 
 #[tauri::command]
@@ -354,30 +294,32 @@ pub fn start_recording(
     state: State<AppState>,
     title: String,
     mode: Mode,
-) -> Res<RecordingStarted> {
+) -> Result<RecordingStarted, Problem> {
+    let problem = |e: anyhow::Error| Problem::from_message(&err(e));
     let mut recording = state.recording.lock().unwrap();
     if recording.is_some() {
-        return Err("A recording is already running.".into());
+        return Err(problem(anyhow::anyhow!("A recording is already running.")));
     }
-    let lib = &state.library;
     let confirmed_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|e| err(e.into()))?
+        .map_err(|e| problem(e.into()))?
         .as_secs();
-    let meta = lib
-        .create_recording(&title, mode == Mode::Online, confirmed_at)
-        .map_err(err)?;
     let live = live_config(&state);
-    let session = match start_session(&app, lib, &meta, live.as_ref()) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = lib.delete(&meta.id);
-            return Err(err(e));
-        }
+    let open = |id: &str, track, path: &Path, t0, system_sound| {
+        let recorder = start_track(&app, track, path, t0, live.as_ref(), system_sound, id)?;
+        Ok(Box::new(recorder) as Box<dyn Capture>)
     };
+    let (session, meta) = Session::start(
+        &state.library,
+        &title,
+        mode == Mode::Online,
+        confirmed_at,
+        &open,
+    )
+    .map_err(problem)?;
     let result = RecordingStarted {
-        device: session.mic.device.clone(),
-        system_device: session.system.as_ref().map(|r| r.device.clone()),
+        device: session.device().to_string(),
+        system_device: session.system_device().map(str::to_string),
         live: live.is_some(),
         meta: meta.clone().into(),
     };
@@ -387,14 +329,8 @@ pub fn start_recording(
     Ok(result)
 }
 
-/// True when the mic caught not one non-zero sample (a blocked microphone records only zeros)
-/// and no system audio was kept either.
-fn nothing_recorded(mic: &Path, system_heard: bool) -> bool {
-    !system_heard && !recorder::has_sound(mic)
-}
-
-/// Stops the recording, saves it and queues the final pass. A recording that holds nothing
-/// (see `nothing_recorded`) is deleted instead, and `None` is returned.
+/// Stops the recording, saves it and queues the final pass. `None` when there was no
+/// recording, or it held nothing and was deleted.
 pub fn stop(
     app: &AppHandle,
     state: &AppState,
@@ -404,54 +340,22 @@ pub fn stop(
         return Ok(None);
     };
     set_title(app, TITLE);
-    let id = session.id.clone();
-    let mic_path = session.mic.path().to_path_buf();
-    let had_system = session.system.is_some();
-    let (mic, system_kept) = session.stop();
-    if mic.is_ok() && nothing_recorded(&mic_path, had_system && system_kept) {
-        state.library.delete(&id)?;
-        return Ok(None);
+    let stopped = session.stop(&state.library, |id| state.jobs.enqueue(id, num_speakers))?;
+    if let Some(meta) = &stopped.meta {
+        emit_updated(app, meta);
     }
-    let meta = match mic {
-        Ok(duration_s) => {
-            let queued = state
-                .library
-                .recording_ended(&id, system_kept, RecordingEnd::Saved { duration_s })
-                .and_then(|_| state.jobs.enqueue(&id, num_speakers));
-            match queued {
-                Ok(meta) => meta,
-                Err(e) => {
-                    // Best-effort: don't leave the meeting stuck showing REC.
-                    let recovered = RecordingEnd::Recovered { duration_s };
-                    if let Ok(m) = state.library.recording_ended(&id, system_kept, recovered) {
-                        emit_updated(app, &m);
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        Err(e) => {
-            let failed = RecordingEnd::Failed(format!("The recording could not be saved: {e:#}"));
-            state.library.recording_ended(&id, system_kept, failed)?
-        }
-    };
-    emit_updated(app, &meta);
-    Ok(Some(meta))
+    match stopped.queue_error {
+        Some(e) => Err(e),
+        None => Ok(stopped.meta),
+    }
 }
 
-/// On quit: saves a running recording as `recovered` (the job queue dies with the process,
-/// so nothing is queued). If saving fails, startup crash recovery repairs the file instead.
+/// On quit: saves a running recording without queueing a final pass.
 pub fn save_on_exit(state: &AppState) -> anyhow::Result<()> {
-    let Some(session) = state.recording.lock().unwrap().take() else {
-        return Ok(());
-    };
-    let id = session.id.clone();
-    let (mic, system_kept) = session.stop();
-    let duration_s = mic?;
-    state
-        .library
-        .recording_ended(&id, system_kept, RecordingEnd::Recovered { duration_s })?;
-    Ok(())
+    match state.recording.lock().unwrap().take() {
+        Some(session) => session.save_on_exit(&state.library),
+        None => Ok(()),
+    }
 }
 
 /// `async` so joining the writers and scanning a silent track run off the main thread.
@@ -775,32 +679,6 @@ mod tests {
         let got = strips(&lib).unwrap();
         assert_eq!(got.keys().collect::<Vec<_>>(), vec![&ready.id]);
         assert_eq!(got[&ready.id].len(), STRIP_BUCKETS);
-    }
-
-    fn write_wav(path: &Path, samples: &[i16]) {
-        let spec = hound::WavSpec {
-            channels: 1,
-            sample_rate: 16_000,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        let mut w = hound::WavWriter::create(path, spec).unwrap();
-        for &s in samples {
-            w.write_sample(s).unwrap();
-        }
-        w.finalize().unwrap();
-    }
-
-    #[test]
-    fn a_recording_of_only_zeros_holds_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let zeros = dir.path().join("zeros.wav");
-        let speech = dir.path().join("speech.wav");
-        write_wav(&zeros, &[0; 3_200]);
-        write_wav(&speech, &[0, 120, -80, 0]);
-        assert!(nothing_recorded(&zeros, false));
-        assert!(!nothing_recorded(&zeros, true));
-        assert!(!nothing_recorded(&speech, false));
     }
 
     use annotator_core::notes::{LlmEngine, NotesLang};
