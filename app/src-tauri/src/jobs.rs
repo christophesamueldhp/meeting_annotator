@@ -14,7 +14,7 @@ use annotator_core::vad::VoiceDetector;
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 
-use crate::library::{Library, Meta, PLAYBACK, Status};
+use crate::library::{Library, Meta, PLAYBACK, PassEnd};
 
 pub struct LoadedEngines {
     pub asr: Box<dyn AsrEngine>,
@@ -85,18 +85,7 @@ impl Jobs {
             if shared.pending.contains(id) || is_running(&shared, id) {
                 bail!("This meeting is already being transcribed.");
             }
-            // Checked inside the update, so a deletion can't slip in between.
-            let meta = self.library.update(id, |m| {
-                if m.audio_deleted_at.is_some() {
-                    return;
-                }
-                m.status = Status::Queued;
-                m.error = None;
-                m.num_speakers = num_speakers;
-            })?;
-            if meta.audio_deleted_at.is_some() {
-                bail!("The audio of this meeting was deleted, so it can't be transcribed again.");
-            }
+            let meta = self.library.queue_final_pass(id, num_speakers)?;
             shared.pending.insert(id.to_string());
             if let Err(e) = self.tx.send(id.to_string()) {
                 shared.pending.remove(id);
@@ -121,16 +110,7 @@ impl Jobs {
             if !shared.pending.remove(id) {
                 return Ok(());
             }
-            let has_transcript = self.library.has_transcript(id);
-            self.library.update(id, |m| {
-                if has_transcript {
-                    m.status = Status::Ready;
-                    m.error =
-                        Some("Transcription cancelled; showing the previous transcript.".into());
-                } else {
-                    m.status = Status::Cancelled;
-                }
-            })?
+            self.library.final_pass_ended(id, PassEnd::Cancelled)?
         };
         (self.notify)(JobEvent::Updated { meta });
         Ok(())
@@ -190,34 +170,14 @@ impl Worker {
         // Held across the write so `is_busy` never reports idle before the final status lands.
         let updated = {
             let mut shared = self.shared.lock().unwrap();
-            // A re-run's cancel/failure must not hide a transcript from an earlier successful run.
-            let has_transcript = self.library.has_transcript(id);
-            if result.is_ok()
-                && let Err(e) = self.library.mark_notes_outdated(id)
-            {
-                eprintln!("meeting {id}: failed to mark notes outdated: {e:#}");
-            }
-            let updated = self.library.update(id, |m| match &result {
-                Ok(duration) => {
-                    m.status = Status::Ready;
-                    m.duration_s = *duration;
-                    m.error = None;
-                    m.speaker_names.clear();
-                }
-                Err(e) if has_transcript => {
-                    m.status = Status::Ready;
-                    m.error = Some(if token.is_cancelled() {
-                        "Transcription cancelled; showing the previous transcript.".into()
-                    } else {
-                        format!("{e:#}")
-                    });
-                }
-                Err(_) if token.is_cancelled() => m.status = Status::Cancelled,
-                Err(e) => {
-                    m.status = Status::Failed;
-                    m.error = Some(format!("{e:#}"));
-                }
-            });
+            let end = match &result {
+                Ok(duration_s) => PassEnd::Done {
+                    duration_s: *duration_s,
+                },
+                Err(_) if token.is_cancelled() => PassEnd::Cancelled,
+                Err(e) => PassEnd::Failed(format!("{e:#}")),
+            };
+            let updated = self.library.final_pass_ended(id, end);
             shared.running = None;
             updated
         };
@@ -228,9 +188,7 @@ impl Worker {
     }
 
     fn transcribe(&mut self, id: &str, token: &CancelToken) -> Result<f64> {
-        let meta = self
-            .library
-            .update(id, |m| m.status = Status::Transcribing)?;
+        let meta = self.library.final_pass_started(id)?;
         (self.notify)(JobEvent::Updated { meta: meta.clone() });
         let progress = |stage: &str, done: usize, total: usize| {
             (self.notify)(JobEvent::Progress {
@@ -290,7 +248,7 @@ mod tests {
     use annotator_core::diarize::Turn;
     use annotator_core::vad::Speech;
 
-    use crate::library::Source;
+    use crate::library::{Source, Status};
 
     struct FakeVad;
     impl VoiceDetector for FakeVad {
@@ -907,18 +865,14 @@ mod tests {
     #[test]
     fn online_meeting_labels_the_owner_track() {
         let s = setup(None, false, false);
-        let m = meeting(&s.lib);
-        let m = s
-            .lib
-            .update(&m.id, |m| {
-                m.system_audio_file = Some(crate::library::SYSTEM_AUDIO.into())
-            })
+        let m = s.lib.create_recording("T", true, 0).unwrap();
+        for path in [s.lib.audio_path(&m), s.lib.system_audio_path(&m).unwrap()] {
+            std::fs::write(
+                path,
+                annotator_core::audio::wav_bytes_16k(&vec![0.1f32; 16_000 * 2]),
+            )
             .unwrap();
-        std::fs::write(
-            s.lib.system_audio_path(&m).unwrap(),
-            annotator_core::audio::wav_bytes_16k(&vec![0.1f32; 16_000 * 2]),
-        )
-        .unwrap();
+        }
         s.jobs.enqueue(&m.id, None).unwrap();
         wait_for(&s.lib, &m.id, Status::Ready);
         let t = s.lib.load_transcript(&m.id).unwrap().unwrap();

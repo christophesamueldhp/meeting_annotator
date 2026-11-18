@@ -12,7 +12,6 @@ export interface Meta {
   source: "recorded" | "imported";
   original_name: string | null;
   audio_file: string;
-  system_audio_file: string | null;
   status: Status;
   error: string | null;
   num_speakers: number | null;
@@ -21,6 +20,10 @@ export interface Meta {
   audio_deleted_at: number | null;
   /** Unix seconds; when the user confirmed the participants were told about the recording. */
   consent_confirmed_at: number | null;
+  /** Recorded with a system-audio track for the remote participants. */
+  online: boolean;
+  /** False once the audio was deleted: a final pass needs it. */
+  can_transcribe: boolean;
 }
 
 export interface Segment {

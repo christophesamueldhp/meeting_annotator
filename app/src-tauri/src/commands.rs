@@ -18,7 +18,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::export::{self, Format};
 use crate::jobs::Jobs;
-use crate::library::{self, Library, Meta, Source, Speaker, Status, StoredNotes};
+use crate::library::{
+    self, Library, MeetingView, Meta, RecordingEnd, Source, Speaker, Status, StoredNotes,
+};
 use crate::live::{self, LiveMsg};
 use crate::recorder::{self, Recorder, Track};
 use crate::settings::{Retention, Settings};
@@ -91,7 +93,7 @@ fn err(e: anyhow::Error) -> String {
 
 #[derive(Serialize)]
 pub struct MeetingDetail {
-    meta: Meta,
+    meta: MeetingView,
     transcript: Option<Transcript>,
     /// Why `transcript.json` could not be read; the meeting stays openable so it can be deleted or
     /// transcribed again.
@@ -105,7 +107,7 @@ pub struct MeetingDetail {
 
 #[derive(Serialize)]
 pub struct RecordingStarted {
-    meta: Meta,
+    meta: MeetingView,
     device: String,
     system_device: Option<String>,
     live: bool,
@@ -128,7 +130,7 @@ fn detail(
     let audio_path = lib.playback_path(&meta).to_string_lossy().into_owned();
     let notes = readable_notes(lib, id);
     Ok(MeetingDetail {
-        meta,
+        meta: meta.into(),
         transcript,
         transcript_error,
         speakers,
@@ -182,6 +184,10 @@ fn set_title(app: &AppHandle, title: &str) {
     }
 }
 
+fn emit_updated(app: &AppHandle, meta: &Meta) {
+    let _ = app.emit(MEETING_UPDATED, MeetingView::from(meta.clone()));
+}
+
 fn is_recording(state: &AppState, id: &str) -> bool {
     state
         .recording
@@ -221,8 +227,9 @@ pub fn download_models(app: AppHandle, state: State<AppState>) {
 }
 
 #[tauri::command]
-pub fn list_meetings(state: State<AppState>) -> Res<Vec<Meta>> {
-    state.library.list().map_err(err)
+pub fn list_meetings(state: State<AppState>) -> Res<Vec<MeetingView>> {
+    let meetings = state.library.list().map_err(err)?;
+    Ok(meetings.into_iter().map(Into::into).collect())
 }
 
 #[tauri::command]
@@ -365,11 +372,11 @@ pub fn start_recording(
         device: session.mic.device.clone(),
         system_device: session.system.as_ref().map(|r| r.device.clone()),
         live: live.is_some(),
-        meta: meta.clone(),
+        meta: meta.clone().into(),
     };
     *recording = Some(session);
     set_title(&app, RECORDING_TITLE);
-    let _ = app.emit(MEETING_UPDATED, &meta);
+    emit_updated(&app, &meta);
     Ok(result)
 }
 
@@ -399,42 +406,29 @@ pub fn stop(
         return Ok(None);
     }
     let meta = match mic {
-        Ok(duration) => {
-            let result = state
+        Ok(duration_s) => {
+            let queued = state
                 .library
-                .update(&id, |m| {
-                    m.duration_s = duration;
-                    if !system_kept {
-                        m.system_audio_file = None;
-                    }
-                })
+                .recording_ended(&id, system_kept, RecordingEnd::Saved { duration_s })
                 .and_then(|_| state.jobs.enqueue(&id, num_speakers));
-            match result {
+            match queued {
                 Ok(meta) => meta,
                 Err(e) => {
                     // Best-effort: don't leave the meeting stuck showing REC.
-                    if let Ok(m) = state.library.update(&id, |m| {
-                        m.status = Status::Recovered;
-                        m.duration_s = duration;
-                        if !system_kept {
-                            m.system_audio_file = None;
-                        }
-                    }) {
-                        let _ = app.emit(MEETING_UPDATED, &m);
+                    let recovered = RecordingEnd::Recovered { duration_s };
+                    if let Ok(m) = state.library.recording_ended(&id, system_kept, recovered) {
+                        emit_updated(app, &m);
                     }
                     return Err(e);
                 }
             }
         }
-        Err(e) => state.library.update(&id, |m| {
-            m.status = Status::Failed;
-            m.error = Some(format!("The recording could not be saved: {e:#}"));
-            if !system_kept {
-                m.system_audio_file = None;
-            }
-        })?,
+        Err(e) => {
+            let failed = RecordingEnd::Failed(format!("The recording could not be saved: {e:#}"));
+            state.library.recording_ended(&id, system_kept, failed)?
+        }
     };
-    let _ = app.emit(MEETING_UPDATED, &meta);
+    emit_updated(app, &meta);
     Ok(Some(meta))
 }
 
@@ -446,14 +440,10 @@ pub fn save_on_exit(state: &AppState) -> anyhow::Result<()> {
     };
     let id = session.id.clone();
     let (mic, system_kept) = session.stop();
-    let duration = mic?;
-    state.library.update(&id, |m| {
-        m.status = Status::Recovered;
-        m.duration_s = duration;
-        if !system_kept {
-            m.system_audio_file = None;
-        }
-    })?;
+    let duration_s = mic?;
+    state
+        .library
+        .recording_ended(&id, system_kept, RecordingEnd::Recovered { duration_s })?;
     Ok(())
 }
 
@@ -463,12 +453,13 @@ pub fn stop_recording(
     app: AppHandle,
     state: State<'_, AppState>,
     num_speakers: Option<usize>,
-) -> Res<Option<Meta>> {
-    stop(&app, &state, num_speakers).map_err(err)
+) -> Res<Option<MeetingView>> {
+    let meta = stop(&app, &state, num_speakers).map_err(err)?;
+    Ok(meta.map(Into::into))
 }
 
 #[tauri::command(async)]
-pub fn import_audio(state: State<'_, AppState>, path: String) -> Res<Meta> {
+pub fn import_audio(state: State<'_, AppState>, path: String) -> Res<MeetingView> {
     let src = Path::new(&path);
     let ext = src
         .extension()
@@ -487,15 +478,21 @@ pub fn import_audio(state: State<'_, AppState>, path: String) -> Res<Meta> {
         let _ = lib.delete(&meta.id);
         return Err(format!("Could not copy {path}: {e}"));
     }
-    state.jobs.enqueue(&meta.id, None).map_err(err)
+    let queued = state.jobs.enqueue(&meta.id, None).map_err(err)?;
+    Ok(queued.into())
 }
 
 #[tauri::command]
-pub fn transcribe(state: State<AppState>, id: String, num_speakers: Option<usize>) -> Res<Meta> {
+pub fn transcribe(
+    state: State<AppState>,
+    id: String,
+    num_speakers: Option<usize>,
+) -> Res<MeetingView> {
     if is_recording(&state, &id) {
         return Err("Stop the recording first.".into());
     }
-    state.jobs.enqueue(&id, num_speakers).map_err(err)
+    let queued = state.jobs.enqueue(&id, num_speakers).map_err(err)?;
+    Ok(queued.into())
 }
 
 #[tauri::command]
@@ -504,12 +501,13 @@ pub fn cancel_job(state: State<AppState>, id: String) -> Res<()> {
 }
 
 #[tauri::command]
-pub fn rename_meeting(state: State<AppState>, id: String, title: String) -> Res<Meta> {
-    let title = title.trim().to_string();
+pub fn rename_meeting(state: State<AppState>, id: String, title: String) -> Res<MeetingView> {
+    let title = title.trim();
     if title.is_empty() {
         return Err("The title can't be empty.".into());
     }
-    state.library.update(&id, |m| m.title = title).map_err(err)
+    let renamed = state.library.rename(&id, title).map_err(err)?;
+    Ok(renamed.into())
 }
 
 #[tauri::command]
@@ -569,14 +567,9 @@ pub fn delete_meeting(state: State<AppState>, id: String) -> Res<()> {
 }
 
 #[tauri::command]
-pub fn delete_audio(state: State<AppState>, id: String) -> Res<Meta> {
-    if is_recording(&state, &id) {
-        return Err("Stop the recording first.".into());
-    }
-    if state.jobs.is_busy(&id) {
-        return Err("Cancel the transcription first.".into());
-    }
-    state.library.delete_audio(&id).map_err(err)
+pub fn delete_audio(state: State<AppState>, id: String) -> Res<MeetingView> {
+    let meta = state.library.delete_audio(&id).map_err(err)?;
+    Ok(meta.into())
 }
 
 #[tauri::command]
@@ -620,7 +613,7 @@ pub fn answer_retention_notice(
         .answer_retention_notice(&Settings::default_path(), retention, unix_now())
         .map_err(err)?;
     for meta in deleted {
-        let _ = app.emit(MEETING_UPDATED, meta);
+        emit_updated(&app, &meta);
     }
     Ok(settings)
 }
@@ -991,7 +984,7 @@ mod tests {
         let meta = lib.delete_audio(&m.id).unwrap();
 
         let d = detail(&lib, &Mutex::new(HashSet::new()), &m.id).unwrap();
-        assert_eq!(d.meta, meta);
+        assert_eq!(d.meta, MeetingView::from(meta.clone()));
         assert_eq!(d.transcript, Some(t.clone()));
         assert_eq!(d.transcript_error, None);
         assert_eq!(d.notes, Some(notes.clone()));

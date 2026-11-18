@@ -29,8 +29,8 @@ export function StatusPane({ meta, transcriptError, onTranscribe, onDelete }: Pr
         {body && <p className={isError ? "error-text" : "muted"}>{body}</p>}
         {meta.audio_deleted_at !== null && <p className="muted">{S.audioDeleted(formatLongDate(meta.audio_deleted_at))}</p>}
         <div className="actions-row">
-          <SpeakersSelect value={speakers} onChange={setSpeakers} online={meta.system_audio_file !== null} />
-          <button className="btn btn-primary" onClick={() => onTranscribe(speakers)} disabled={meta.audio_deleted_at !== null}>
+          <SpeakersSelect value={speakers} onChange={setSpeakers} online={meta.online} />
+          <button className="btn btn-primary" onClick={() => onTranscribe(speakers)} disabled={!meta.can_transcribe}>
             {S.transcribe}
           </button>
           <button className="btn btn-secondary" onClick={() => setConfirmDelete(true)}>

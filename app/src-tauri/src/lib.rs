@@ -18,7 +18,7 @@ use tauri::{Emitter, Manager, RunEvent};
 
 use commands::{AppState, JOB_PROGRESS, MEETING_UPDATED};
 use jobs::{JobEvent, Jobs};
-use library::Library;
+use library::{Library, MeetingView};
 use settings::Settings;
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -73,7 +73,7 @@ pub fn run() {
                         let settings = Settings::load(&Settings::default_path());
                         let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
                         for meta in retention_library.delete_due_audio(&settings, now) {
-                            let _ = retention_app.emit(MEETING_UPDATED, meta);
+                            let _ = retention_app.emit(MEETING_UPDATED, MeetingView::from(meta));
                         }
                     }
                     thread::sleep(HOUR);
@@ -82,7 +82,9 @@ pub fn run() {
             let handle = app.handle().clone();
             let notify: jobs::Notify = Arc::new(move |event| {
                 let _ = match event {
-                    JobEvent::Updated { meta } => handle.emit(MEETING_UPDATED, meta),
+                    JobEvent::Updated { meta } => {
+                        handle.emit(MEETING_UPDATED, MeetingView::from(meta))
+                    }
                     progress @ JobEvent::Progress { .. } => handle.emit(JOB_PROGRESS, progress),
                 };
             });

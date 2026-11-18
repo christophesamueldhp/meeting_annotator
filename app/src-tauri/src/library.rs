@@ -69,6 +69,71 @@ pub struct Meta {
     pub consent_confirmed_at: Option<u64>,
 }
 
+impl Meta {
+    /// Recorded with a system-audio track for the remote participants.
+    pub fn online(&self) -> bool {
+        self.system_audio_file.is_some()
+    }
+
+    /// A final pass needs the audio.
+    pub fn can_transcribe(&self) -> bool {
+        self.audio_deleted_at.is_none()
+    }
+}
+
+/// A meeting as the frontend receives it: the stored metadata plus answers derived from it,
+/// which are not written to `meta.json`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MeetingView {
+    #[serde(flatten)]
+    meta: Meta,
+    online: bool,
+    can_transcribe: bool,
+}
+
+impl From<Meta> for MeetingView {
+    fn from(meta: Meta) -> Self {
+        Self {
+            online: meta.online(),
+            can_transcribe: meta.can_transcribe(),
+            meta,
+        }
+    }
+}
+
+/// How a recording ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordingEnd {
+    /// Saved, and the final pass is queued next; the status stays until then.
+    Saved {
+        duration_s: f64,
+    },
+    /// Saved without a final pass: on quit, after a crash, or when queueing failed.
+    Recovered {
+        duration_s: f64,
+    },
+    Failed(String),
+}
+
+/// How a final pass ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PassEnd {
+    Done {
+        duration_s: f64,
+    },
+    Cancelled,
+    Failed(String),
+    /// The app quit or crashed while the pass was queued or running.
+    Interrupted,
+}
+
+fn audio_in_use(status: Status) -> bool {
+    matches!(
+        status,
+        Status::Recording | Status::Queued | Status::Transcribing
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Speaker {
     pub label: String,
@@ -257,10 +322,87 @@ impl Library {
         )
     }
 
-    pub fn update(&self, id: &str, f: impl FnOnce(&mut Meta)) -> Result<Meta> {
+    fn update(&self, id: &str, f: impl FnOnce(&mut Meta)) -> Result<Meta> {
         let _guard = self.lock.lock().unwrap();
         let mut meta = self.load(id)?;
         f(&mut meta);
+        self.save_locked(&meta)?;
+        Ok(meta)
+    }
+
+    pub fn rename(&self, id: &str, title: &str) -> Result<Meta> {
+        self.update(id, |m| m.title = title.to_string())
+    }
+
+    /// Records how a recording ended. A system track that was not kept (silent, empty or
+    /// broken) is dropped, which loses only the remote side.
+    pub fn recording_ended(&self, id: &str, system_kept: bool, end: RecordingEnd) -> Result<Meta> {
+        self.update(id, |m| {
+            if !system_kept {
+                m.system_audio_file = None;
+            }
+            match end {
+                RecordingEnd::Saved { duration_s } => m.duration_s = duration_s,
+                RecordingEnd::Recovered { duration_s } => {
+                    m.status = Status::Recovered;
+                    m.duration_s = duration_s;
+                }
+                RecordingEnd::Failed(error) => {
+                    m.status = Status::Failed;
+                    m.error = Some(error);
+                }
+            }
+        })
+    }
+
+    /// Marks the meeting queued for a final pass; refused once its audio was deleted.
+    pub fn queue_final_pass(&self, id: &str, num_speakers: Option<usize>) -> Result<Meta> {
+        let _guard = self.lock.lock().unwrap();
+        let mut meta = self.load(id)?;
+        if !meta.can_transcribe() {
+            bail!("The audio of this meeting was deleted, so it can't be transcribed again.");
+        }
+        meta.status = Status::Queued;
+        meta.error = None;
+        meta.num_speakers = num_speakers;
+        self.save_locked(&meta)?;
+        Ok(meta)
+    }
+
+    pub fn final_pass_started(&self, id: &str) -> Result<Meta> {
+        self.update(id, |m| m.status = Status::Transcribing)
+    }
+
+    /// Records how a final pass ended. A pass that did not finish must not hide a transcript
+    /// from an earlier run: the meeting stays `ready` and the error says what happened.
+    pub fn final_pass_ended(&self, id: &str, end: PassEnd) -> Result<Meta> {
+        let _guard = self.lock.lock().unwrap();
+        let mut meta = self.load(id)?;
+        let has_transcript = self.has_transcript(id);
+        let (status, error) = match end {
+            PassEnd::Done { duration_s } => {
+                if let Err(e) = self.mark_notes_outdated_locked(id) {
+                    eprintln!("meeting {id}: failed to mark notes outdated: {e:#}");
+                }
+                meta.duration_s = duration_s;
+                meta.speaker_names.clear();
+                (Status::Ready, None)
+            }
+            PassEnd::Cancelled if has_transcript => (
+                Status::Ready,
+                Some("Transcription cancelled; showing the previous transcript.".into()),
+            ),
+            PassEnd::Cancelled => (Status::Cancelled, meta.error.take()),
+            PassEnd::Failed(error) if has_transcript => (Status::Ready, Some(error)),
+            PassEnd::Failed(error) => (Status::Failed, Some(error)),
+            PassEnd::Interrupted if has_transcript => (
+                Status::Ready,
+                Some("Interrupted; showing the previous transcript.".into()),
+            ),
+            PassEnd::Interrupted => (Status::Failed, Some("Interrupted".into())),
+        };
+        meta.status = status;
+        meta.error = error;
         self.save_locked(&meta)?;
         Ok(meta)
     }
@@ -323,8 +465,7 @@ impl Library {
     }
 
     /// Flags existing notes as written from an earlier transcript; no notes is not an error.
-    pub fn mark_notes_outdated(&self, id: &str) -> Result<()> {
-        let _guard = self.lock.lock().unwrap();
+    fn mark_notes_outdated_locked(&self, id: &str) -> Result<()> {
         let Some(mut stored) = self.load_notes(id)? else {
             return Ok(());
         };
@@ -346,11 +487,11 @@ impl Library {
         if meta.audio_deleted_at.is_some() {
             return Ok(meta);
         }
-        if matches!(
-            meta.status,
-            Status::Recording | Status::Queued | Status::Transcribing
-        ) {
-            bail!("The audio is still in use by a recording or transcription.");
+        if meta.status == Status::Recording {
+            bail!("Stop the recording first.");
+        }
+        if audio_in_use(meta.status) {
+            bail!("Cancel the transcription first.");
         }
         let dir = self.dir(id)?;
         // By name, not through `system_audio_file`: a dropped system track can still be on disk.
@@ -374,10 +515,7 @@ impl Library {
         let mut due = self.list().unwrap_or_default();
         due.retain(|m| {
             m.audio_deleted_at.is_none()
-                && !matches!(
-                    m.status,
-                    Status::Recording | Status::Queued | Status::Transcribing
-                )
+                && !audio_in_use(m.status)
                 && now >= m.created_at + days * SECONDS_PER_DAY
                 && matches!(self.load_transcript(&m.id), Ok(Some(_)))
         });
@@ -452,37 +590,19 @@ impl Library {
             let result = match meta.status {
                 Status::Recording => {
                     let repaired = repair_wav(&self.audio_path(&meta));
-                    let system_ok = self
+                    let system_kept = self
                         .system_audio_path(&meta)
-                        .map(|p| repair_wav(&p).is_ok_and(|d| d > 0.0) && has_sound(&p));
-                    self.update(&meta.id, |m| {
-                        // A broken or empty system track loses only the remote side; keep the microphone.
-                        if system_ok == Some(false) {
-                            m.system_audio_file = None;
+                        .is_none_or(|p| repair_wav(&p).is_ok_and(|d| d > 0.0) && has_sound(&p));
+                    let end = match repaired {
+                        Ok(duration_s) => RecordingEnd::Recovered { duration_s },
+                        Err(e) => {
+                            RecordingEnd::Failed(format!("Recording could not be recovered: {e}"))
                         }
-                        match repaired {
-                            Ok(duration) => {
-                                m.status = Status::Recovered;
-                                m.duration_s = duration;
-                            }
-                            Err(e) => {
-                                m.status = Status::Failed;
-                                m.error = Some(format!("Recording could not be recovered: {e}"));
-                            }
-                        }
-                    })
+                    };
+                    self.recording_ended(&meta.id, system_kept, end)
                 }
                 Status::Queued | Status::Transcribing => {
-                    let has_transcript = self.has_transcript(&meta.id);
-                    self.update(&meta.id, |m| {
-                        if has_transcript {
-                            m.status = Status::Ready;
-                            m.error = Some("Interrupted; showing the previous transcript.".into());
-                        } else {
-                            m.status = Status::Failed;
-                            m.error = Some("Interrupted".into());
-                        }
-                    })
+                    self.final_pass_ended(&meta.id, PassEnd::Interrupted)
                 }
                 _ => continue,
             };
@@ -993,7 +1113,8 @@ pub(crate) mod tests {
         let m = lib
             .create("T", Source::Recorded, "wav", None, Status::Ready)
             .unwrap();
-        lib.mark_notes_outdated(&m.id).unwrap();
+        lib.final_pass_ended(&m.id, PassEnd::Done { duration_s: 1.0 })
+            .unwrap();
         assert_eq!(lib.load_notes(&m.id).unwrap(), None);
 
         let stored = StoredNotes {
@@ -1004,7 +1125,8 @@ pub(crate) mod tests {
             outdated: false,
         };
         lib.save_notes(&m.id, &stored).unwrap();
-        lib.mark_notes_outdated(&m.id).unwrap();
+        lib.final_pass_ended(&m.id, PassEnd::Done { duration_s: 1.0 })
+            .unwrap();
         let loaded = lib.load_notes(&m.id).unwrap().unwrap();
         assert!(loaded.outdated);
         assert_eq!(loaded.notes, stored.notes);
@@ -1481,5 +1603,214 @@ pub(crate) mod tests {
         let loaded = lib.load(&m.id).unwrap();
         assert_eq!(loaded.title, "Old");
         assert_eq!(loaded.consent_confirmed_at, None);
+    }
+
+    #[test]
+    fn a_recording_that_ended_is_saved_recovered_or_failed() {
+        let (_d, lib) = lib();
+        let new = || lib.create_recording("T", true, 0).unwrap();
+
+        let saved = new();
+        let m = lib
+            .recording_ended(&saved.id, true, RecordingEnd::Saved { duration_s: 3.5 })
+            .unwrap();
+        assert_eq!((m.status, m.duration_s), (Status::Recording, 3.5));
+        assert!(m.online());
+
+        let recovered = new();
+        let m = lib
+            .recording_ended(
+                &recovered.id,
+                true,
+                RecordingEnd::Recovered { duration_s: 2.0 },
+            )
+            .unwrap();
+        assert_eq!((m.status, m.duration_s), (Status::Recovered, 2.0));
+
+        let failed = new();
+        let m = lib
+            .recording_ended(&failed.id, true, RecordingEnd::Failed("disk full".into()))
+            .unwrap();
+        assert_eq!(
+            (m.status, m.error.as_deref()),
+            (Status::Failed, Some("disk full"))
+        );
+        assert_eq!(lib.load(&failed.id).unwrap(), m);
+    }
+
+    #[test]
+    fn a_system_track_that_was_not_kept_is_dropped_however_the_recording_ended() {
+        let (_d, lib) = lib();
+        for end in [
+            RecordingEnd::Saved { duration_s: 1.0 },
+            RecordingEnd::Recovered { duration_s: 1.0 },
+            RecordingEnd::Failed("x".into()),
+        ] {
+            let m = lib.create_recording("T", true, 0).unwrap();
+            let m = lib.recording_ended(&m.id, false, end.clone()).unwrap();
+            assert!(!m.online(), "{end:?}");
+        }
+    }
+
+    #[test]
+    fn queueing_a_final_pass_clears_the_last_error_and_sets_the_speaker_count() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Recovered)
+            .unwrap();
+        lib.final_pass_ended(&m.id, PassEnd::Failed("boom".into()))
+            .unwrap();
+        let queued = lib.queue_final_pass(&m.id, Some(3)).unwrap();
+        assert_eq!(
+            (queued.status, queued.error, queued.num_speakers),
+            (Status::Queued, None, Some(3))
+        );
+        assert_eq!(
+            lib.final_pass_started(&m.id).unwrap().status,
+            Status::Transcribing
+        );
+    }
+
+    #[test]
+    fn a_final_pass_is_not_queued_once_the_audio_was_deleted() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let deleted = lib.delete_audio(&m.id).unwrap();
+        assert!(!deleted.can_transcribe());
+        let e = lib.queue_final_pass(&m.id, Some(2)).unwrap_err();
+        assert!(e.to_string().contains("was deleted"), "{e}");
+        assert_eq!(lib.load(&m.id).unwrap(), deleted);
+    }
+
+    #[test]
+    fn a_final_pass_that_did_not_finish_keeps_an_earlier_transcript_ready() {
+        let (_d, lib) = lib();
+        let cases = [
+            (
+                PassEnd::Cancelled,
+                (Status::Cancelled, None),
+                "Transcription cancelled; showing the previous transcript.",
+            ),
+            (
+                PassEnd::Failed("boom".into()),
+                (Status::Failed, Some("boom")),
+                "boom",
+            ),
+            (
+                PassEnd::Interrupted,
+                (Status::Failed, Some("Interrupted")),
+                "Interrupted; showing the previous transcript.",
+            ),
+        ];
+        for (end, without, with) in cases {
+            let first = lib
+                .create("T", Source::Recorded, "wav", None, Status::Transcribing)
+                .unwrap();
+            let m = lib.final_pass_ended(&first.id, end.clone()).unwrap();
+            assert_eq!((m.status, m.error.as_deref()), without, "{end:?}");
+
+            let rerun = lib
+                .create("T", Source::Recorded, "wav", None, Status::Transcribing)
+                .unwrap();
+            lib.save_transcript(&rerun.id, &transcript(&["spk0"]))
+                .unwrap();
+            let m = lib.final_pass_ended(&rerun.id, end.clone()).unwrap();
+            assert_eq!(
+                (m.status, m.error.as_deref()),
+                (Status::Ready, Some(with)),
+                "{end:?}"
+            );
+            assert_eq!(lib.load(&rerun.id).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn a_finished_final_pass_is_ready_with_default_speaker_names_and_outdated_notes() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Transcribing)
+            .unwrap();
+        lib.save_transcript(&m.id, &transcript(&["spk0"])).unwrap();
+        lib.rename_speaker(&m.id, "spk0", "Budi").unwrap();
+        lib.save_notes(
+            &m.id,
+            &StoredNotes {
+                notes: sample_notes(),
+                model: "m".into(),
+                created_at: 7,
+                edited: false,
+                outdated: false,
+            },
+        )
+        .unwrap();
+
+        let done = lib
+            .final_pass_ended(&m.id, PassEnd::Done { duration_s: 9.0 })
+            .unwrap();
+        assert_eq!(
+            (done.status, done.duration_s, done.error),
+            (Status::Ready, 9.0, None)
+        );
+        assert!(done.speaker_names.is_empty());
+        assert!(lib.load_notes(&m.id).unwrap().unwrap().outdated);
+    }
+
+    #[test]
+    fn refusing_to_delete_audio_says_what_to_do_first() {
+        let (_d, lib) = lib();
+        for (status, message) in [
+            (Status::Recording, "Stop the recording first."),
+            (Status::Queued, "Cancel the transcription first."),
+            (Status::Transcribing, "Cancel the transcription first."),
+        ] {
+            let m = lib
+                .create("T", Source::Recorded, "wav", None, status)
+                .unwrap();
+            let e = lib.delete_audio(&m.id).unwrap_err();
+            assert_eq!(e.to_string(), message);
+        }
+    }
+
+    #[test]
+    fn a_meeting_sent_to_the_frontend_carries_answers_that_are_not_stored() {
+        let (_d, lib) = lib();
+        let m = lib.create_recording("T", true, 0).unwrap();
+        let sent = serde_json::to_value(MeetingView::from(m.clone())).unwrap();
+        assert_eq!(sent["id"], m.id);
+        assert_eq!(sent["online"], true);
+        assert_eq!(sent["can_transcribe"], true);
+
+        let in_person = lib.create_recording("T", false, 0).unwrap();
+        lib.recording_ended(
+            &in_person.id,
+            true,
+            RecordingEnd::Recovered { duration_s: 1.0 },
+        )
+        .unwrap();
+        let deleted = lib.delete_audio(&in_person.id).unwrap();
+        let sent = serde_json::to_value(MeetingView::from(deleted)).unwrap();
+        assert_eq!(sent["online"], false);
+        assert_eq!(sent["can_transcribe"], false);
+
+        let stored = fs::read_to_string(lib.root().join(&m.id).join(META)).unwrap();
+        assert!(!stored.contains("online") && !stored.contains("can_transcribe"));
+    }
+
+    #[test]
+    fn renaming_a_meeting_changes_only_the_title() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let renamed = lib.rename(&m.id, "Weekly").unwrap();
+        assert_eq!(
+            renamed,
+            Meta {
+                title: "Weekly".into(),
+                ..m
+            }
+        );
     }
 }
