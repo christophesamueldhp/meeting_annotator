@@ -23,6 +23,10 @@ export function formatDate(unixSeconds: number): string {
   return new Date(unixSeconds * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
 }
 
+export function formatLongDate(unixSeconds: number): string {
+  return new Date(unixSeconds * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+}
+
 export function formatTime(unixSeconds: number): string {
   const d = new Date(unixSeconds * 1000);
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`;

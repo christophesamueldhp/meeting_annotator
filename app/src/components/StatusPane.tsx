@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { Meta } from "../api";
+import { formatLongDate } from "../format";
 import { S } from "../strings";
 import { Confirm } from "./Confirm";
 import { PaneHeader } from "./PaneHeader";
@@ -26,9 +27,10 @@ export function StatusPane({ meta, transcriptError, onTranscribe, onDelete }: Pr
       <div className="status">
         <h2 className="section-title">{title}</h2>
         {body && <p className={isError ? "error-text" : "muted"}>{body}</p>}
+        {meta.audio_deleted_at !== null && <p className="muted">{S.audioDeleted(formatLongDate(meta.audio_deleted_at))}</p>}
         <div className="actions-row">
           <SpeakersSelect value={speakers} onChange={setSpeakers} online={meta.system_audio_file !== null} />
-          <button className="btn btn-primary" onClick={() => onTranscribe(speakers)}>
+          <button className="btn btn-primary" onClick={() => onTranscribe(speakers)} disabled={meta.audio_deleted_at !== null}>
             {S.transcribe}
           </button>
           <button className="btn btn-secondary" onClick={() => setConfirmDelete(true)}>

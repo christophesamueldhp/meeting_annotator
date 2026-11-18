@@ -2,7 +2,7 @@ import { memo, useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { api, events, type ExportFormat, type MeetingDetail, type Meta, type Segment, type Speaker } from "../api";
-import { formatTimestamp } from "../format";
+import { formatLongDate, formatTimestamp } from "../format";
 import { currentIndex, speakerColor } from "../lib/timeline";
 import { S } from "../strings";
 import { Confirm } from "./Confirm";
@@ -35,7 +35,7 @@ interface Props {
 
 export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete, onRenamed, onSegmentsChanged }: Props) {
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
-  const [dialog, setDialog] = useState<"retranscribe" | "delete" | null>(null);
+  const [dialog, setDialog] = useState<"retranscribe" | "deleteAudio" | "delete" | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [speakers, setSpeakers] = useState<number | null>(meta.num_speakers);
   const [current, setCurrent] = useState(0);
@@ -60,6 +60,8 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
   }
   if (!detail || !transcript) return null;
   const id = meta.id;
+  const audioDeletedNote = meta.audio_deleted_at !== null ? S.audioDeleted(formatLongDate(meta.audio_deleted_at)) : undefined;
+  const audioDeleted = audioDeletedNote !== undefined;
   const colorOf = new Map(detail.speakers.map((s, i) => [s.label, speakerColor(i)]));
   // Nothing is highlighted until playback has started.
   const playingIndex = current > 0 || playing ? currentIndex(transcript.segments, current) : -1;
@@ -115,6 +117,18 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
     }
   }
 
+  async function deleteAudio() {
+    try {
+      const updated = await api.deleteAudio(id);
+      setPlaying(false);
+      setCurrent(0);
+      onRenamed(updated);
+    } catch (e) {
+      onError(e);
+    }
+    setDialog(null);
+  }
+
   async function renameMeeting(title: string) {
     setRenaming(false);
     if (!title.trim() || title === meta.title) return;
@@ -151,7 +165,10 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
           </Menu>
           <Menu summaryClass="icon-btn" label={S.moreMenu} summary={<Icon name="more" />}>
             <button onClick={() => setRenaming(true)}>{S.renameMeeting}</button>
-            <button onClick={() => setDialog("retranscribe")}>{S.transcribeAgain}</button>
+            <button onClick={() => setDialog("retranscribe")} disabled={audioDeleted}>
+              {S.transcribeAgain}
+            </button>
+            {!audioDeleted && <button onClick={() => setDialog("deleteAudio")}>{S.deleteAudio}</button>}
             <button className="danger-item" onClick={() => setDialog("delete")}>
               {S.delete}
             </button>
@@ -161,15 +178,17 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
       {meta.error && <p className="muted">{meta.error}</p>}
       {failedClips > 0 && <p className="muted">{S.failedClips(failedClips)}</p>}
 
-      <audio
-        ref={audio}
-        src={convertFileSrc(detail.audio_path)}
-        preload="metadata"
-        onTimeUpdate={(e) => setCurrent(e.currentTarget.currentTime)}
-        onPlay={() => setPlaying(true)}
-        onPause={() => setPlaying(false)}
-        onEnded={() => setPlaying(false)}
-      />
+      {!audioDeleted && (
+        <audio
+          ref={audio}
+          src={convertFileSrc(detail.audio_path)}
+          preload="metadata"
+          onTimeUpdate={(e) => setCurrent(e.currentTarget.currentTime)}
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+          onEnded={() => setPlaying(false)}
+        />
+      )}
       <SpeakerLanes
         speakers={detail.speakers}
         segments={transcript.segments}
@@ -179,6 +198,7 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
         onToggle={toggle}
         onSeek={seek}
         onRename={(label, name) => update(api.renameSpeaker(id, label, name))}
+        unavailable={audioDeletedNote}
       />
 
       <div className="columns">
@@ -201,6 +221,7 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
                 current={i === playingIndex}
                 color={colorOf.get(seg.speaker)}
                 speakers={detail.speakers}
+                canPlay={!audioDeleted}
                 onPlay={play}
                 onMove={moveSegment}
                 onEditText={editText}
@@ -224,6 +245,16 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
           <SpeakersSelect value={speakers} onChange={setSpeakers} online={meta.system_audio_file !== null} />
         </Confirm>
       )}
+      {dialog === "deleteAudio" && (
+        <Confirm
+          title={S.confirmDeleteAudioTitle}
+          body={S.confirmDeleteAudioBody}
+          confirmLabel={S.deleteAudio}
+          danger
+          onConfirm={deleteAudio}
+          onCancel={() => setDialog(null)}
+        />
+      )}
       {dialog === "delete" && (
         <Confirm
           title={S.confirmDeleteTitle}
@@ -244,6 +275,7 @@ interface RowProps {
   current: boolean;
   color: string | undefined;
   speakers: Speaker[];
+  canPlay: boolean;
   onPlay: (start: number) => void;
   onMove: (index: number, speaker: string | null) => void;
   onEditText: (index: number, text: string) => void;
@@ -252,10 +284,15 @@ interface RowProps {
 // Callbacks are omitted from the comparison: they only use refs, state setters, the meeting id
 // (fixed per mount, as App keys the pane on it) and props whose behaviour never changes.
 const SegmentRow = memo(
-  function SegmentRow({ seg, index, current, color, speakers, onPlay, onMove, onEditText }: RowProps) {
+  function SegmentRow({ seg, index, current, color, speakers, canPlay, onPlay, onMove, onEditText }: RowProps) {
     return (
       <li className={current ? "segment current" : "segment"}>
-        <button className="timestamp" title={S.playFrom(formatTimestamp(seg.start))} onClick={() => onPlay(seg.start)}>
+        <button
+          className="timestamp"
+          title={canPlay ? S.playFrom(formatTimestamp(seg.start)) : undefined}
+          onClick={() => onPlay(seg.start)}
+          disabled={!canPlay}
+        >
           {formatTimestamp(seg.start)}
         </button>
         <div className="segment-body">
@@ -305,7 +342,7 @@ const SegmentRow = memo(
       </li>
     );
   },
-  (a, b) => a.seg === b.seg && a.index === b.index && a.current === b.current && a.color === b.color && a.speakers === b.speakers,
+  (a, b) => a.seg === b.seg && a.index === b.index && a.current === b.current && a.color === b.color && a.speakers === b.speakers && a.canPlay === b.canPlay,
 );
 
 /** Dropdown on a native <details>; picking an item, Escape or a click outside closes it. */

@@ -91,7 +91,13 @@ export const S = {
   confirmRetranscribeTitle: "Transcribe again?",
   confirmRetranscribeBody: "Your edits to this transcript will be replaced.",
   confirmDeleteTitle: "Delete this meeting?",
-  confirmDeleteBody: "The recording and its transcript will be removed from this Mac.",
+  confirmDeleteBody:
+    "The recording, its transcript and its notes will be removed from this Mac. Files you exported are not removed.",
+  deleteAudio: "Delete audio",
+  confirmDeleteAudioTitle: "Delete the audio of this meeting?",
+  confirmDeleteAudioBody:
+    "The transcript and notes stay. The meeting can no longer be played or transcribed again.",
+  audioDeleted: (date: string) => `Audio deleted on ${date}`,
   notes: "Notes",
   notesLanguage: "Notes language",
   notesLangs: { id: "Indonesian", en: "English" },

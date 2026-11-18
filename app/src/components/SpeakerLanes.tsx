@@ -17,11 +17,14 @@ interface Props {
   onToggle: () => void;
   onSeek: (t: number) => void;
   onRename: (label: string, name: string) => void;
+  /** Why there is no audio; shown in place of the position, with playback and seeking off. */
+  unavailable?: string;
 }
 
 /** Play/pause, one lane per speaker over the meeting's time line, and the playhead. */
-export function SpeakerLanes({ speakers, segments, duration, current, playing, onToggle, onSeek, onRename }: Props) {
+export function SpeakerLanes({ speakers, segments, duration, current, playing, onToggle, onSeek, onRename, unavailable }: Props) {
   const [editing, setEditing] = useState<string | null>(null);
+  const off = unavailable !== undefined;
   const total = meetingLength(segments, duration);
   const rows = useMemo(() => lanes(segments, speakers.map((s) => s.label), total), [segments, speakers, total]);
   const clamp = (t: number) => Math.min(total, Math.max(0, t));
@@ -49,13 +52,22 @@ export function SpeakerLanes({ speakers, segments, duration, current, playing, o
   return (
     <section className="player" aria-label={S.whoSpoke}>
       <div className="player-bar">
-        <button className="play-btn" aria-label={playing ? S.pause : S.play} onClick={onToggle}>
+        <button
+          className="play-btn"
+          aria-label={playing ? S.pause : S.play}
+          onClick={onToggle}
+          disabled={off}
+        >
           <Icon name={playing ? "pause" : "play"} size={14} />
         </button>
-        <span>
-          <strong>{formatTimestamp(current)}</strong>
-          <span className="muted">{S.ofTotal(formatTimestamp(total))}</span>
-        </span>
+        {unavailable !== undefined ? (
+          <span className="muted">{unavailable}</span>
+        ) : (
+          <span>
+            <strong>{formatTimestamp(current)}</strong>
+            <span className="muted">{S.ofTotal(formatTimestamp(total))}</span>
+          </span>
+        )}
       </div>
       <div className="lanes">
         <div className="lane-names">
@@ -81,14 +93,15 @@ export function SpeakerLanes({ speakers, segments, duration, current, playing, o
         <div
           className="lane-tracks"
           role="slider"
-          tabIndex={0}
+          tabIndex={off ? -1 : 0}
+          aria-disabled={off}
           aria-label={S.playbackPosition}
           aria-valuemin={0}
           aria-valuemax={Math.round(total)}
           aria-valuenow={Math.round(clamp(current))}
           aria-valuetext={S.timeOf(formatTimestamp(clamp(current)), formatTimestamp(total))}
-          onClick={seekToPointer}
-          onKeyDown={seekByKey}
+          onClick={off ? undefined : seekToPointer}
+          onKeyDown={off ? undefined : seekByKey}
         >
           {rows.map((lane) => (
             <div key={lane.label} className="lane-track">

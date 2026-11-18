@@ -570,6 +570,17 @@ pub fn delete_meeting(state: State<AppState>, id: String) -> Res<()> {
     state.library.delete(&id).map_err(err)
 }
 
+#[tauri::command]
+pub fn delete_audio(state: State<AppState>, id: String) -> Res<Meta> {
+    if is_recording(&state, &id) {
+        return Err("Stop the recording first.".into());
+    }
+    if state.jobs.is_busy(&id) {
+        return Err("Cancel the transcription first.".into());
+    }
+    state.library.delete_audio(&id).map_err(err)
+}
+
 #[tauri::command(async)]
 pub fn export_meeting(
     state: State<'_, AppState>,
@@ -920,5 +931,35 @@ mod tests {
             .create("T", Source::Recorded, "wav", None, Status::Ready)
             .unwrap();
         assert!(make_notes(&lib, &m.id, NotesLang::Id, &EchoLlm, "m").is_err());
+    }
+
+    #[test]
+    fn a_meeting_without_audio_still_opens_and_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("meetings"));
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        fs::write(lib.audio_path(&m), "pcm").unwrap();
+        let t = crate::library::tests::transcript(&["spk0", "spk1"]);
+        lib.save_transcript(&m.id, &t).unwrap();
+        let notes = make_notes(&lib, &m.id, NotesLang::En, &EchoLlm, "some/model").unwrap();
+        let meta = lib.delete_audio(&m.id).unwrap();
+
+        let d = detail(&lib, &Mutex::new(HashSet::new()), &m.id).unwrap();
+        assert_eq!(d.meta, meta);
+        assert_eq!(d.transcript, Some(t.clone()));
+        assert_eq!(d.transcript_error, None);
+        assert_eq!(d.notes, Some(notes.clone()));
+
+        for (format, name) in [
+            (Format::Markdown, "out.md"),
+            (Format::Json, "out.json"),
+            (Format::Docx, "out.docx"),
+        ] {
+            let path = dir.path().join(name);
+            export::export(&meta, &t, Some(&notes.notes), format, &path).unwrap();
+            assert!(fs::metadata(&path).unwrap().len() > 0, "{name}");
+        }
     }
 }

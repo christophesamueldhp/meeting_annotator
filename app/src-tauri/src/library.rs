@@ -58,6 +58,9 @@ pub struct Meta {
     pub error: Option<String>,
     pub num_speakers: Option<usize>,
     pub speaker_names: BTreeMap<String, String>,
+    /// When the audio files were removed (unix seconds); the transcript and notes stay.
+    #[serde(default)]
+    pub audio_deleted_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -167,6 +170,7 @@ impl Library {
             error: None,
             num_speakers: None,
             speaker_names: BTreeMap::new(),
+            audio_deleted_at: None,
         };
         self.save(&meta)?;
         Ok(meta)
@@ -291,6 +295,32 @@ impl Library {
         let _guard = self.lock.lock().unwrap();
         fs::remove_dir_all(self.dir(id)?)?;
         Ok(())
+    }
+
+    /// Removes the audio files and records when; the transcript, notes and metadata stay.
+    pub fn delete_audio(&self, id: &str) -> Result<Meta> {
+        let _guard = self.lock.lock().unwrap();
+        let mut meta = self.load(id)?;
+        if meta.audio_deleted_at.is_some() {
+            return Ok(meta);
+        }
+        if matches!(
+            meta.status,
+            Status::Recording | Status::Queued | Status::Transcribing
+        ) {
+            bail!("The audio is still in use by a recording or transcription.");
+        }
+        let dir = self.dir(id)?;
+        // By name, not through `system_audio_file`: a dropped system track can still be on disk.
+        for name in [meta.audio_file.as_str(), SYSTEM_AUDIO, PLAYBACK] {
+            match fs::remove_file(dir.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        meta.audio_deleted_at = Some(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
+        self.save_locked(&meta)?;
+        Ok(meta)
     }
 
     /// An empty name removes the custom name, so the default label shows again.
@@ -1040,5 +1070,112 @@ pub(crate) mod tests {
         assert_eq!(silent.status, Status::Recovered);
         assert_eq!(silent.system_audio_file, None);
         assert_eq!(repaired.into_inner().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn deleting_audio_keeps_the_transcript_notes_and_metadata() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let m = lib
+            .update(&m.id, |m| m.system_audio_file = Some(SYSTEM_AUDIO.into()))
+            .unwrap();
+        let folder = lib.root().join(&m.id);
+        for name in ["audio.wav", "system.wav", "playback.wav"] {
+            fs::write(folder.join(name), "pcm").unwrap();
+        }
+        let t = transcript(&["spk0"]);
+        lib.save_transcript(&m.id, &t).unwrap();
+        let notes = StoredNotes {
+            notes: sample_notes(),
+            model: "m".into(),
+            created_at: 7,
+            edited: false,
+            outdated: false,
+        };
+        lib.save_notes(&m.id, &notes).unwrap();
+
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let after = lib.delete_audio(&m.id).unwrap();
+
+        for name in ["audio.wav", "system.wav", "playback.wav"] {
+            assert!(!folder.join(name).exists(), "{name}");
+        }
+        assert!(after.audio_deleted_at.is_some_and(|at| at >= before));
+        assert_eq!(lib.load(&m.id).unwrap(), after);
+        assert_eq!(
+            Meta {
+                audio_deleted_at: None,
+                ..after
+            },
+            m
+        );
+        assert_eq!(lib.load_transcript(&m.id).unwrap(), Some(t));
+        assert_eq!(lib.load_notes(&m.id).unwrap(), Some(notes));
+    }
+
+    #[test]
+    fn deleting_audio_covers_imports_and_a_dropped_system_track() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Imported, "m4a", None, Status::Ready)
+            .unwrap();
+        let folder = lib.root().join(&m.id);
+        // `system_audio_file` is unset, as after a recovery that gave up on the system track.
+        for name in ["audio.m4a", "system.wav"] {
+            fs::write(folder.join(name), "pcm").unwrap();
+        }
+        lib.delete_audio(&m.id).unwrap();
+        for name in ["audio.m4a", "system.wav"] {
+            assert!(!folder.join(name).exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn audio_is_not_deleted_while_recording_or_transcribing() {
+        let (_d, lib) = lib();
+        for status in [Status::Recording, Status::Queued, Status::Transcribing] {
+            let m = lib
+                .create("T", Source::Recorded, "wav", None, status)
+                .unwrap();
+            fs::write(lib.audio_path(&m), "pcm").unwrap();
+            assert!(lib.delete_audio(&m.id).is_err(), "{status:?}");
+            assert!(lib.audio_path(&m).exists(), "{status:?}");
+            assert_eq!(lib.load(&m.id).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn deleting_audio_twice_keeps_the_first_date() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        lib.delete_audio(&m.id).unwrap();
+        let first = lib.update(&m.id, |m| m.audio_deleted_at = Some(5)).unwrap();
+        assert_eq!(lib.delete_audio(&m.id).unwrap(), first);
+    }
+
+    #[test]
+    fn metadata_saved_before_audio_deletion_existed_still_loads() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let old = format!(
+            r#"{{"version":1,"id":"{}","title":"Old","created_at":1700000000,"duration_s":12.5,
+            "source":"recorded","original_name":null,"audio_file":"audio.wav",
+            "system_audio_file":null,"status":"ready","error":null,"num_speakers":2,
+            "speaker_names":{{"spk0":"Budi"}}}}"#,
+            m.id
+        );
+        fs::write(lib.root().join(&m.id).join(META), old).unwrap();
+        let loaded = lib.load(&m.id).unwrap();
+        assert_eq!(loaded.title, "Old");
+        assert_eq!(loaded.audio_deleted_at, None);
     }
 }
