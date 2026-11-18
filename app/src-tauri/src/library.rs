@@ -63,8 +63,8 @@ pub struct Meta {
     /// When the audio files were removed (unix seconds); the transcript and notes stay.
     #[serde(default)]
     pub audio_deleted_at: Option<u64>,
-    /// When the user confirmed the participants were told about the recording (unix seconds);
-    /// absent in imported meetings and in recordings made before the confirmation existed.
+    /// When the user confirmed the participants were told about the recording (unix seconds).
+    /// Only recordings made while the app asked for that confirmation have it.
     #[serde(default)]
     pub consent_confirmed_at: Option<u64>,
 }
@@ -229,12 +229,7 @@ impl Library {
     }
 
     /// A meeting about to be recorded, with a system-audio track when `online`.
-    pub fn create_recording(
-        &self,
-        title: &str,
-        online: bool,
-        consent_confirmed_at: u64,
-    ) -> Result<Meta> {
+    pub fn create_recording(&self, title: &str, online: bool) -> Result<Meta> {
         self.create_with(
             title,
             Source::Recorded,
@@ -242,7 +237,6 @@ impl Library {
             None,
             Status::Recording,
             |m| {
-                m.consent_confirmed_at = Some(consent_confirmed_at);
                 if online {
                     m.system_audio_file = Some(SYSTEM_AUDIO.into());
                 }
@@ -1571,16 +1565,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_recorded_meeting_holds_when_the_user_confirmed_participants_were_told() {
+    fn a_meeting_about_to_be_recorded_has_a_system_track_only_when_online() {
         let (_d, lib) = lib();
-        let in_person = lib.create_recording("T", false, 1_800_000_000).unwrap();
-        assert_eq!(in_person.consent_confirmed_at, Some(1_800_000_000));
+        let in_person = lib.create_recording("T", false).unwrap();
+        assert_eq!(in_person.consent_confirmed_at, None);
         assert_eq!(in_person.system_audio_file, None);
         assert_eq!(in_person.status, Status::Recording);
         assert_eq!(lib.load(&in_person.id).unwrap(), in_person);
 
-        let online = lib.create_recording("T", true, 1_800_000_001).unwrap();
-        assert_eq!(online.consent_confirmed_at, Some(1_800_000_001));
+        let online = lib.create_recording("T", true).unwrap();
         assert_eq!(online.system_audio_file.as_deref(), Some(SYSTEM_AUDIO));
         assert_eq!(lib.load(&online.id).unwrap(), online);
     }
@@ -1616,7 +1609,7 @@ pub(crate) mod tests {
     #[test]
     fn a_recording_that_ended_is_saved_recovered_or_failed() {
         let (_d, lib) = lib();
-        let new = || lib.create_recording("T", true, 0).unwrap();
+        let new = || lib.create_recording("T", true).unwrap();
 
         let saved = new();
         let m = lib
@@ -1654,7 +1647,7 @@ pub(crate) mod tests {
             RecordingEnd::Recovered { duration_s: 1.0 },
             RecordingEnd::Failed("x".into()),
         ] {
-            let m = lib.create_recording("T", true, 0).unwrap();
+            let m = lib.create_recording("T", true).unwrap();
             let m = lib.recording_ended(&m.id, false, end.clone()).unwrap();
             assert!(!m.online(), "{end:?}");
         }
@@ -1784,13 +1777,13 @@ pub(crate) mod tests {
     #[test]
     fn a_meeting_sent_to_the_frontend_carries_answers_that_are_not_stored() {
         let (_d, lib) = lib();
-        let m = lib.create_recording("T", true, 0).unwrap();
+        let m = lib.create_recording("T", true).unwrap();
         let sent = serde_json::to_value(MeetingView::from(m.clone())).unwrap();
         assert_eq!(sent["id"], m.id);
         assert_eq!(sent["online"], true);
         assert_eq!(sent["can_transcribe"], true);
 
-        let in_person = lib.create_recording("T", false, 0).unwrap();
+        let in_person = lib.create_recording("T", false).unwrap();
         lib.recording_ended(
             &in_person.id,
             true,

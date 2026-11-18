@@ -56,14 +56,8 @@ impl Session {
     /// Creates the meeting and starts the microphone and, for online meetings, the system
     /// track, both aligned to one start instant. The meeting is removed again when a track
     /// cannot start.
-    pub fn start(
-        lib: &Library,
-        title: &str,
-        online: bool,
-        consent_confirmed_at: u64,
-        open: Open,
-    ) -> Result<(Self, Meta)> {
-        let meta = lib.create_recording(title, online, consent_confirmed_at)?;
+    pub fn start(lib: &Library, title: &str, online: bool, open: Open) -> Result<(Self, Meta)> {
+        let meta = lib.create_recording(title, online)?;
         match Self::open_tracks(lib, &meta, open) {
             Ok(session) => Ok((session, meta)),
             Err(e) => {
@@ -293,7 +287,7 @@ mod tests {
         }
 
         fn start(&self, lib: &Library, online: bool) -> Result<(Session, Meta)> {
-            Session::start(lib, "T", online, 42, &|_id, track, path, t0, sound| {
+            Session::start(lib, "T", online, &|_id, track, path, t0, sound| {
                 self.open(track, path, t0, sound)
             })
         }
@@ -319,10 +313,7 @@ mod tests {
         let rig = Rig::new();
         let (session, meta) = rig.start(&lib, false).unwrap();
         assert_eq!(rig.log(), ["start Mic"]);
-        assert_eq!(
-            (meta.status, meta.online(), meta.consent_confirmed_at),
-            (Status::Recording, false, Some(42))
-        );
+        assert_eq!((meta.status, meta.online()), (Status::Recording, false));
         assert_eq!(session.id(), meta.id);
         assert_eq!(
             (session.device(), session.system_device()),

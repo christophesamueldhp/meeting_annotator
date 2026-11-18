@@ -904,7 +904,7 @@ mod tests {
     #[test]
     fn online_meeting_labels_the_owner_track() {
         let s = setup(None, false, false);
-        let m = s.lib.create_recording("T", true, 0).unwrap();
+        let m = s.lib.create_recording("T", true).unwrap();
         for path in [s.lib.audio_path(&m), s.lib.system_audio_path(&m).unwrap()] {
             std::fs::write(
                 path,

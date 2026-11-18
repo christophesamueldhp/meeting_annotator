@@ -89,9 +89,6 @@ export const S = {
       ? "1 clip could not be transcribed and is marked [not transcribed]."
       : `${n} clips could not be transcribed and are marked [not transcribed].`,
   speakerFor: (time: string) => `Speaker at ${time}`,
-  confirmRecordTitle: "Have you told everyone?",
-  confirmRecordBody: "Everyone in the meeting must know it is being recorded before you start.",
-  confirmRecordLabel: "They know, start recording",
   confirmRetranscribeTitle: "Transcribe again?",
   confirmRetranscribeBody: "Your edits to this transcript will be replaced.",
   confirmDeleteTitle: "Delete this meeting?",
@@ -102,12 +99,8 @@ export const S = {
   confirmDeleteAudioBody:
     "The transcript and notes stay. The meeting can no longer be played or transcribed again.",
   audioDeleted: (date: string) => `Audio deleted on ${date}`,
-  audioDeletionIn: (days: number) =>
-    days === 0
-      ? "Audio will be deleted within a day"
-      : days === 1
-        ? "Audio will be deleted in 1 day"
-        : `Audio will be deleted in ${days} days`,
+  audioKeptUntil: (date: string) => `The audio is kept until ${date}. The transcript and notes stay after that.`,
+  audioDeletedSoon: "The audio will be deleted within a day. The transcript and notes stay.",
   settings: "Settings",
   retentionLabel: "Keep audio for",
   retentionBody:
