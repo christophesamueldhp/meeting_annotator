@@ -41,12 +41,13 @@ interface Props {
   onNotice: (message: string) => void;
   onTranscribe: (numSpeakers: number | null) => void;
   onDelete: () => void;
-  onRenamed: (meta: Meta) => void;
+  /** The meeting was renamed or lost its audio. */
+  onMetaChanged: (meta: Meta) => void;
   /** A segment moved to another speaker, so the sidebar strip changed. */
   onSegmentsChanged: () => void;
 }
 
-export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe, onDelete, onRenamed, onSegmentsChanged }: Props) {
+export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe, onDelete, onMetaChanged, onSegmentsChanged }: Props) {
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
   const [dialog, setDialog] = useState<"retranscribe" | "deleteAudio" | "delete" | null>(null);
   const [renaming, setRenaming] = useState(false);
@@ -143,7 +144,7 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
       const updated = await api.deleteAudio(id);
       setPlaying(false);
       setCurrent(0);
-      onRenamed(updated);
+      onMetaChanged(updated);
     } catch (e) {
       onError(e);
     }
@@ -154,7 +155,7 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
     setRenaming(false);
     if (!title.trim() || title === meta.title) return;
     try {
-      onRenamed(await api.renameMeeting(id, title));
+      onMetaChanged(await api.renameMeeting(id, title));
     } catch (e) {
       onError(e);
     }
