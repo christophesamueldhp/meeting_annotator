@@ -21,6 +21,13 @@ const SHAPES = {
       <circle cx="12.5" cy="8" r="1.3" {...FILLED} />
     </>
   ),
+  settings: (
+    <>
+      <path d="M2 4.5h6m4 0h2M2 11.5h2m4 0h6" />
+      <circle cx="10" cy="4.5" r="1.8" />
+      <circle cx="6" cy="11.5" r="1.8" />
+    </>
+  ),
   regenerate: <path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.5v3h-3" />,
 } satisfies Record<string, ReactNode>;
 

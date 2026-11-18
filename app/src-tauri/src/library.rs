@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::recorder::has_sound;
+use crate::settings::{Retention, Settings};
 
 const META: &str = "meta.json";
 const TRANSCRIPT: &str = "transcript.json";
@@ -21,6 +22,7 @@ const NOTES: &str = "notes.json";
 pub const SYSTEM_AUDIO: &str = "system.wav";
 /// File name of the mixed mic+system track played back for online meetings.
 pub const PLAYBACK: &str = "playback.wav";
+const SECONDS_PER_DAY: u64 = 86_400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -323,6 +325,43 @@ impl Library {
         Ok(meta)
     }
 
+    /// Meetings whose audio has outlived `retention` at `now` (unix seconds). Only meetings
+    /// with a readable transcript count, and never one that is recording or being transcribed.
+    pub fn audio_due(&self, retention: Retention, now: u64) -> Vec<Meta> {
+        let Some(days) = retention.days() else {
+            return Vec::new();
+        };
+        let mut due = self.list().unwrap_or_default();
+        due.retain(|m| {
+            m.audio_deleted_at.is_none()
+                && !matches!(
+                    m.status,
+                    Status::Recording | Status::Queued | Status::Transcribing
+                )
+                && now >= m.created_at + days * SECONDS_PER_DAY
+                && matches!(self.load_transcript(&m.id), Ok(Some(_)))
+        });
+        due
+    }
+
+    /// Deletes the audio that is due and returns the meetings it was removed from. Does
+    /// nothing until the first-launch retention notice has been answered.
+    pub fn delete_due_audio(&self, settings: &Settings, now: u64) -> Vec<Meta> {
+        if !settings.retention_notice_answered {
+            return Vec::new();
+        }
+        self.audio_due(settings.retention, now)
+            .iter()
+            .filter_map(|m| match self.delete_audio(&m.id) {
+                Ok(meta) => Some(meta),
+                Err(e) => {
+                    eprintln!("deleting the audio of meeting {} failed: {e:#}", m.id);
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// An empty name removes the custom name, so the default label shows again.
     pub fn rename_speaker(&self, id: &str, label: &str, name: &str) -> Result<Meta> {
         let name = name.trim();
@@ -515,7 +554,7 @@ pub fn named(meta: &Meta, t: &Transcript) -> Transcript {
     t
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     let mut file = File::create(&tmp)?;
     file.write_all(bytes)?;
@@ -558,6 +597,98 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::new(dir.path().join("meetings"));
         (dir, lib)
+    }
+
+    const DAY: u64 = 86_400;
+    const NOW: u64 = 1_800_000_000;
+
+    /// A meeting created `age_days` ago, with audio on disk.
+    fn aged(lib: &Library, status: Status, age_days: u64, with_transcript: bool) -> Meta {
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, status)
+            .unwrap();
+        fs::write(lib.audio_path(&m), "pcm").unwrap();
+        if with_transcript {
+            lib.save_transcript(&m.id, &transcript(&["spk0"])).unwrap();
+        }
+        lib.update(&m.id, |m| m.created_at = NOW - age_days * DAY)
+            .unwrap()
+    }
+
+    fn due_ids(lib: &Library, retention: Retention) -> Vec<String> {
+        let mut ids: Vec<String> = lib
+            .audio_due(retention, NOW)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn audio_is_due_once_the_meeting_is_older_than_the_period() {
+        let (_d, lib) = lib();
+        let _young = aged(&lib, Status::Ready, 6, true);
+        let week = aged(&lib, Status::Ready, 7, true);
+        let old = aged(&lib, Status::Ready, 40, true);
+        assert_eq!(due_ids(&lib, Retention::Days7), [week.id, old.id.clone()]);
+        assert_eq!(due_ids(&lib, Retention::Days30), [old.id]);
+        assert!(due_ids(&lib, Retention::Days90).is_empty());
+        assert!(due_ids(&lib, Retention::Never).is_empty());
+    }
+
+    #[test]
+    fn audio_is_never_due_without_a_transcript_or_while_in_use() {
+        let (_d, lib) = lib();
+        for status in [Status::Failed, Status::Cancelled, Status::Recovered] {
+            aged(&lib, status, 400, false);
+        }
+        for status in [Status::Recording, Status::Queued, Status::Transcribing] {
+            aged(&lib, status, 400, true);
+        }
+        let unreadable = aged(&lib, Status::Ready, 400, true);
+        fs::write(lib.root().join(&unreadable.id).join(TRANSCRIPT), "{").unwrap();
+        let gone = aged(&lib, Status::Ready, 400, true);
+        lib.delete_audio(&gone.id).unwrap();
+        assert!(due_ids(&lib, Retention::Days7).is_empty());
+    }
+
+    fn answered(retention: Retention) -> Settings {
+        Settings {
+            retention,
+            retention_notice_answered: true,
+        }
+    }
+
+    #[test]
+    fn the_sweep_deletes_due_audio_and_keeps_everything_else() {
+        let (_d, lib) = lib();
+        let young = aged(&lib, Status::Ready, 3, true);
+        let old = aged(&lib, Status::Ready, 31, true);
+        let deleted = lib.delete_due_audio(&answered(Retention::Days30), NOW);
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].id, old.id);
+        assert!(deleted[0].audio_deleted_at.is_some());
+        assert!(!lib.audio_path(&old).exists());
+        assert!(lib.has_transcript(&old.id));
+        assert!(lib.audio_path(&young).exists());
+        assert!(
+            lib.delete_due_audio(&answered(Retention::Days30), NOW)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_sweep_deletes_nothing_while_the_notice_is_unanswered() {
+        let (_d, lib) = lib();
+        let old = aged(&lib, Status::Ready, 400, true);
+        let settings = Settings {
+            retention: Retention::Days7,
+            retention_notice_answered: false,
+        };
+        assert!(lib.delete_due_audio(&settings, NOW).is_empty());
+        assert!(lib.audio_path(&old).exists());
+        assert_eq!(lib.load(&old.id).unwrap().audio_deleted_at, None);
     }
 
     #[test]

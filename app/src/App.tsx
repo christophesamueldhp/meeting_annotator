@@ -11,9 +11,12 @@ import {
   type Meta,
   type MissingModel,
   type RecordingMode,
+  type Retention,
+  type Settings,
 } from "./api";
 import { MicBlocked, RecordingElsewhere, RecordingPane, SystemAudioBlocked } from "./components/RecordingPane";
 import { ProgressPane } from "./components/ProgressPane";
+import { SettingsDialog } from "./components/SettingsDialog";
 import { SetupScreen } from "./components/SetupScreen";
 import { Sidebar } from "./components/Sidebar";
 import { StatusPane } from "./components/StatusPane";
@@ -67,6 +70,8 @@ function Main() {
   const [systemBlocked, setSystemBlocked] = useState(false);
   const [mode, setMode] = useState<RecordingMode>(loadMode);
   const [strips, setStrips] = useState<Record<string, Strip>>({});
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   function changeMode(next: RecordingMode) {
     setMode(next);
     try {
@@ -96,6 +101,7 @@ function Main() {
 
   useEffect(() => {
     api.listMeetings().then(setMeetings).catch(fail);
+    api.getSettings().then(setSettings).catch(fail);
     loadStrips();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEvent(events.meetingUpdated, (meta) => {
@@ -183,6 +189,15 @@ function Main() {
     }
   }
 
+  async function saveRetention(retention: Retention) {
+    try {
+      setSettings(await api.setRetention(retention));
+    } catch (e) {
+      fail(e);
+    }
+    setSettingsOpen(false);
+  }
+
   const meta = meetings.find((m) => m.id === selected);
   let pane;
   if (micBlocked) {
@@ -221,6 +236,7 @@ function Main() {
       <TranscriptPane
         key={meta.id}
         meta={meta}
+        settings={settings}
         onError={fail}
         onNotice={setToast}
         onTranscribe={(n) => transcribe(meta.id, n)}
@@ -246,8 +262,12 @@ function Main() {
         onModeChange={changeMode}
         onRecord={() => startRecording(mode)}
         onImport={importFile}
+        onSettings={() => setSettingsOpen(true)}
       />
       <main className="pane">{pane}</main>
+      {settingsOpen && settings && (
+        <SettingsDialog retention={settings.retention} onSave={saveRetention} onCancel={() => setSettingsOpen(false)} />
+      )}
       {toast && <Toast message={toast} onClose={() => setToast(null)} />}
     </div>
   );

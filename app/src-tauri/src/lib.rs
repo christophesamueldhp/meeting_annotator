@@ -4,11 +4,14 @@ pub mod jobs;
 pub mod library;
 pub mod live;
 pub mod recorder;
+pub mod settings;
 pub mod setup;
 
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use annotator_core::models::ModelStore;
 use tauri::{Emitter, Manager, RunEvent};
@@ -16,6 +19,10 @@ use tauri::{Emitter, Manager, RunEvent};
 use commands::{AppState, JOB_PROGRESS, MEETING_UPDATED};
 use jobs::{JobEvent, Jobs};
 use library::Library;
+use settings::Settings;
+
+const HOUR: Duration = Duration::from_secs(3600);
+const DAY: Duration = Duration::from_secs(24 * 3600);
 
 pub fn run() {
     // dotenvy::dotenv() searches the working directory and its parents; an app launched from
@@ -52,6 +59,25 @@ pub fn run() {
             if let Err(e) = library.recover_after_crash(recorder::recover) {
                 eprintln!("crash recovery failed: {e:#}");
             }
+            let retention_app = app.handle().clone();
+            let retention_library = library.clone();
+            thread::spawn(move || {
+                let mut last_run: Option<SystemTime> = None;
+                loop {
+                    let now = SystemTime::now();
+                    // Wall-clock time, checked hourly: one long sleep would not count the
+                    // hours the computer spends asleep.
+                    if last_run.is_none_or(|t| now.duration_since(t).is_ok_and(|d| d >= DAY)) {
+                        last_run = Some(now);
+                        let settings = Settings::load(&Settings::default_path());
+                        let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                        for meta in retention_library.delete_due_audio(&settings, now) {
+                            let _ = retention_app.emit(MEETING_UPDATED, meta);
+                        }
+                    }
+                    thread::sleep(HOUR);
+                }
+            });
             let handle = app.handle().clone();
             let notify: jobs::Notify = Arc::new(move |event| {
                 let _ = match event {
@@ -91,6 +117,8 @@ pub fn run() {
             commands::edit_segment_text,
             commands::delete_meeting,
             commands::delete_audio,
+            commands::get_settings,
+            commands::set_retention,
             commands::export_meeting,
             commands::generate_notes,
             commands::save_notes,
