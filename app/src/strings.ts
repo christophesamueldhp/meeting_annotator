@@ -109,7 +109,7 @@ export const S = {
   retentionLabel: "Keep audio for",
   retentionBody:
     "The audio of a transcribed meeting is deleted after this period, counted from the day of the meeting. Transcripts and notes stay.",
-  retentions: { days7: "7 days", days30: "30 days", days90: "90 days", never: "Forever" } as Record<Retention, string>,
+  retentions: { days7: "7 days", days30: "30 days", days90: "90 days", never: "Never" } as Record<Retention, string>,
   notes: "Notes",
   notesLanguage: "Notes language",
   notesLangs: { id: "Indonesian", en: "English" },

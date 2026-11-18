@@ -67,7 +67,8 @@ pub fn run() {
                     let now = SystemTime::now();
                     // Wall-clock time, checked hourly: one long sleep would not count the
                     // hours the computer spends asleep.
-                    if last_run.is_none_or(|t| now.duration_since(t).is_ok_and(|d| d >= DAY)) {
+                    // A clock set back past the last run counts as due, or the runs would stall.
+                    if last_run.is_none_or(|t| !now.duration_since(t).is_ok_and(|d| d < DAY)) {
                         last_run = Some(now);
                         let settings = Settings::load(&Settings::default_path());
                         let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
