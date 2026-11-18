@@ -76,8 +76,9 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
   const id = meta.id;
   const audioDeletedNote = meta.audio_deleted_at !== null ? S.audioDeleted(formatLongDate(meta.audio_deleted_at)) : undefined;
   const audioDeleted = audioDeletedNote !== undefined;
+  // `detail` is reloaded a moment after the audio was deleted; until then it still holds a date.
   const audioDeletionNote =
-    detail.audio_deletion_at !== null ? S.audioDeletionIn(daysUntilAudioDeletion(detail.audio_deletion_at, Date.now() / 1000)) : null;
+    !audioDeleted && detail.audio_deletion_at !== null ? S.audioDeletionIn(daysUntilAudioDeletion(detail.audio_deletion_at, Date.now() / 1000)) : null;
   const colorOf = new Map(detail.speakers.map((s, i) => [s.label, speakerColor(i)]));
   // Nothing is highlighted until playback has started.
   const playingIndex = current > 0 || playing ? currentIndex(transcript.segments, current) : -1;
