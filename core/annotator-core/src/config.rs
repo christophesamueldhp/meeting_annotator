@@ -7,6 +7,15 @@ pub const LIVE_MODEL: &str = "whisper-large-v3-turbo-q8_0";
 pub const DIAR_THRESHOLD: f32 = 0.9;
 /// Speakers with less total speech than this are merged into a neighbouring speaker.
 pub const MIN_CLUSTER_SECONDS: f64 = 5.0;
+/// Model store keys of the voice detector and of the diarizer's two models.
+pub const VAD_MODEL: &str = "silero-vad";
+pub const SEGMENTATION_MODEL: &str = "pyannote-seg-3.0";
+pub const EMBEDDING_MODEL: &str = "campplus-zh-en";
+/// Parallel requests of a final pass through OpenRouter.
+pub const OPENROUTER_CONCURRENCY: usize = 4;
+/// Live draft endpointing: an utterance ends after this much silence, or at this length.
+pub const LIVE_MIN_SILENCE_S: f32 = 0.5;
+pub const LIVE_MAX_SPEECH_S: f32 = 10.0;
 
 pub fn is_apple_silicon() -> bool {
     cfg!(all(target_os = "macos", target_arch = "aarch64"))
@@ -40,6 +49,13 @@ pub fn default_threads() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_models_are_registered() {
+        for key in [VAD_MODEL, SEGMENTATION_MODEL, EMBEDDING_MODEL] {
+            assert!(crate::models::ModelStore::find(key).is_ok(), "{key}");
+        }
+    }
 
     #[test]
     fn threads_are_positive_and_final_model_matches_platform() {

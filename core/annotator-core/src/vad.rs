@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use sherpa_onnx::{SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 
 use crate::audio::SAMPLE_RATE;
+use crate::config;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,6 +34,11 @@ pub struct SileroStream {
 }
 
 impl SileroStream {
+    /// With the live draft's endpointing.
+    pub fn for_live_draft(model: &Path) -> Result<Self> {
+        Self::new(model, config::LIVE_MIN_SILENCE_S, config::LIVE_MAX_SPEECH_S)
+    }
+
     pub fn new(model: &Path, min_silence_s: f32, max_speech_s: f32) -> Result<Self> {
         let cfg = VadModelConfig {
             // SileroVadModelConfig::default() is all zeros, so every field is set explicitly.

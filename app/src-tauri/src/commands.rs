@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use annotator_core::config;
 use annotator_core::models::ModelStore;
 use annotator_core::notes::openrouter::{NOTES_MODEL, NOTES_REASONING, OpenRouterLlm};
 use annotator_core::notes::{self, LlmEngine, Notes, NotesLang};
@@ -253,7 +254,7 @@ pub fn meeting_strips(state: State<'_, AppState>) -> Res<HashMap<String, Vec<Opt
 fn live_config(state: &AppState) -> Option<(String, PathBuf)> {
     match &state.asr {
         setup::Asr::OpenRouter { api_key } => {
-            Some((api_key.clone(), state.store.path("silero-vad").ok()?))
+            Some((api_key.clone(), state.store.path(config::VAD_MODEL).ok()?))
         }
         setup::Asr::Local => None,
     }

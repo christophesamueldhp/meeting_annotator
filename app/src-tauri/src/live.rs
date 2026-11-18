@@ -13,10 +13,6 @@ use serde::Serialize;
 
 use crate::recorder::Track;
 
-/// Same endpointing as the CLI's `live` command.
-const MIN_SILENCE_S: f32 = 0.5;
-const MAX_SPEECH_S: f32 = 10.0;
-
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DraftLine {
     pub track: Track,
@@ -77,12 +73,7 @@ pub fn spawn(
         // far too long for a live draft; fail and retry immediately instead.
         let engines = OpenRouterEngine::new(LIVE_MODEL, &api_key)
             .map(|e| e.with_backoff(Duration::ZERO))
-            .and_then(|asr| {
-                Ok((
-                    asr,
-                    SileroStream::new(&vad_model, MIN_SILENCE_S, MAX_SPEECH_S)?,
-                ))
-            });
+            .and_then(|asr| Ok((asr, SileroStream::for_live_draft(&vad_model)?)));
         match engines {
             Ok((asr, vad)) => run(
                 LiveSession::new(&asr, Box::new(vad), AsrOptions::default()),

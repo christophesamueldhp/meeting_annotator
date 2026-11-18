@@ -7,6 +7,8 @@ use sherpa_onnx::{
     SpeakerEmbeddingExtractorConfig,
 };
 
+use crate::config;
+use crate::models::ModelStore;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -82,6 +84,17 @@ pub struct SherpaDiarizer {
 }
 
 impl SherpaDiarizer {
+    /// The default models and settings, as the app and the CLI use them.
+    pub fn from_store(store: &ModelStore) -> Result<Self> {
+        Ok(Self::new(
+            &store.path(config::SEGMENTATION_MODEL)?,
+            &store.path(config::EMBEDDING_MODEL)?,
+            config::default_threads(),
+            config::DIAR_THRESHOLD,
+            config::MIN_CLUSTER_SECONDS,
+        ))
+    }
+
     pub fn new(
         segmentation: &Path,
         embedding: &Path,
