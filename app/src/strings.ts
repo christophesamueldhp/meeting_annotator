@@ -1,4 +1,4 @@
-import type { Status } from "./api";
+import type { Retention, Status } from "./api";
 
 export const S = {
   record: "Record",
@@ -13,6 +13,7 @@ export const S = {
   empty: "Record a meeting or import an audio file to get started.",
   dismiss: "Dismiss",
   cancel: "Cancel",
+  save: "Save",
   delete: "Delete",
 
   setupTitle: "Download speech models",
@@ -98,6 +99,17 @@ export const S = {
   confirmDeleteAudioBody:
     "The transcript and notes stay. The meeting can no longer be played or transcribed again.",
   audioDeleted: (date: string) => `Audio deleted on ${date}`,
+  audioDeletionIn: (days: number) =>
+    days === 0
+      ? "Audio will be deleted within a day"
+      : days === 1
+        ? "Audio will be deleted in 1 day"
+        : `Audio will be deleted in ${days} days`,
+  settings: "Settings",
+  retentionLabel: "Keep audio for",
+  retentionBody:
+    "The audio of a transcribed meeting is deleted after this period, counted from the day of the meeting. Transcripts and notes stay.",
+  retentions: { days7: "7 days", days30: "30 days", days90: "90 days", never: "Never" } as Record<Retention, string>,
   notes: "Notes",
   notesLanguage: "Notes language",
   notesLangs: { id: "Indonesian", en: "English" },

@@ -1,8 +1,19 @@
 import { memo, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
-import { api, events, type ExportFormat, type MeetingDetail, type Meta, type Segment, type Speaker } from "../api";
+import {
+  api,
+  events,
+  RETENTION_DAYS,
+  type ExportFormat,
+  type MeetingDetail,
+  type Meta,
+  type Segment,
+  type Settings,
+  type Speaker,
+} from "../api";
 import { formatLongDate, formatTimestamp } from "../format";
+import { daysUntilAudioDeletion } from "../lib/retention";
 import { currentIndex, speakerColor } from "../lib/timeline";
 import { S } from "../strings";
 import { Confirm } from "./Confirm";
@@ -24,6 +35,8 @@ const NEW_SPEAKER = "__new__";
 
 interface Props {
   meta: Meta;
+  /** Not loaded yet while `null`. */
+  settings: Settings | null;
   onError: (e: unknown) => void;
   onNotice: (message: string) => void;
   onTranscribe: (numSpeakers: number | null) => void;
@@ -33,7 +46,7 @@ interface Props {
   onSegmentsChanged: () => void;
 }
 
-export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete, onRenamed, onSegmentsChanged }: Props) {
+export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe, onDelete, onRenamed, onSegmentsChanged }: Props) {
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
   const [dialog, setDialog] = useState<"retranscribe" | "deleteAudio" | "delete" | null>(null);
   const [renaming, setRenaming] = useState(false);
@@ -62,6 +75,11 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
   const id = meta.id;
   const audioDeletedNote = meta.audio_deleted_at !== null ? S.audioDeleted(formatLongDate(meta.audio_deleted_at)) : undefined;
   const audioDeleted = audioDeletedNote !== undefined;
+  const retentionDays = settings?.retention_notice_answered ? RETENTION_DAYS[settings.retention] : null;
+  const audioDeletionNote =
+    !audioDeleted && retentionDays !== null
+      ? S.audioDeletionIn(daysUntilAudioDeletion(meta.created_at, retentionDays, Date.now() / 1000))
+      : null;
   const colorOf = new Map(detail.speakers.map((s, i) => [s.label, speakerColor(i)]));
   // Nothing is highlighted until playback has started.
   const playingIndex = current > 0 || playing ? currentIndex(transcript.segments, current) : -1;
@@ -176,6 +194,7 @@ export function TranscriptPane({ meta, onError, onNotice, onTranscribe, onDelete
         </div>
       </header>
       {meta.error && <p className="muted">{meta.error}</p>}
+      {audioDeletionNote && <p className="muted">{audioDeletionNote}</p>}
       {failedClips > 0 && <p className="muted">{S.failedClips(failedClips)}</p>}
 
       {!audioDeleted && (

@@ -21,6 +21,7 @@ use crate::jobs::Jobs;
 use crate::library::{self, Library, Meta, Source, Speaker, Status, StoredNotes};
 use crate::live::{self, LiveMsg};
 use crate::recorder::{self, Recorder, Track};
+use crate::settings::{Retention, Settings};
 use crate::setup::{self, MissingModel};
 
 pub const MEETING_UPDATED: &str = "meeting-updated";
@@ -579,6 +580,23 @@ pub fn delete_audio(state: State<AppState>, id: String) -> Res<Meta> {
         return Err("Cancel the transcription first.".into());
     }
     state.library.delete_audio(&id).map_err(err)
+}
+
+#[tauri::command]
+pub fn get_settings() -> Settings {
+    Settings::load(&Settings::default_path())
+}
+
+/// Changes only the retention period; the next daily deletion run uses it.
+#[tauri::command]
+pub fn set_retention(retention: Retention) -> Res<Settings> {
+    let path = Settings::default_path();
+    let settings = Settings {
+        retention,
+        ..Settings::load(&path)
+    };
+    settings.save(&path).map_err(err)?;
+    Ok(settings)
 }
 
 #[tauri::command(async)]

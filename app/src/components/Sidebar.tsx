@@ -16,6 +16,7 @@ interface Props {
   onModeChange: (mode: RecordingMode) => void;
   onRecord: () => void;
   onImport: () => void;
+  onSettings: () => void;
 }
 
 const MODES: { mode: RecordingMode; label: string }[] = [
@@ -23,7 +24,7 @@ const MODES: { mode: RecordingMode; label: string }[] = [
   { mode: "online", label: S.online },
 ];
 
-export function Sidebar({ meetings, selected, recording, mode, progress, strips, onSelect, onModeChange, onRecord, onImport }: Props) {
+export function Sidebar({ meetings, selected, recording, mode, progress, strips, onSelect, onModeChange, onRecord, onImport, onSettings }: Props) {
   const now = new Date();
   return (
     <aside className="sidebar">
@@ -67,6 +68,10 @@ export function Sidebar({ meetings, selected, recording, mode, progress, strips,
           </section>
         ))}
       </nav>
+      <button className="import-btn settings-btn" onClick={onSettings}>
+        <Icon name="settings" />
+        {S.settings}
+      </button>
     </aside>
   );
 }

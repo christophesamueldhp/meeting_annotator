@@ -84,6 +84,17 @@ export interface MeetingDetail {
   notes_busy: boolean;
 }
 
+export type Retention = "days7" | "days30" | "days90" | "never";
+
+/** Days the audio of a meeting is kept; `null` for never deleting it. */
+export const RETENTION_DAYS: Record<Retention, number | null> = { days7: 7, days30: 30, days90: 90, never: null };
+
+export interface Settings {
+  retention: Retention;
+  /** No audio is deleted automatically until the first-launch notice was answered. */
+  retention_notice_answered: boolean;
+}
+
 export interface MissingModel {
   key: string;
   label: string;
@@ -163,6 +174,8 @@ export const api = {
     invoke<MeetingDetail>("edit_segment_text", { id, index, text }),
   deleteMeeting: (id: string) => invoke<void>("delete_meeting", { id }),
   deleteAudio: (id: string) => invoke<Meta>("delete_audio", { id }),
+  getSettings: () => invoke<Settings>("get_settings"),
+  setRetention: (retention: Retention) => invoke<Settings>("set_retention", { retention }),
   exportMeeting: (id: string, format: ExportFormat, path: string) =>
     invoke<void>("export_meeting", { id, format, path }),
   generateNotes: (id: string, lang: NotesLang) => invoke<StoredNotes>("generate_notes", { id, lang }),
