@@ -7,7 +7,6 @@ pub mod recorder;
 pub mod settings;
 pub mod setup;
 
-use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -99,7 +98,6 @@ pub fn run() {
                 asr,
                 recording: Mutex::new(None),
                 downloading: AtomicBool::new(false),
-                notes_busy: Mutex::new(HashSet::new()),
             });
             Ok(())
         })

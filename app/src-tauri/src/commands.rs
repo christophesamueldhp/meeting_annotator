@@ -1,6 +1,6 @@
 //! Tauri command and event layer; the logic lives in the other modules.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,8 +49,6 @@ pub struct AppState {
     pub jobs: Jobs,
     pub recording: Mutex<Option<Session>>,
     pub downloading: AtomicBool,
-    /// Meetings whose notes are being generated, so a second request is refused.
-    pub notes_busy: Mutex<HashSet<String>>,
 }
 
 pub struct Session {
@@ -113,11 +111,7 @@ pub struct RecordingStarted {
     live: bool,
 }
 
-fn detail(
-    lib: &Library,
-    notes_busy: &Mutex<HashSet<String>>,
-    id: &str,
-) -> anyhow::Result<MeetingDetail> {
+fn detail(lib: &Library, jobs: &Jobs, id: &str) -> anyhow::Result<MeetingDetail> {
     let meta = lib.load(id)?;
     let (transcript, transcript_error) = match lib.load_transcript(id) {
         Ok(t) => (t, None),
@@ -136,7 +130,7 @@ fn detail(
         speakers,
         audio_path,
         notes,
-        notes_busy: notes_busy.lock().unwrap().contains(id),
+        notes_busy: jobs.notes_busy(id),
     })
 }
 
@@ -234,7 +228,7 @@ pub fn list_meetings(state: State<AppState>) -> Res<Vec<MeetingView>> {
 
 #[tauri::command]
 pub fn get_meeting(state: State<AppState>, id: String) -> Res<MeetingDetail> {
-    detail(&state.library, &state.notes_busy, &id).map_err(err)
+    detail(&state.library, &state.jobs, &id).map_err(err)
 }
 
 /// `async` so reading every transcript happens off the main thread.
@@ -521,7 +515,7 @@ pub fn rename_speaker(
         .library
         .rename_speaker(&id, &label, &name)
         .map_err(err)?;
-    detail(&state.library, &state.notes_busy, &id).map_err(err)
+    detail(&state.library, &state.jobs, &id).map_err(err)
 }
 
 #[tauri::command]
@@ -538,7 +532,7 @@ pub fn move_segment(
             library::move_segment(t, index, label.as_deref(), &meta.speaker_names)
         })
         .map_err(err)?;
-    detail(&state.library, &state.notes_busy, &id).map_err(err)
+    detail(&state.library, &state.jobs, &id).map_err(err)
 }
 
 #[tauri::command]
@@ -552,7 +546,7 @@ pub fn edit_segment_text(
         .library
         .edit_transcript(&id, |t| library::set_text(t, index, &text))
         .map_err(err)?;
-    detail(&state.library, &state.notes_busy, &id).map_err(err)
+    detail(&state.library, &state.jobs, &id).map_err(err)
 }
 
 #[tauri::command]
@@ -684,18 +678,6 @@ fn notes_error(e: anyhow::Error) -> String {
     }
 }
 
-/// Frees a meeting's `notes_busy` entry however `generate_notes` ends.
-struct NotesBusy<'a> {
-    set: &'a Mutex<HashSet<String>>,
-    id: String,
-}
-
-impl Drop for NotesBusy<'_> {
-    fn drop(&mut self) {
-        self.set.lock().unwrap().remove(&self.id);
-    }
-}
-
 #[tauri::command]
 pub async fn generate_notes(
     app: AppHandle,
@@ -706,22 +688,16 @@ pub async fn generate_notes(
     let setup::Asr::OpenRouter { api_key } = &state.asr else {
         return Err("Notes need an OpenRouter API key (OPENROUTER_API_KEY).".into());
     };
-    if !state.notes_busy.lock().unwrap().insert(id.clone()) {
-        return Err("Notes for this meeting are already being generated.".into());
-    }
-    let busy = NotesBusy {
-        set: &state.notes_busy,
-        id: id.clone(),
-    };
+    let claim = state.jobs.begin_notes(&id).map_err(err)?;
     let (api_key, library, job_id) = (api_key.clone(), state.library.clone(), id.clone());
     // The OpenRouter client is blocking; on an async worker it panics in debug builds.
     let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<StoredNotes> {
+        // Released when the work ends, so a pane that reloads on the event no longer sees it.
+        let _claim = claim;
         let llm = OpenRouterLlm::new(NOTES_MODEL, &api_key)?.with_reasoning(NOTES_REASONING);
         make_notes(&library, &job_id, lang, &llm, NOTES_MODEL)
     })
     .await;
-    // Clear the busy mark first, so a pane that reloads on the event no longer sees it.
-    drop(busy);
     let _ = app.emit(NOTES_DONE, &id);
     result.map_err(|e| e.to_string())?.map_err(notes_error)
 }
@@ -812,6 +788,15 @@ mod tests {
 
     use annotator_core::notes::{LlmEngine, NotesLang};
 
+    /// A queue that is never asked to transcribe.
+    fn idle_jobs(lib: &Library) -> Jobs {
+        Jobs::start(
+            lib.clone(),
+            Box::new(|| anyhow::bail!("no engines")),
+            Arc::new(|_| {}),
+        )
+    }
+
     struct EchoLlm;
     impl LlmEngine for EchoLlm {
         /// Puts the transcript it was given into the summary.
@@ -875,10 +860,12 @@ mod tests {
         let m = lib
             .create("T", Source::Recorded, "wav", None, Status::Ready)
             .unwrap();
-        let busy = Mutex::new(HashSet::new());
-        assert!(!detail(&lib, &busy, &m.id).unwrap().notes_busy);
-        busy.lock().unwrap().insert(m.id.clone());
-        assert!(detail(&lib, &busy, &m.id).unwrap().notes_busy);
+        let jobs = idle_jobs(&lib);
+        assert!(!detail(&lib, &jobs, &m.id).unwrap().notes_busy);
+        let claim = jobs.begin_notes(&m.id).unwrap();
+        assert!(detail(&lib, &jobs, &m.id).unwrap().notes_busy);
+        drop(claim);
+        assert!(!detail(&lib, &jobs, &m.id).unwrap().notes_busy);
     }
 
     #[test]
@@ -891,7 +878,7 @@ mod tests {
             .unwrap();
         fs::write(root.join(&m.id).join("transcript.json"), "{").unwrap();
 
-        let d = detail(&lib, &Mutex::new(HashSet::new()), &m.id).unwrap();
+        let d = detail(&lib, &idle_jobs(&lib), &m.id).unwrap();
         assert!(d.transcript.is_none());
         assert!(d.transcript_error.unwrap().contains("transcript.json"));
     }
@@ -906,7 +893,7 @@ mod tests {
         lib.save_transcript(&m.id, &crate::library::tests::transcript(&["spk0"]))
             .unwrap();
 
-        let d = detail(&lib, &Mutex::new(HashSet::new()), &m.id).unwrap();
+        let d = detail(&lib, &idle_jobs(&lib), &m.id).unwrap();
         assert!(d.transcript.is_some());
         assert!(d.transcript_error.is_none());
     }
@@ -983,7 +970,7 @@ mod tests {
         let notes = make_notes(&lib, &m.id, NotesLang::En, &EchoLlm, "some/model").unwrap();
         let meta = lib.delete_audio(&m.id).unwrap();
 
-        let d = detail(&lib, &Mutex::new(HashSet::new()), &m.id).unwrap();
+        let d = detail(&lib, &idle_jobs(&lib), &m.id).unwrap();
         assert_eq!(d.meta, MeetingView::from(meta.clone()));
         assert_eq!(d.transcript, Some(t.clone()));
         assert_eq!(d.transcript_error, None);

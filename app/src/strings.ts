@@ -129,6 +129,7 @@ export const S = {
   generateNotes: "Generate notes",
   regenerateNotes: "Regenerate",
   generatingNotes: "Generating notes…",
+  waitForNotes: "Wait for the notes to finish.",
   confirmRegenerateTitle: "Regenerate notes?",
   confirmRegenerateBody: "Your edits to the notes will be replaced.",
   notesOwner: "owner",

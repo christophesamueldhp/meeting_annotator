@@ -1,4 +1,6 @@
 //! Final-pass queue: one worker thread; engines are loaded on first use and kept.
+//! Also knows which meetings have notes being generated: notes and a final pass for the
+//! same meeting refuse each other, since the pass replaces the transcript the notes read.
 
 use std::any::Any;
 use std::collections::HashSet;
@@ -45,6 +47,20 @@ struct Shared {
     /// Queued and not started; removing an id here cancels it.
     pending: HashSet<String>,
     running: Option<(String, CancelToken)>,
+    /// Meetings whose notes are being generated.
+    notes: HashSet<String>,
+}
+
+/// Marks a meeting's notes as being generated until dropped.
+pub struct NotesClaim {
+    shared: Arc<Mutex<Shared>>,
+    id: String,
+}
+
+impl Drop for NotesClaim {
+    fn drop(&mut self) {
+        self.shared.lock().unwrap().notes.remove(&self.id);
+    }
 }
 
 pub struct Jobs {
@@ -85,6 +101,9 @@ impl Jobs {
             if shared.pending.contains(id) || is_running(&shared, id) {
                 bail!("This meeting is already being transcribed.");
             }
+            if shared.notes.contains(id) {
+                bail!("Notes for this meeting are being generated. Wait for them to finish.");
+            }
             let meta = self.library.queue_final_pass(id, num_speakers)?;
             shared.pending.insert(id.to_string());
             if let Err(e) = self.tx.send(id.to_string()) {
@@ -120,6 +139,26 @@ impl Jobs {
     pub fn is_busy(&self, id: &str) -> bool {
         let shared = self.shared.lock().unwrap();
         shared.pending.contains(id) || is_running(&shared, id)
+    }
+
+    /// Claims the meeting for generating notes; refused while a final pass is queued or
+    /// running and while notes are already being generated.
+    pub fn begin_notes(&self, id: &str) -> Result<NotesClaim> {
+        let mut shared = self.shared.lock().unwrap();
+        if shared.pending.contains(id) || is_running(&shared, id) {
+            bail!("This meeting is being transcribed. Wait for it to finish.");
+        }
+        if !shared.notes.insert(id.to_string()) {
+            bail!("Notes for this meeting are already being generated.");
+        }
+        Ok(NotesClaim {
+            shared: self.shared.clone(),
+            id: id.to_string(),
+        })
+    }
+
+    pub fn notes_busy(&self, id: &str) -> bool {
+        self.shared.lock().unwrap().notes.contains(id)
     }
 }
 
@@ -898,5 +937,59 @@ mod tests {
         assert!(s.jobs.enqueue(&m.id, Some(3)).is_err());
         assert!(!s.jobs.is_busy(&m.id));
         assert_eq!(s.lib.load(&m.id).unwrap(), deleted);
+    }
+
+    #[test]
+    fn a_final_pass_is_refused_while_notes_are_being_generated() {
+        let s = setup(None, false, false);
+        let m = meeting(&s.lib);
+        s.jobs.enqueue(&m.id, None).unwrap();
+        let ready = wait_for(&s.lib, &m.id, Status::Ready);
+
+        let claim = s.jobs.begin_notes(&m.id).unwrap();
+        assert!(s.jobs.notes_busy(&m.id));
+        let e = s.jobs.enqueue(&m.id, None).unwrap_err();
+        assert!(e.to_string().contains("Notes"), "{e}");
+        assert_eq!(s.lib.load(&m.id).unwrap(), ready);
+        assert!(!s.jobs.is_busy(&m.id));
+
+        drop(claim);
+        assert!(!s.jobs.notes_busy(&m.id));
+        s.jobs.enqueue(&m.id, None).unwrap();
+        wait_for(&s.lib, &m.id, Status::Ready);
+    }
+
+    #[test]
+    fn notes_are_refused_while_a_final_pass_is_queued_or_running() {
+        let (tx, rx) = mpsc::channel();
+        let s = setup(Some(rx), false, false);
+        let running = meeting(&s.lib);
+        let queued = meeting(&s.lib);
+        s.jobs.enqueue(&running.id, None).unwrap();
+        s.jobs.enqueue(&queued.id, None).unwrap();
+        wait_for(&s.lib, &running.id, Status::Transcribing);
+
+        for m in [&running, &queued] {
+            let e = s.jobs.begin_notes(&m.id).err().expect("refused");
+            assert!(e.to_string().contains("transcribed"), "{e}");
+            assert!(!s.jobs.notes_busy(&m.id));
+        }
+
+        tx.send(()).unwrap();
+        tx.send(()).unwrap();
+        wait_for(&s.lib, &queued.id, Status::Ready);
+        s.jobs.begin_notes(&running.id).unwrap();
+    }
+
+    #[test]
+    fn a_second_notes_request_is_refused_until_the_first_ends() {
+        let s = setup(None, false, false);
+        let m = meeting(&s.lib);
+        let other = meeting(&s.lib);
+        let first = s.jobs.begin_notes(&m.id).unwrap();
+        assert!(s.jobs.begin_notes(&m.id).is_err());
+        s.jobs.begin_notes(&other.id).unwrap();
+        drop(first);
+        s.jobs.begin_notes(&m.id).unwrap();
     }
 }
