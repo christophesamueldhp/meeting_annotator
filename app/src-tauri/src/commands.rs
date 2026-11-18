@@ -300,23 +300,13 @@ pub fn start_recording(
     if recording.is_some() {
         return Err(problem(anyhow::anyhow!("A recording is already running.")));
     }
-    let confirmed_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| problem(e.into()))?
-        .as_secs();
     let live = live_config(&state);
     let open = |id: &str, track, path: &Path, t0, system_sound| {
         let recorder = start_track(&app, track, path, t0, live.as_ref(), system_sound, id)?;
         Ok(Box::new(recorder) as Box<dyn Capture>)
     };
-    let (session, meta) = Session::start(
-        &state.library,
-        &title,
-        mode == Mode::Online,
-        confirmed_at,
-        &open,
-    )
-    .map_err(problem)?;
+    let (session, meta) =
+        Session::start(&state.library, &title, mode == Mode::Online, &open).map_err(problem)?;
     let result = RecordingStarted {
         device: session.device().to_string(),
         system_device: session.system_device().map(str::to_string),

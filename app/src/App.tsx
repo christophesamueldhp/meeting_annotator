@@ -11,7 +11,6 @@ import {
   type Retention,
   type Settings,
 } from "./api";
-import { Confirm } from "./components/Confirm";
 import { MicBlocked, RecordingElsewhere, RecordingPane, SystemAudioBlocked } from "./components/RecordingPane";
 import { ProgressPane } from "./components/ProgressPane";
 import { RetentionNotice } from "./components/RetentionNotice";
@@ -70,8 +69,6 @@ function Main() {
   const [micBlocked, setMicBlocked] = useState(false);
   const [systemBlocked, setSystemBlocked] = useState(false);
   const [mode, setMode] = useState<RecordingMode>(loadMode);
-  /** The mode of a recording that waits for the user's confirmation. */
-  const [confirmRecord, setConfirmRecord] = useState<RecordingMode | null>(null);
   const [strips, setStrips] = useState<Record<string, Strip>>({});
   const [settings, setSettings] = useState<Settings | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -119,9 +116,7 @@ function Main() {
     if (reaction.stop) void stopRecording(recording?.speakers ?? null);
   });
 
-  /** Runs once the user confirmed the participants were told. */
   async function startRecording(recordMode: RecordingMode) {
-    setConfirmRecord(null);
     setMicBlocked(false);
     setSystemBlocked(false);
     try {
@@ -208,7 +203,7 @@ function Main() {
       pane = (
         <SystemAudioBlocked
           onOpen={() => api.openSystemAudioSettings().catch(fail)}
-          onMicOnly={() => setConfirmRecord("in-person")}
+          onMicOnly={() => startRecording("in-person")}
           onDismiss={() => setSystemBlocked(false)}
         />
       );
@@ -269,7 +264,7 @@ function Main() {
         strips={strips}
         onSelect={setSelected}
         onModeChange={changeMode}
-        onRecord={() => setConfirmRecord(mode)}
+        onRecord={() => startRecording(mode)}
         onImport={importFile}
         onSettings={() => setSettingsOpen(true)}
       />
@@ -279,16 +274,6 @@ function Main() {
       )}
       {settings && !settings.retention_notice_answered && (
         <RetentionNotice retention={settings.retention} onAnswered={setSettings} onError={fail} />
-      )}
-      {confirmRecord && (
-        <Confirm
-          title={S.confirmRecordTitle}
-          body={S.confirmRecordBody}
-          confirmLabel={S.confirmRecordLabel}
-          focusCancel
-          onConfirm={() => startRecording(confirmRecord)}
-          onCancel={() => setConfirmRecord(null)}
-        />
       )}
       {toast && <Toast message={toast} onClose={() => setToast(null)} />}
     </div>
