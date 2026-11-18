@@ -3,7 +3,7 @@ import type { Retention } from "../api";
 import { S } from "../strings";
 import { Confirm } from "./Confirm";
 
-const RETENTIONS: Retention[] = ["days7", "days30", "days90", "never"];
+export const RETENTIONS: Retention[] = ["days7", "days30", "days90", "never"];
 
 interface Props {
   retention: Retention;

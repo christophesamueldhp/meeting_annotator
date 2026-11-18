@@ -1,6 +1,6 @@
 //! Tauri command and event layer; the logic lives in the other modules.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -593,6 +593,35 @@ pub fn set_retention(retention: Retention) -> Res<Settings> {
         ..Settings::load(&path)
     };
     settings.save(&path).map_err(err)?;
+    Ok(settings)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// For the first-launch notice: how many meetings would lose their audio now, per period.
+#[tauri::command(async)]
+pub fn retention_notice_counts(state: State<'_, AppState>) -> BTreeMap<Retention, usize> {
+    state.library.audio_due_counts(unix_now())
+}
+
+/// Deletes the due audio right away: the daily run has already passed for this launch.
+#[tauri::command(async)]
+pub fn answer_retention_notice(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    retention: Retention,
+) -> Res<Settings> {
+    let (settings, deleted) = state
+        .library
+        .answer_retention_notice(&Settings::default_path(), retention, unix_now())
+        .map_err(err)?;
+    for meta in deleted {
+        let _ = app.emit(MEETING_UPDATED, meta);
+    }
     Ok(settings)
 }
 
