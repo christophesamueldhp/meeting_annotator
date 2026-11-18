@@ -25,6 +25,7 @@ import { StatusPane } from "./components/StatusPane";
 import { Toast } from "./components/Toast";
 import { TranscriptPane } from "./components/TranscriptPane";
 import { meetingTitle } from "./format";
+import { choosePane } from "./lib/pane";
 import type { Strip } from "./lib/timeline";
 import { S } from "./strings";
 import { useEvent } from "./useEvent";
@@ -206,53 +207,62 @@ function Main() {
 
   const meta = meetings.find((m) => m.id === selected);
   let pane;
-  if (micBlocked) {
-    pane = <MicBlocked onOpen={() => api.openMicSettings().catch(fail)} onDismiss={() => setMicBlocked(false)} />;
-  } else if (systemBlocked) {
-    pane = (
-      <SystemAudioBlocked
-        onOpen={() => api.openSystemAudioSettings().catch(fail)}
-        onMicOnly={() => setConfirmRecord("in-person")}
-        onDismiss={() => setSystemBlocked(false)}
-      />
-    );
-  } else if (!meta) {
-    pane = <p className="empty lead">{S.empty}</p>;
-  } else if (recording?.id === meta.id) {
-    pane = (
-      <RecordingPane
-        title={meta.title}
-        device={recording.device}
-        systemDevice={recording.systemDevice}
-        live={recording.live}
-        startedAt={recording.startedAt}
-        speakers={recording.speakers}
-        onSpeakersChange={(n) => setRecording((r) => r && { ...r, speakers: n })}
-        onStop={stopRecording}
-        stopping={stopping}
-        onOpenSystemSettings={() => api.openSystemAudioSettings().catch(fail)}
-      />
-    );
-  } else if (meta.status === "recording") {
-    pane = <RecordingElsewhere key={meta.id} meta={meta} stopping={stopping} onStop={() => stopRecording(null)} />;
-  } else if (meta.status === "queued" || meta.status === "transcribing") {
-    pane = <ProgressPane meta={meta} progress={progress[meta.id]} onCancel={() => api.cancelJob(meta.id).catch(fail)} />;
-  } else if (meta.status === "ready") {
-    pane = (
-      <TranscriptPane
-        key={meta.id}
-        meta={meta}
-        settings={settings}
-        onError={fail}
-        onNotice={setToast}
-        onTranscribe={(n) => transcribe(meta.id, n)}
-        onDelete={() => remove(meta.id)}
-        onRenamed={(m) => setMeetings((list) => upsert(list, m))}
-        onSegmentsChanged={loadStrips}
-      />
-    );
-  } else {
-    pane = <StatusPane key={meta.id} meta={meta} onTranscribe={(n) => transcribe(meta.id, n)} onDelete={() => remove(meta.id)} />;
+  switch (choosePane({ micBlocked, systemBlocked, meta, recordingId: recording?.id ?? null })) {
+    case "mic-blocked":
+      pane = <MicBlocked onOpen={() => api.openMicSettings().catch(fail)} onDismiss={() => setMicBlocked(false)} />;
+      break;
+    case "system-blocked":
+      pane = (
+        <SystemAudioBlocked
+          onOpen={() => api.openSystemAudioSettings().catch(fail)}
+          onMicOnly={() => setConfirmRecord("in-person")}
+          onDismiss={() => setSystemBlocked(false)}
+        />
+      );
+      break;
+    case "empty":
+      pane = <p className="empty lead">{S.empty}</p>;
+      break;
+    case "recording":
+      pane = recording && meta && (
+        <RecordingPane
+          title={meta.title}
+          device={recording.device}
+          systemDevice={recording.systemDevice}
+          live={recording.live}
+          startedAt={recording.startedAt}
+          speakers={recording.speakers}
+          onSpeakersChange={(n) => setRecording((r) => r && { ...r, speakers: n })}
+          onStop={stopRecording}
+          stopping={stopping}
+          onOpenSystemSettings={() => api.openSystemAudioSettings().catch(fail)}
+        />
+      );
+      break;
+    case "recording-elsewhere":
+      pane = meta && <RecordingElsewhere key={meta.id} meta={meta} stopping={stopping} onStop={() => stopRecording(null)} />;
+      break;
+    case "progress":
+      pane = meta && <ProgressPane meta={meta} progress={progress[meta.id]} onCancel={() => api.cancelJob(meta.id).catch(fail)} />;
+      break;
+    case "transcript":
+      pane = meta && (
+        <TranscriptPane
+          key={meta.id}
+          meta={meta}
+          settings={settings}
+          onError={fail}
+          onNotice={setToast}
+          onTranscribe={(n) => transcribe(meta.id, n)}
+          onDelete={() => remove(meta.id)}
+          onMetaChanged={(m) => setMeetings((list) => upsert(list, m))}
+          onSegmentsChanged={loadStrips}
+        />
+      );
+      break;
+    case "status":
+      pane = meta && <StatusPane key={meta.id} meta={meta} onTranscribe={(n) => transcribe(meta.id, n)} onDelete={() => remove(meta.id)} />;
+      break;
   }
 
   return (
