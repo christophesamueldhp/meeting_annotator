@@ -10,7 +10,6 @@ _Avoid_: Recording (for the whole thing)
 
 **Recording**:
 The act of capturing a meeting's audio, from Record to Stop.
-_Avoid_: Capture
 
 **Track**:
 One audio source captured during a recording: the microphone or the system audio.
