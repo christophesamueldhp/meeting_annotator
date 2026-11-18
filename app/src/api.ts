@@ -87,12 +87,11 @@ export interface MeetingDetail {
   notes: StoredNotes | null;
   /** Notes are being generated, possibly by a request made before the meeting was reopened. */
   notes_busy: boolean;
+  /** Unix seconds; when the audio will be deleted automatically, if it will be. */
+  audio_deletion_at: number | null;
 }
 
 export type Retention = "days7" | "days30" | "days90" | "never";
-
-/** Days the audio of a meeting is kept; `null` for never deleting it. */
-export const RETENTION_DAYS: Record<Retention, number | null> = { days7: 7, days30: 30, days90: 90, never: null };
 
 export interface Settings {
   retention: Retention;

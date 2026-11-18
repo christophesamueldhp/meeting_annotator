@@ -101,6 +101,8 @@ pub struct MeetingDetail {
     notes: Option<StoredNotes>,
     /// Notes are being generated, possibly by a request made before the pane was reopened.
     notes_busy: bool,
+    /// When the audio will be deleted automatically (unix seconds), if it will be.
+    audio_deletion_at: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -111,7 +113,12 @@ pub struct RecordingStarted {
     live: bool,
 }
 
-fn detail(lib: &Library, jobs: &Jobs, id: &str) -> anyhow::Result<MeetingDetail> {
+fn detail(
+    lib: &Library,
+    jobs: &Jobs,
+    settings: &Settings,
+    id: &str,
+) -> anyhow::Result<MeetingDetail> {
     let meta = lib.load(id)?;
     let (transcript, transcript_error) = match lib.load_transcript(id) {
         Ok(t) => (t, None),
@@ -123,6 +130,10 @@ fn detail(lib: &Library, jobs: &Jobs, id: &str) -> anyhow::Result<MeetingDetail>
         .unwrap_or_default();
     let audio_path = lib.playback_path(&meta).to_string_lossy().into_owned();
     let notes = readable_notes(lib, id);
+    // The same conditions as the deletion run: answered notice, readable transcript.
+    let audio_deletion_at = (settings.retention_notice_answered && transcript.is_some())
+        .then(|| library::audio_due_at(&meta, settings.retention))
+        .flatten();
     Ok(MeetingDetail {
         meta: meta.into(),
         transcript,
@@ -131,6 +142,7 @@ fn detail(lib: &Library, jobs: &Jobs, id: &str) -> anyhow::Result<MeetingDetail>
         audio_path,
         notes,
         notes_busy: jobs.notes_busy(id),
+        audio_deletion_at,
     })
 }
 
@@ -228,7 +240,7 @@ pub fn list_meetings(state: State<AppState>) -> Res<Vec<MeetingView>> {
 
 #[tauri::command]
 pub fn get_meeting(state: State<AppState>, id: String) -> Res<MeetingDetail> {
-    detail(&state.library, &state.jobs, &id).map_err(err)
+    detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)
 }
 
 /// `async` so reading every transcript happens off the main thread.
@@ -515,7 +527,7 @@ pub fn rename_speaker(
         .library
         .rename_speaker(&id, &label, &name)
         .map_err(err)?;
-    detail(&state.library, &state.jobs, &id).map_err(err)
+    detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)
 }
 
 #[tauri::command]
@@ -532,7 +544,7 @@ pub fn move_segment(
             library::move_segment(t, index, label.as_deref(), &meta.speaker_names)
         })
         .map_err(err)?;
-    detail(&state.library, &state.jobs, &id).map_err(err)
+    detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)
 }
 
 #[tauri::command]
@@ -546,7 +558,7 @@ pub fn edit_segment_text(
         .library
         .edit_transcript(&id, |t| library::set_text(t, index, &text))
         .map_err(err)?;
-    detail(&state.library, &state.jobs, &id).map_err(err)
+    detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)
 }
 
 #[tauri::command]
@@ -566,9 +578,13 @@ pub fn delete_audio(state: State<AppState>, id: String) -> Res<MeetingView> {
     Ok(meta.into())
 }
 
+fn current_settings() -> Settings {
+    Settings::load(&Settings::default_path())
+}
+
 #[tauri::command]
 pub fn get_settings() -> Settings {
-    Settings::load(&Settings::default_path())
+    current_settings()
 }
 
 /// Changes only the retention period; the next daily deletion run uses it.
@@ -861,11 +877,23 @@ mod tests {
             .create("T", Source::Recorded, "wav", None, Status::Ready)
             .unwrap();
         let jobs = idle_jobs(&lib);
-        assert!(!detail(&lib, &jobs, &m.id).unwrap().notes_busy);
+        assert!(
+            !detail(&lib, &jobs, &Settings::default(), &m.id)
+                .unwrap()
+                .notes_busy
+        );
         let claim = jobs.begin_notes(&m.id).unwrap();
-        assert!(detail(&lib, &jobs, &m.id).unwrap().notes_busy);
+        assert!(
+            detail(&lib, &jobs, &Settings::default(), &m.id)
+                .unwrap()
+                .notes_busy
+        );
         drop(claim);
-        assert!(!detail(&lib, &jobs, &m.id).unwrap().notes_busy);
+        assert!(
+            !detail(&lib, &jobs, &Settings::default(), &m.id)
+                .unwrap()
+                .notes_busy
+        );
     }
 
     #[test]
@@ -878,7 +906,7 @@ mod tests {
             .unwrap();
         fs::write(root.join(&m.id).join("transcript.json"), "{").unwrap();
 
-        let d = detail(&lib, &idle_jobs(&lib), &m.id).unwrap();
+        let d = detail(&lib, &idle_jobs(&lib), &Settings::default(), &m.id).unwrap();
         assert!(d.transcript.is_none());
         assert!(d.transcript_error.unwrap().contains("transcript.json"));
     }
@@ -893,7 +921,7 @@ mod tests {
         lib.save_transcript(&m.id, &crate::library::tests::transcript(&["spk0"]))
             .unwrap();
 
-        let d = detail(&lib, &idle_jobs(&lib), &m.id).unwrap();
+        let d = detail(&lib, &idle_jobs(&lib), &Settings::default(), &m.id).unwrap();
         assert!(d.transcript.is_some());
         assert!(d.transcript_error.is_none());
     }
@@ -970,7 +998,7 @@ mod tests {
         let notes = make_notes(&lib, &m.id, NotesLang::En, &EchoLlm, "some/model").unwrap();
         let meta = lib.delete_audio(&m.id).unwrap();
 
-        let d = detail(&lib, &idle_jobs(&lib), &m.id).unwrap();
+        let d = detail(&lib, &idle_jobs(&lib), &Settings::default(), &m.id).unwrap();
         assert_eq!(d.meta, MeetingView::from(meta.clone()));
         assert_eq!(d.transcript, Some(t.clone()));
         assert_eq!(d.transcript_error, None);
@@ -985,5 +1013,38 @@ mod tests {
             export::export(&meta, &t, Some(&notes.notes), format, &path).unwrap();
             assert!(fs::metadata(&path).unwrap().len() > 0, "{name}");
         }
+    }
+
+    #[test]
+    fn detail_says_when_the_audio_will_be_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("meetings"));
+        let jobs = idle_jobs(&lib);
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let answered = |retention| Settings {
+            retention,
+            retention_notice_answered: true,
+        };
+        let at = |settings: &Settings| {
+            detail(&lib, &jobs, settings, &m.id)
+                .unwrap()
+                .audio_deletion_at
+        };
+
+        // Audio without a transcript is never deleted automatically.
+        assert_eq!(at(&answered(Retention::Days30)), None);
+        lib.save_transcript(&m.id, &crate::library::tests::transcript(&["spk0"]))
+            .unwrap();
+        assert_eq!(
+            at(&answered(Retention::Days30)),
+            Some(m.created_at + 30 * 86_400)
+        );
+        assert_eq!(at(&answered(Retention::Never)), None);
+        // Nothing is deleted before the first-launch notice was answered.
+        assert_eq!(at(&Settings::default()), None);
+        lib.delete_audio(&m.id).unwrap();
+        assert_eq!(at(&answered(Retention::Days30)), None);
     }
 }

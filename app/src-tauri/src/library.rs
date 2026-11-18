@@ -127,6 +127,15 @@ pub enum PassEnd {
     Interrupted,
 }
 
+/// When the audio of a meeting has outlived `retention` (unix seconds); never for audio
+/// that is kept forever or already deleted.
+pub fn audio_due_at(meta: &Meta, retention: Retention) -> Option<u64> {
+    let days = retention.days()?;
+    meta.audio_deleted_at
+        .is_none()
+        .then(|| meta.created_at + days * SECONDS_PER_DAY)
+}
+
 fn audio_in_use(status: Status) -> bool {
     matches!(
         status,
@@ -509,14 +518,13 @@ impl Library {
     /// Meetings whose audio has outlived `retention` at `now` (unix seconds). Only meetings
     /// with a readable transcript count, and never one that is recording or being transcribed.
     pub fn audio_due(&self, retention: Retention, now: u64) -> Vec<Meta> {
-        let Some(days) = retention.days() else {
+        if retention.days().is_none() {
             return Vec::new();
-        };
+        }
         let mut due = self.list().unwrap_or_default();
         due.retain(|m| {
-            m.audio_deleted_at.is_none()
+            audio_due_at(m, retention).is_some_and(|at| now >= at)
                 && !audio_in_use(m.status)
-                && now >= m.created_at + days * SECONDS_PER_DAY
                 && matches!(self.load_transcript(&m.id), Ok(Some(_)))
         });
         due
@@ -1812,5 +1820,18 @@ pub(crate) mod tests {
                 ..m
             }
         );
+    }
+
+    #[test]
+    fn audio_is_due_at_creation_plus_the_period_unless_kept_forever_or_already_deleted() {
+        let (_d, lib) = lib();
+        let m = aged(&lib, Status::Ready, 3, true);
+        assert_eq!(
+            audio_due_at(&m, Retention::Days7),
+            Some(m.created_at + 7 * DAY)
+        );
+        assert_eq!(audio_due_at(&m, Retention::Never), None);
+        let deleted = lib.delete_audio(&m.id).unwrap();
+        assert_eq!(audio_due_at(&deleted, Retention::Days7), None);
     }
 }

@@ -4,7 +4,6 @@ import { save } from "@tauri-apps/plugin-dialog";
 import {
   api,
   events,
-  RETENTION_DAYS,
   type ExportFormat,
   type MeetingDetail,
   type Meta,
@@ -35,7 +34,7 @@ const NEW_SPEAKER = "__new__";
 
 interface Props {
   meta: Meta;
-  /** Not loaded yet while `null`. */
+  /** Not loaded yet while `null`. A change reloads the meeting: the audio deletion date depends on it. */
   settings: Settings | null;
   onError: (e: unknown) => void;
   onNotice: (message: string) => void;
@@ -61,7 +60,7 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
   // `meta` changes whenever the backend reports an update, e.g. after "Transcribe again".
   useEffect(() => {
     api.getMeeting(meta.id).then(setDetail).catch(onError);
-  }, [meta]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [meta, settings]); // eslint-disable-line react-hooks/exhaustive-deps
   // Notes may finish after the user left and came back, when no request of this pane is waiting.
   useEvent(events.notesDone, (doneId) => {
     if (doneId === meta.id) api.getMeeting(meta.id).then(setDetail).catch(onError);
@@ -77,11 +76,9 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
   const id = meta.id;
   const audioDeletedNote = meta.audio_deleted_at !== null ? S.audioDeleted(formatLongDate(meta.audio_deleted_at)) : undefined;
   const audioDeleted = audioDeletedNote !== undefined;
-  const retentionDays = settings?.retention_notice_answered ? RETENTION_DAYS[settings.retention] : null;
+  // `detail` is reloaded a moment after the audio was deleted; until then it still holds a date.
   const audioDeletionNote =
-    !audioDeleted && retentionDays !== null
-      ? S.audioDeletionIn(daysUntilAudioDeletion(meta.created_at, retentionDays, Date.now() / 1000))
-      : null;
+    !audioDeleted && detail.audio_deletion_at !== null ? S.audioDeletionIn(daysUntilAudioDeletion(detail.audio_deletion_at, Date.now() / 1000)) : null;
   const colorOf = new Map(detail.speakers.map((s, i) => [s.label, speakerColor(i)]));
   // Nothing is highlighted until playback has started.
   const playingIndex = current > 0 || playing ? currentIndex(transcript.segments, current) : -1;
