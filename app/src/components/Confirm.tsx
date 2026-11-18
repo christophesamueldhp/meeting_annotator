@@ -6,13 +6,15 @@ interface Props {
   body: string;
   confirmLabel: string;
   danger?: boolean;
+  /** Focus Cancel first, so a held Enter key cannot confirm. */
+  focusCancel?: boolean;
   children?: ReactNode;
   onConfirm: () => void;
   onCancel: () => void;
 }
 
 /** In-app confirmation; the webview's confirm() dialog is not used. */
-export function Confirm({ title, body, confirmLabel, danger, children, onConfirm, onCancel }: Props) {
+export function Confirm({ title, body, confirmLabel, danger, focusCancel = danger, children, onConfirm, onCancel }: Props) {
   const [busy, setBusy] = useState(false);
   const titleId = useId();
 
@@ -32,7 +34,7 @@ export function Confirm({ title, body, confirmLabel, danger, children, onConfirm
         <p className="muted">{body}</p>
         {children}
         <div className="dialog-actions">
-          <button className="btn btn-secondary" onClick={onCancel} autoFocus={danger}>
+          <button className="btn btn-secondary" onClick={onCancel} autoFocus={focusCancel}>
             {S.cancel}
           </button>
           <button
@@ -41,7 +43,7 @@ export function Confirm({ title, body, confirmLabel, danger, children, onConfirm
               setBusy(true);
               onConfirm();
             }}
-            autoFocus={!danger}
+            autoFocus={!focusCancel}
             disabled={busy}
           >
             {confirmLabel}

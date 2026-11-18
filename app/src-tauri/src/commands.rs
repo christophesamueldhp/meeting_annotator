@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use annotator_core::models::ModelStore;
 use annotator_core::notes::openrouter::{NOTES_MODEL, NOTES_REASONING, OpenRouterLlm};
@@ -346,18 +346,15 @@ pub fn start_recording(
         return Err("A recording is already running.".into());
     }
     let lib = &state.library;
+    let confirmed_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| err(e.into()))?
+        .as_secs();
     let meta = lib
-        .create(&title, Source::Recorded, "wav", None, Status::Recording)
+        .create_recording(&title, mode == Mode::Online, confirmed_at)
         .map_err(err)?;
     let live = live_config(&state);
-    let started = match mode {
-        Mode::InPerson => Ok(meta.clone()),
-        Mode::Online => lib.update(&meta.id, |m| {
-            m.system_audio_file = Some(library::SYSTEM_AUDIO.into())
-        }),
-    }
-    .and_then(|meta| Ok((start_session(&app, lib, &meta, live.as_ref())?, meta)));
-    let (session, meta) = match started {
+    let session = match start_session(&app, lib, &meta, live.as_ref()) {
         Ok(v) => v,
         Err(e) => {
             let _ = lib.delete(&meta.id);

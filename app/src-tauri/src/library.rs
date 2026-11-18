@@ -63,6 +63,10 @@ pub struct Meta {
     /// When the audio files were removed (unix seconds); the transcript and notes stay.
     #[serde(default)]
     pub audio_deleted_at: Option<u64>,
+    /// When the user confirmed the participants were told about the recording (unix seconds);
+    /// absent in imported meetings and in recordings made before the confirmation existed.
+    #[serde(default)]
+    pub consent_confirmed_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -147,6 +151,40 @@ impl Library {
         original_name: Option<String>,
         status: Status,
     ) -> Result<Meta> {
+        self.create_with(title, source, audio_ext, original_name, status, |_| {})
+    }
+
+    /// A meeting about to be recorded, with a system-audio track when `online`.
+    pub fn create_recording(
+        &self,
+        title: &str,
+        online: bool,
+        consent_confirmed_at: u64,
+    ) -> Result<Meta> {
+        self.create_with(
+            title,
+            Source::Recorded,
+            "wav",
+            None,
+            Status::Recording,
+            |m| {
+                m.consent_confirmed_at = Some(consent_confirmed_at);
+                if online {
+                    m.system_audio_file = Some(SYSTEM_AUDIO.into());
+                }
+            },
+        )
+    }
+
+    fn create_with(
+        &self,
+        title: &str,
+        source: Source,
+        audio_ext: &str,
+        original_name: Option<String>,
+        status: Status,
+        adjust: impl FnOnce(&mut Meta),
+    ) -> Result<Meta> {
         fs::create_dir_all(&self.root)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let mut millis = now.as_millis() as u64;
@@ -158,7 +196,7 @@ impl Library {
                 Err(e) => return Err(e.into()),
             }
         };
-        let meta = Meta {
+        let mut meta = Meta {
             version: 1,
             id,
             title: title.to_string(),
@@ -173,7 +211,9 @@ impl Library {
             num_speakers: None,
             speaker_names: BTreeMap::new(),
             audio_deleted_at: None,
+            consent_confirmed_at: None,
         };
+        adjust(&mut meta);
         self.save(&meta)?;
         Ok(meta)
     }
@@ -1308,5 +1348,48 @@ pub(crate) mod tests {
         let loaded = lib.load(&m.id).unwrap();
         assert_eq!(loaded.title, "Old");
         assert_eq!(loaded.audio_deleted_at, None);
+    }
+
+    #[test]
+    fn a_recorded_meeting_holds_when_the_user_confirmed_participants_were_told() {
+        let (_d, lib) = lib();
+        let in_person = lib.create_recording("T", false, 1_800_000_000).unwrap();
+        assert_eq!(in_person.consent_confirmed_at, Some(1_800_000_000));
+        assert_eq!(in_person.system_audio_file, None);
+        assert_eq!(in_person.status, Status::Recording);
+        assert_eq!(lib.load(&in_person.id).unwrap(), in_person);
+
+        let online = lib.create_recording("T", true, 1_800_000_001).unwrap();
+        assert_eq!(online.consent_confirmed_at, Some(1_800_000_001));
+        assert_eq!(online.system_audio_file.as_deref(), Some(SYSTEM_AUDIO));
+        assert_eq!(lib.load(&online.id).unwrap(), online);
+    }
+
+    #[test]
+    fn an_imported_meeting_has_no_confirmation_time() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Imported, "m4a", None, Status::Queued)
+            .unwrap();
+        assert_eq!(lib.load(&m.id).unwrap().consent_confirmed_at, None);
+    }
+
+    #[test]
+    fn metadata_saved_before_the_recording_confirmation_existed_still_loads() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let old = format!(
+            r#"{{"version":1,"id":"{}","title":"Old","created_at":1700000000,"duration_s":12.5,
+            "source":"recorded","original_name":null,"audio_file":"audio.wav",
+            "system_audio_file":null,"status":"ready","error":null,"num_speakers":2,
+            "speaker_names":{{"spk0":"Budi"}},"audio_deleted_at":null}}"#,
+            m.id
+        );
+        fs::write(lib.root().join(&m.id).join(META), old).unwrap();
+        let loaded = lib.load(&m.id).unwrap();
+        assert_eq!(loaded.title, "Old");
+        assert_eq!(loaded.consent_confirmed_at, None);
     }
 }
