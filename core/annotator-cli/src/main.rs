@@ -60,7 +60,7 @@ struct AsrArgs {
     #[arg(long)]
     glossary: Option<PathBuf>,
     /// Parallel requests (OpenRouter engine only)
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = config::OPENROUTER_CONCURRENCY)]
     concurrency: usize,
 }
 
@@ -269,14 +269,8 @@ fn transcribe(
         },
     };
     let engine = asr_engine(store, args, config::default_final_model())?;
-    let diarizer = SherpaDiarizer::new(
-        &store.path("pyannote-seg-3.0")?,
-        &store.path("campplus-zh-en")?,
-        config::default_threads(),
-        config::DIAR_THRESHOLD,
-        config::MIN_CLUSTER_SECONDS,
-    );
-    let vad = SileroVad::new(&store.path("silero-vad")?)?;
+    let diarizer = SherpaDiarizer::from_store(store)?;
+    let vad = SileroVad::new(&store.path(config::VAD_MODEL)?)?;
     let engines = Engines {
         asr: engine.asr(),
         diarizer: &diarizer,
@@ -327,7 +321,7 @@ fn transcribe(
 
 fn live(store: &ModelStore, audio_path: &Path, args: &AsrArgs, speed: f64) -> Result<()> {
     let engine = asr_engine(store, args, config::LIVE_MODEL)?;
-    let vad = SileroStream::new(&store.path("silero-vad")?, 0.5, 10.0)?;
+    let vad = SileroStream::for_live_draft(&store.path(config::VAD_MODEL)?)?;
     let session = LiveSession::new(engine.asr(), Box::new(vad), asr_options(args)?);
     let result = run_live(session, audio_path, speed);
     engine.report_usage();

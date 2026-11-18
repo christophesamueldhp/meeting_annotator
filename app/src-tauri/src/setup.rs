@@ -58,7 +58,11 @@ fn required(asr: &Asr) -> Vec<&'static ModelFile> {
     if let Asr::Local = asr {
         keys.push(config::default_final_model());
     }
-    keys.extend(["silero-vad", "pyannote-seg-3.0", "campplus-zh-en"]);
+    keys.extend([
+        config::VAD_MODEL,
+        config::SEGMENTATION_MODEL,
+        config::EMBEDDING_MODEL,
+    ]);
     keys.into_iter()
         .map(|key| ModelStore::find(key).expect("registered model"))
         .collect()
@@ -66,7 +70,7 @@ fn required(asr: &Asr) -> Vec<&'static ModelFile> {
 
 fn label(key: &str) -> &'static str {
     match key {
-        "silero-vad" => "Voice detection",
+        config::VAD_MODEL => "Voice detection",
         k if k.starts_with("whisper") => "Speech recognition",
         _ => "Speaker separation",
     }
@@ -109,15 +113,18 @@ pub fn download_missing(
     Ok(())
 }
 
-/// The final-pass engines with the default models (the same wiring as the CLI).
+/// The final-pass engines with the default models.
 pub fn load_engines(store: &ModelStore, asr: &Asr) -> Result<LoadedEngines> {
     if !missing(store, asr).is_empty() {
         bail!("Speech models are missing. Quit and reopen the app to download them.");
     }
     let threads = config::default_threads();
-    // Concurrency matches the CLI defaults; local Whisper serializes anyway.
+    // Local Whisper serializes anyway.
     let (engine, concurrency): (Box<dyn AsrEngine>, usize) = match asr {
-        Asr::OpenRouter { api_key } => (Box::new(OpenRouterEngine::new(FINAL_MODEL, api_key)?), 4),
+        Asr::OpenRouter { api_key } => (
+            Box::new(OpenRouterEngine::new(FINAL_MODEL, api_key)?),
+            config::OPENROUTER_CONCURRENCY,
+        ),
         Asr::Local => {
             let key = config::default_final_model();
             (
@@ -129,14 +136,8 @@ pub fn load_engines(store: &ModelStore, asr: &Asr) -> Result<LoadedEngines> {
     Ok(LoadedEngines {
         asr: engine,
         concurrency,
-        diarizer: Box::new(SherpaDiarizer::new(
-            &store.path("pyannote-seg-3.0")?,
-            &store.path("campplus-zh-en")?,
-            threads,
-            config::DIAR_THRESHOLD,
-            config::MIN_CLUSTER_SECONDS,
-        )),
-        vad: Box::new(SileroVad::new(&store.path("silero-vad")?)?),
+        diarizer: Box::new(SherpaDiarizer::from_store(store)?),
+        vad: Box::new(SileroVad::new(&store.path(config::VAD_MODEL)?)?),
     })
 }
 
