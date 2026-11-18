@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::library::{Library, write_atomic};
 
 /// How long a meeting's audio is kept, counted from the meeting's creation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Retention {
     Days7,

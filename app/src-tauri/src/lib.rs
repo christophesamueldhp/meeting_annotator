@@ -120,6 +120,8 @@ pub fn run() {
             commands::delete_audio,
             commands::get_settings,
             commands::set_retention,
+            commands::retention_notice_counts,
+            commands::answer_retention_notice,
             commands::export_meeting,
             commands::generate_notes,
             commands::save_notes,

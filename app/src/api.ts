@@ -178,6 +178,8 @@ export const api = {
   deleteAudio: (id: string) => invoke<Meta>("delete_audio", { id }),
   getSettings: () => invoke<Settings>("get_settings"),
   setRetention: (retention: Retention) => invoke<Settings>("set_retention", { retention }),
+  retentionNoticeCounts: () => invoke<Record<Retention, number>>("retention_notice_counts"),
+  answerRetentionNotice: (retention: Retention) => invoke<Settings>("answer_retention_notice", { retention }),
   exportMeeting: (id: string, format: ExportFormat, path: string) =>
     invoke<void>("export_meeting", { id, format, path }),
   generateNotes: (id: string, lang: NotesLang) => invoke<StoredNotes>("generate_notes", { id, lang }),

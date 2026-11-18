@@ -17,6 +17,7 @@ import {
 import { Confirm } from "./components/Confirm";
 import { MicBlocked, RecordingElsewhere, RecordingPane, SystemAudioBlocked } from "./components/RecordingPane";
 import { ProgressPane } from "./components/ProgressPane";
+import { RetentionNotice } from "./components/RetentionNotice";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { SetupScreen } from "./components/SetupScreen";
 import { Sidebar } from "./components/Sidebar";
@@ -272,6 +273,9 @@ function Main() {
       <main className="pane">{pane}</main>
       {settingsOpen && settings && (
         <SettingsDialog retention={settings.retention} onSave={saveRetention} onCancel={() => setSettingsOpen(false)} />
+      )}
+      {settings && !settings.retention_notice_answered && (
+        <RetentionNotice retention={settings.retention} onAnswered={setSettings} onError={fail} />
       )}
       {confirmRecord && (
         <Confirm

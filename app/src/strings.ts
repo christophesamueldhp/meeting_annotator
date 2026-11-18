@@ -113,6 +113,16 @@ export const S = {
   retentionBody:
     "The audio of a transcribed meeting is deleted after this period, counted from the day of the meeting. Transcripts and notes stay.",
   retentions: { days7: "7 days", days30: "30 days", days90: "90 days", never: "Never" } as Record<Retention, string>,
+  retentionNoticeTitle: "Audio is now deleted automatically",
+  retentionNoticeBody:
+    "By default, the audio of a transcribed meeting is deleted 30 days after the meeting. Choose another period below if you prefer. Transcripts and notes stay. You can change this later in Settings.",
+  retentionNoticeCount: (meetings: number) =>
+    meetings === 0
+      ? "No meeting loses its audio now."
+      : meetings === 1
+        ? "1 meeting loses its audio as soon as you continue."
+        : `${meetings} meetings lose their audio as soon as you continue.`,
+  retentionNoticeConfirm: "Continue",
   notes: "Notes",
   notesLanguage: "Notes language",
   notesLangs: { id: "Indonesian", en: "English" },

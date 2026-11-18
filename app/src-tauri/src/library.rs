@@ -402,6 +402,36 @@ impl Library {
             .collect()
     }
 
+    /// How many meetings would lose their audio at `now` under each period.
+    pub fn audio_due_counts(&self, now: u64) -> BTreeMap<Retention, usize> {
+        [
+            Retention::Days7,
+            Retention::Days30,
+            Retention::Days90,
+            Retention::Never,
+        ]
+        .into_iter()
+        .map(|r| (r, self.audio_due(r, now).len()))
+        .collect()
+    }
+
+    /// Stores the answer to the first-launch retention notice, then deletes the audio that
+    /// is due. Nothing is deleted when the answer cannot be saved.
+    pub fn answer_retention_notice(
+        &self,
+        settings_path: &Path,
+        retention: Retention,
+        now: u64,
+    ) -> Result<(Settings, Vec<Meta>)> {
+        let settings = Settings {
+            retention,
+            retention_notice_answered: true,
+        };
+        settings.save(settings_path)?;
+        let deleted = self.delete_due_audio(&settings, now);
+        Ok((settings, deleted))
+    }
+
     /// An empty name removes the custom name, so the default label shows again.
     pub fn rename_speaker(&self, id: &str, label: &str, name: &str) -> Result<Meta> {
         let name = name.trim();
@@ -729,6 +759,66 @@ pub(crate) mod tests {
         assert!(lib.delete_due_audio(&settings, NOW).is_empty());
         assert!(lib.audio_path(&old).exists());
         assert_eq!(lib.load(&old.id).unwrap().audio_deleted_at, None);
+    }
+
+    #[test]
+    fn the_notice_counts_the_meetings_due_under_each_period() {
+        let (_d, lib) = lib();
+        assert!(lib.audio_due_counts(NOW).values().all(|&n| n == 0));
+        aged(&lib, Status::Ready, 3, true);
+        aged(&lib, Status::Ready, 8, true);
+        aged(&lib, Status::Ready, 31, true);
+        aged(&lib, Status::Failed, 400, false);
+        let counts = lib.audio_due_counts(NOW);
+        assert_eq!(counts[&Retention::Days7], 2);
+        assert_eq!(counts[&Retention::Days30], 1);
+        assert_eq!(counts[&Retention::Days90], 0);
+        assert_eq!(counts[&Retention::Never], 0);
+    }
+
+    #[test]
+    fn answering_the_notice_saves_the_choice_and_then_deletes_due_audio() {
+        let (d, lib) = lib();
+        let path = d.path().join("settings.json");
+        let young = aged(&lib, Status::Ready, 3, true);
+        let old = aged(&lib, Status::Ready, 8, true);
+        let (settings, deleted) = lib
+            .answer_retention_notice(&path, Retention::Days7, NOW)
+            .unwrap();
+        assert_eq!(settings, answered(Retention::Days7));
+        assert_eq!(Settings::load(&path), settings);
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].id, old.id);
+        assert!(!lib.audio_path(&old).exists());
+        assert!(lib.audio_path(&young).exists());
+    }
+
+    #[test]
+    fn answering_never_sets_the_flag_and_deletes_nothing() {
+        let (d, lib) = lib();
+        let path = d.path().join("settings.json");
+        let old = aged(&lib, Status::Ready, 400, true);
+        let (settings, deleted) = lib
+            .answer_retention_notice(&path, Retention::Never, NOW)
+            .unwrap();
+        assert!(settings.retention_notice_answered);
+        assert!(Settings::load(&path).retention_notice_answered);
+        assert!(deleted.is_empty());
+        assert!(lib.audio_path(&old).exists());
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_saved_deletes_nothing() {
+        let (d, lib) = lib();
+        let old = aged(&lib, Status::Ready, 400, true);
+        // A folder where the settings file should be makes the save fail.
+        let path = d.path().join("settings.json");
+        fs::create_dir(&path).unwrap();
+        assert!(
+            lib.answer_retention_notice(&path, Retention::Days7, NOW)
+                .is_err()
+        );
+        assert!(lib.audio_path(&old).exists());
     }
 
     #[test]
