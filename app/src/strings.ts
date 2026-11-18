@@ -89,6 +89,9 @@ export const S = {
       ? "1 clip could not be transcribed and is marked [not transcribed]."
       : `${n} clips could not be transcribed and are marked [not transcribed].`,
   speakerFor: (time: string) => `Speaker at ${time}`,
+  confirmRecordTitle: "Have you told everyone?",
+  confirmRecordBody: "Everyone in the meeting must know it is being recorded before you start.",
+  confirmRecordLabel: "They know, start recording",
   confirmRetranscribeTitle: "Transcribe again?",
   confirmRetranscribeBody: "Your edits to this transcript will be replaced.",
   confirmDeleteTitle: "Delete this meeting?",

@@ -19,6 +19,8 @@ export interface Meta {
   speaker_names: Record<string, string>;
   /** Unix seconds; set once the audio files were removed. The transcript and notes stay. */
   audio_deleted_at: number | null;
+  /** Unix seconds; when the user confirmed the participants were told about the recording. */
+  consent_confirmed_at: number | null;
 }
 
 export interface Segment {

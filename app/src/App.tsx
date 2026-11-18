@@ -14,6 +14,7 @@ import {
   type Retention,
   type Settings,
 } from "./api";
+import { Confirm } from "./components/Confirm";
 import { MicBlocked, RecordingElsewhere, RecordingPane, SystemAudioBlocked } from "./components/RecordingPane";
 import { ProgressPane } from "./components/ProgressPane";
 import { SettingsDialog } from "./components/SettingsDialog";
@@ -69,6 +70,8 @@ function Main() {
   const [micBlocked, setMicBlocked] = useState(false);
   const [systemBlocked, setSystemBlocked] = useState(false);
   const [mode, setMode] = useState<RecordingMode>(loadMode);
+  /** The mode of a recording that waits for the user's confirmation. */
+  const [confirmRecord, setConfirmRecord] = useState<RecordingMode | null>(null);
   const [strips, setStrips] = useState<Record<string, Strip>>({});
   const [settings, setSettings] = useState<Settings | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -121,7 +124,9 @@ function Main() {
     void stopRecording(recording?.speakers ?? null);
   });
 
+  /** Runs once the user confirmed the participants were told. */
   async function startRecording(recordMode: RecordingMode) {
+    setConfirmRecord(null);
     setMicBlocked(false);
     setSystemBlocked(false);
     try {
@@ -206,7 +211,7 @@ function Main() {
     pane = (
       <SystemAudioBlocked
         onOpen={() => api.openSystemAudioSettings().catch(fail)}
-        onMicOnly={() => startRecording("in-person")}
+        onMicOnly={() => setConfirmRecord("in-person")}
         onDismiss={() => setSystemBlocked(false)}
       />
     );
@@ -260,13 +265,23 @@ function Main() {
         strips={strips}
         onSelect={setSelected}
         onModeChange={changeMode}
-        onRecord={() => startRecording(mode)}
+        onRecord={() => setConfirmRecord(mode)}
         onImport={importFile}
         onSettings={() => setSettingsOpen(true)}
       />
       <main className="pane">{pane}</main>
       {settingsOpen && settings && (
         <SettingsDialog retention={settings.retention} onSave={saveRetention} onCancel={() => setSettingsOpen(false)} />
+      )}
+      {confirmRecord && (
+        <Confirm
+          title={S.confirmRecordTitle}
+          body={S.confirmRecordBody}
+          confirmLabel={S.confirmRecordLabel}
+          focusCancel
+          onConfirm={() => startRecording(confirmRecord)}
+          onCancel={() => setConfirmRecord(null)}
+        />
       )}
       {toast && <Toast message={toast} onClose={() => setToast(null)} />}
     </div>
