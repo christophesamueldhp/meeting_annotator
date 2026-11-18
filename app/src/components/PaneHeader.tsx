@@ -7,7 +7,7 @@ export function PaneHeader({ meta, extra = [] }: { meta: Meta; extra?: string[] 
   const details = [formatDateTime(meta.created_at)];
   if (meta.duration_s > 0) details.push(formatDuration(meta.duration_s));
   if (meta.original_name) details.push(meta.original_name);
-  if (meta.system_audio_file !== null) details.push(S.online);
+  if (meta.online) details.push(S.online);
   details.push(...extra);
   return (
     <div className="pane-title">

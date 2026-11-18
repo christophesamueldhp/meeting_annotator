@@ -183,7 +183,7 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
           </Menu>
           <Menu summaryClass="icon-btn" label={S.moreMenu} summary={<Icon name="more" />}>
             <button onClick={() => setRenaming(true)}>{S.renameMeeting}</button>
-            <button onClick={() => setDialog("retranscribe")} disabled={audioDeleted}>
+            <button onClick={() => setDialog("retranscribe")} disabled={!meta.can_transcribe}>
               {S.transcribeAgain}
             </button>
             {!audioDeleted && <button onClick={() => setDialog("deleteAudio")}>{S.deleteAudio}</button>}
@@ -261,7 +261,7 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
           }}
           onCancel={() => setDialog(null)}
         >
-          <SpeakersSelect value={speakers} onChange={setSpeakers} online={meta.system_audio_file !== null} />
+          <SpeakersSelect value={speakers} onChange={setSpeakers} online={meta.online} />
         </Confirm>
       )}
       {dialog === "deleteAudio" && (
