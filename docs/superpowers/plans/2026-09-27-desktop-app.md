@@ -1,4 +1,4 @@
-# Desktop App (Sub-project 2a) Implementation Plan
+# Desktop app (sub-project 2a) implementation plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -6,7 +6,7 @@
 
 **Architecture:** The Cargo workspace moves to the repo root so the new crate `app/src-tauri` (`annotator-app`) shares the build with `annotator-core`. The app crate is a library of window-independent modules (`library`, `recorder`, `jobs`, `setup`, `export`) plus a thin Tauri layer (`commands`, `lib.rs`). The React + TypeScript UI in `app/src` talks to it through Tauri commands and events.
 
-**Tech Stack:** Rust 2024, Tauri 2, cpal, hound, docx-rs, annotator-core (whisper-rs, sherpa-onnx, rubato); React 19, TypeScript, Vite.
+**Tech stack:** Rust 2024, Tauri 2, cpal, hound, docx-rs, annotator-core (whisper-rs, sherpa-onnx, rubato); React 19, TypeScript, Vite.
 
 **Spec:** `docs/superpowers/specs/2026-09-27-desktop-app-design.md`
 
@@ -49,7 +49,7 @@
 ### Task 1: Move the Cargo workspace to the repo root
 
 **Files:**
-- Move: `core/Cargo.toml` → `Cargo.toml`, `core/Cargo.lock` → `Cargo.lock`
+- Move: `core/Cargo.toml` to `Cargo.toml`, `core/Cargo.lock` to `Cargo.lock`
 - Modify: `.gitignore`, `eval/meeting_eval/parity.py:3`
 
 - [ ] **Step 1: Move the manifest and lockfile**
@@ -759,7 +759,7 @@ Commit message: `feat(app): scaffold the Tauri desktop app`
 
 ---
 
-### Task 5: `library` — meeting folders and metadata
+### Task 5: `library`, meeting folders and metadata
 
 **Files:**
 - Create: `app/src-tauri/src/library.rs`
@@ -1277,7 +1277,7 @@ Commit message: `feat(app): add segment move and text edit`
 
 ---
 
-### Task 7: `export` — Markdown, JSON, DOCX
+### Task 7: `export`: Markdown, JSON, DOCX
 
 **Files:**
 - Create: `app/src-tauri/src/export.rs`
@@ -1416,9 +1416,9 @@ Commit message: `feat(app): export transcripts to Markdown, JSON and Word`
 
 ---
 
-### Task 8: `recorder` — WAV sink and crash recovery
+### Task 8: `recorder`, WAV sink and crash recovery
 
-`WavSink` turns mono input at the device rate into a 16 kHz 16-bit mono WAV and flushes about once a second. Verified in the spike: hound's `flush()` also rewrites the RIFF and data sizes, so after a crash the file is readable up to the last flush; `recover()` adds whatever was written after it. A data-chunk size of 0 makes hound report 0 samples without an error, so recovery must rewrite it.
+`WavSink` turns mono input at the device rate into a 16 kHz 16-bit mono WAV and flushes about once a second. The spike verified that hound's `flush()` also rewrites the RIFF and data sizes, so after a crash the file is readable up to the last flush. `recover()` adds whatever was written after it. A data-chunk size of 0 makes hound report 0 samples without an error, so recovery must rewrite it.
 
 **Files:**
 - Create: `app/src-tauri/src/recorder.rs`
@@ -1662,7 +1662,7 @@ Commit message: `feat(app): add crash-safe WAV sink and recovery`
 
 ---
 
-### Task 9: `recorder` — microphone capture
+### Task 9: `recorder`, microphone capture
 
 The cpal callback only copies samples into a channel. A writer thread downmixes, writes through `WavSink`, reports the level about 10 times a second and reports errors. Stopping drops the stream, which closes the channel and lets the writer finish the file. `cpal::Stream` is `Send` on macOS (asserted inside cpal 0.18), so `Recorder` can live in Tauri state.
 
@@ -1834,7 +1834,7 @@ fn write_loop(
 - [ ] **Step 4: Run the tests and lint**
 
 Run: `cargo test -p annotator-app recorder && cargo clippy -p annotator-app --all-targets -- -D warnings`
-Expected: 8 tests pass, no warnings. (Real capture is checked in the Task 18 smoke test; don't start a capture from tests, it triggers the microphone permission prompt.)
+Expected: 8 tests pass, no warnings. (The Task 18 smoke test checks real capture. Don't start a capture from tests, because it triggers the microphone permission prompt.)
 
 - [ ] **Step 5: Stage**
 
@@ -1845,9 +1845,9 @@ Commit message: `feat(app): capture the default microphone with cpal`
 
 ---
 
-### Task 10: `jobs` — final-pass queue
+### Task 10: `jobs`, final-pass queue
 
-One worker thread runs final passes in FIFO order. Engines are loaded on the first job and kept; if loading fails, the job fails and the next job tries again.
+One worker thread runs final passes in FIFO order. The worker loads the engines on the first job and keeps them. If loading fails, the job fails and the next job tries again.
 
 **Files:**
 - Create: `app/src-tauri/src/jobs.rs`
@@ -2264,7 +2264,7 @@ Commit message: `feat(app): add final-pass job queue`
 
 ---
 
-### Task 11: `setup` — required models and engine loading
+### Task 11: `setup`, required models and engine loading
 
 **Files:**
 - Create: `app/src-tauri/src/setup.rs`
@@ -2423,7 +2423,7 @@ Commit message: `feat(app): add model setup and engine loading`
 
 ### Task 12: Tauri commands, state and startup
 
-Commands are synchronous, and Tauri runs synchronous commands on the main thread, so each one must stay short; anything long runs on its own `std::thread` (downloads) or in the job worker. `reqwest::blocking` must not be created inside an async runtime, so `ModelStore` is built in `run()` before the app starts, and the download thread builds its own.
+Commands are synchronous, and Tauri runs synchronous commands on the main thread, so each one must stay short. Anything long runs on its own `std::thread` (downloads) or in the job worker. `reqwest::blocking` must not be created inside an async runtime, so `run()` builds `ModelStore` before the app starts, and the download thread builds its own.
 
 **Files:**
 - Create: `app/src-tauri/src/commands.rs`
@@ -2807,9 +2807,9 @@ Commit message: `feat(app): wire commands, events and startup recovery`
 
 ---
 
-### Task 13: Frontend foundation — API, strings, formatting, styles, shared components
+### Task 13: Frontend foundation: API, strings, formatting, styles, shared components
 
-No JS test runner is added (spec §6). Frontend tasks are verified with `npm run typecheck` and `npm run build`, and the whole UI in the Task 17 smoke test.
+No JS test runner is added (spec §6). Frontend tasks are verified with `npm run typecheck` and `npm run build`. The Task 17 smoke test checks the whole UI.
 
 **Files:**
 - Create: `app/src/api.ts`, `app/src/useEvent.ts`, `app/src/format.ts`, `app/src/strings.ts`, `app/src/styles.css`
@@ -3564,7 +3564,7 @@ Commit message: `feat(app): add setup, recording, progress and status panes`
 
 ---
 
-### Task 15: Transcript pane — rename, move, edit, play, export
+### Task 15: Transcript pane: rename, move, edit, play, export
 
 **Files:**
 - Create: `app/src/components/TranscriptPane.tsx`
@@ -4088,7 +4088,7 @@ The user launches the app with `open "target/debug/bundle/macos/Meeting Annotato
 ANNOTATOR_MODELS_DIR=/tmp/annotator-empty-models "target/debug/bundle/macos/Meeting Annotator.app/Contents/MacOS/"*
 ```
 
-1. Empty models dir: the setup screen shows 4 rows; Download shows progress; quit mid-download and relaunch, Download resumes (progress starts above 0); after completion the library opens.
+1. Empty models directory: the setup screen shows 4 rows; Download shows progress; quit mid-download and relaunch, Download resumes (progress starts above 0); after completion the library opens.
 2. Normal launch: press Record; the macOS microphone prompt appears (first time); the timer runs, the meter moves, the title bar shows "● Recording". Speak for 30 s with a second voice if possible; press Stop; the meeting shows Queued/percentage, then the transcript.
 3. Rename a speaker chip; move a segment to another speaker and to "New speaker…"; edit a segment's text (Enter saves); click a timestamp and hear the audio from that point. Switch meetings and back: the edits persisted.
 4. Export Markdown, Word and JSON; open each file: names and edited text appear.

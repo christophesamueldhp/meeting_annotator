@@ -1,10 +1,10 @@
-# Meeting Notes Implementation Plan
+# Meeting notes implementation plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Generate structured, editable meeting notes (summary, decisions, action items, topics) from a finished transcript with an open-weight LLM on OpenRouter, in the CLI and the app, and pick the default model from a blind comparison.
 
-**Architecture:** A new `annotator-core` module `notes` defines `Notes`, an `LlmEngine` trait and `generate()`. An OpenRouter chat implementation shares one HTTP client (key, retries, usage) with the existing speech engine, which moves into `core/annotator-core/src/openrouter.rs`. The CLI gets `annotator notes`, which an eval tool runs over synthetic transcripts to compare models. The app stores `notes.json` per meeting, adds two commands, a Notes panel above the transcript, and includes the notes in exports.
+**Architecture:** A new `annotator-core` module `notes` defines `Notes`, an `LlmEngine` trait and `generate()`. An OpenRouter chat implementation shares one HTTP client (key, retries, usage) with the existing speech engine, which moves into `core/annotator-core/src/openrouter.rs`. The CLI gets `annotator notes`, which an eval tool runs over synthetic transcripts to compare models. The app stores `notes.json` per meeting, adds two commands and a Notes panel above the transcript, and includes the notes in exports.
 
 **Tech Stack:** Rust (`annotator-core`, `annotator-cli`, Tauri 2 app), React + TypeScript, Python 3 via `uv` for `eval/`.
 
@@ -16,7 +16,7 @@
 - Rust tools: `export PATH="/opt/homebrew/opt/rustup/bin:$PATH"` before `cargo`.
 - Python only through `uv` from `eval/` (`uv run pytest`, `uv run python -m ...`). Never `python`/`pip`.
 - Branch: `feat/meeting-notes`.
-- Subagents cannot run `git commit`: they `git add` the listed files and report; the controller commits. Every commit message ends with:
+- Subagents cannot run `git commit`. They `git add` the listed files and report, and the controller commits. Every commit message ends with:
   ```
   Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
   Claude-Session: https://claude.ai/code/session_01YBMHPbc9gAsU7LfMfuEwER
@@ -52,7 +52,7 @@
 
 ### Task 1: Shared OpenRouter client
 
-Behaviour-preserving refactor: the existing tests in `asr/openrouter.rs` must pass unchanged before and after.
+This is a behaviour-preserving refactor. The existing tests in `asr/openrouter.rs` must pass unchanged before and after.
 
 **Files:**
 - Create: `core/annotator-core/src/openrouter.rs`
@@ -181,7 +181,7 @@ impl Client {
 // MOVE HERE unchanged from `asr/openrouter.rs`: `fn retry_after_header` and `enum Attempt`.
 ```
 
-The two `MOVE HERE` comments are instructions, not code to keep: replace them with the moved code. Do not leave the comments in the file.
+The two `MOVE HERE` comments are instructions, not code to keep. Replace them with the moved code. Do not leave the comments in the file.
 
 - [ ] **Step 3: Make the speech engine use it**
 
@@ -997,11 +997,11 @@ Expected: builds, tests pass, no clippy output.
 
 - [ ] **Step 3: Check the error paths without a network call**
 
-Run: `./target/debug/annotator notes /nonexistent.json; echo "exit $?"` → `reading /nonexistent.json`, exit 1.
-Run: `mkdir -p target/tmp && echo '{}' > target/tmp/bad.json && ./target/debug/annotator notes target/tmp/bad.json; echo "exit $?"` → `parsing target/tmp/bad.json`, exit 1.
-Run: `./target/debug/annotator notes target/tmp/bad.json --lang fr; echo "exit $?"` → `unknown notes language 'fr'`, exit 1.
+Run: `./target/debug/annotator notes /nonexistent.json; echo "exit $?"`. Expected: `reading /nonexistent.json`, exit 1.
+Run: `mkdir -p target/tmp && echo '{}' > target/tmp/bad.json && ./target/debug/annotator notes target/tmp/bad.json; echo "exit $?"`. Expected: `parsing target/tmp/bad.json`, exit 1.
+Run: `./target/debug/annotator notes target/tmp/bad.json --lang fr; echo "exit $?"`. Expected: `unknown notes language 'fr'`, exit 1.
 
-(The live call is exercised in Task 6 by the comparison tool.)
+(The comparison tool exercises the live call in Task 6.)
 
 - [ ] **Step 4: Stage**
 
@@ -1070,7 +1070,7 @@ The `expected` files are exactly as given here. Matching (Task 6) checks that al
 }
 ```
 
-- [ ] **Step 3: `messy`**: office facilities meeting, about 25 minutes (`duration_s` 1450-1550, about 3,000 words), speakers Hendra (chairs), Lusi, Wawan, Tika. Indonesian. Content: whether to move the office from Kuningan to BSD (first agreed, reversed about 15 minutes later after Lusi reports the BSD costs: the final decision is to stay in Kuningan), outsourcing cleaning to PT Bersih Prima, parking problems, plus off-topic chatter (lunch, last night's football) of about 3 minutes in total. Add ASR-style errors: numbers as digits ("3 vendor", "15 juta"), Lusi's name once transcribed as "Lussy", a few misheard words ("perpanjang an", "parkiran" vs "parkir").
+- [ ] **Step 3: `messy`**: office facilities meeting, about 25 minutes (`duration_s` 1450-1550, about 3,000 words), speakers Hendra (chairs), Lusi, Wawan, Tika. Indonesian. Content: whether to move the office from Kuningan to BSD (first agreed, reversed about 15 minutes later after Lusi reports the BSD costs, and the final decision is to stay in Kuningan), outsourcing cleaning to PT Bersih Prima, parking problems, plus off-topic chatter (lunch, last night's football) of about 3 minutes in total. Add ASR-style errors: numbers as digits ("3 vendor", "15 juta"), Lusi's name once transcribed as "Lussy", a few misheard words ("perpanjang an", "parkiran" vs "parkir").
 
 `eval/notes/messy.expected.json`:
 ```json
@@ -1369,7 +1369,7 @@ Commit message: `feat(eval): compare notes models on synthetic transcripts`
 
 ### Task 7: Choose the default model (controller and user)
 
-Not for a subagent: it needs the API key, publishing an Artifact and the user's judgement.
+This task is not for a subagent, because it needs the API key, publishing an Artifact and the user's judgement.
 
 - [ ] **Step 1: Run the comparison**
 
@@ -1379,7 +1379,7 @@ cargo build --release -p annotator-cli
 cd eval && set -a; . "$HOME/Library/Application Support/meeting-annotator/.env"; set +a
 uv run python -m meeting_eval.notes --cli ../target/release/annotator --out "$CLAUDE_JOB_DIR/tmp/notes-cmp"
 ```
-Expected: 16 rows (4 models × 4 transcript/language runs), then `wrote …/blind.md and …/mapping.json`. A failed row is reported, not fatal; re-run that model once with `--models <id>` and a different `--out` before counting it as a failure. A row failing with `response without text` is not transient: reasoning models (`gpt-oss-120b`, `deepseek-v3.2`) can put the answer in `reasoning` with `content: null`, which the speech path avoids by sending `"reasoning": {"enabled": false}` (`asr/openrouter.rs`, `request_body`). Then add the same field to `chat_body` (and its test), rebuild and re-run all models so they stay comparable.
+Expected: 16 rows (4 models × 4 transcript/language runs), then `wrote …/blind.md and …/mapping.json`. A failed row is reported, not fatal; re-run that model once with `--models <id>` and a different `--out` before counting it as a failure. A row failing with `response without text` is not transient. Reasoning models (`gpt-oss-120b`, `deepseek-v3.2`) can put the answer in `reasoning` with `content: null`. The speech path avoids this by sending `"reasoning": {"enabled": false}` (`asr/openrouter.rs`, `request_body`). In that case, add the same field to `chat_body` (and its test), rebuild and re-run all models so they stay comparable.
 
 - [ ] **Step 2: Publish the blind page**
 
@@ -1389,7 +1389,7 @@ Build a self-contained HTML page from `blind.md` (one tab or section per transcr
 
 Map the user's picks through `mapping.json`. The model picked most often becomes `NOTES_MODEL`; ties go to the better recall total, then the lower cost. In `core/annotator-core/src/notes/openrouter.rs`, set `NOTES_MODEL` to the winner and `NOTES_MODELS` to `[winner, runner-up]`. Update the test JSON body in `sends_system_and_user_messages_and_returns_the_content` (model id and `name()` assertion) to the new default. In `eval/meeting_eval/notes.py`, leave `MODELS` as the four candidates (it is the comparison list).
 
-Run: `cargo test -p annotator-core notes 2>&1 | grep "test result"` → pass.
+Run: `cargo test -p annotator-core notes 2>&1 | grep "test result"`. Expected: pass.
 
 - [ ] **Step 4: Record and commit**
 
@@ -1575,7 +1575,7 @@ In `export.rs`'s tests, change every existing `export(&m, &t, Format::X, &path)`
     }
 ```
 
-Run: `cargo test export 2>&1 | grep -E "^error" | head -3` (in `app/src-tauri`) → compile errors on the new argument.
+Run: `cargo test export 2>&1 | grep -E "^error" | head -3` (in `app/src-tauri`). Expected: compile errors on the new argument.
 
 - [ ] **Step 2: Implement**
 
@@ -1821,7 +1821,7 @@ Commit message: `feat(app): generate and save meeting notes`
 
 ### Task 11: Notes panel in the UI
 
-No frontend test harness exists; the check is `tsc` plus the manual check in Task 12.
+No frontend test runner exists; the check is `tsc` plus the manual check in Task 12.
 
 **Files:**
 - Create: `app/src/components/NotesPanel.tsx`
@@ -2125,7 +2125,7 @@ cd app && npx tauri build --debug --bundles app
 The rebuild resets the system-audio and possibly microphone permission (see memory `rebuild-resets-audio-permission`). The user then:
 1. Opens a transcribed meeting, picks Indonesian, presses **Generate notes**; notes appear in about a minute.
 2. Edits a decision, clears an action item (it disappears), edits an owner.
-3. Presses **Regenerate** with English: a confirmation appears (notes were edited); after confirming, English notes replace them.
+3. Presses **Regenerate** with English. A confirmation appears because the notes were edited, and after the user confirms, English notes replace them.
 4. Exports Markdown and Word; both show the notes before the transcript.
 
 Record the outcome in spec §8 and set the status to `Implemented`.

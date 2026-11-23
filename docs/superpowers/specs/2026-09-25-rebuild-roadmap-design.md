@@ -1,4 +1,4 @@
-# Meeting Annotator Rebuild — Roadmap & Decisions
+# Meeting Annotator rebuild: roadmap & decisions
 
 **Date:** 2026-09-25
 **Status:** Approved (architecture and sub-project split)
@@ -6,7 +6,7 @@
 
 ## 1. Goal
 
-An on-device meeting annotator installed on each employee's laptop: audio → per-speaker transcript → meeting notes. Must be accurate for Indonesian, English and Indonesian–English code-switching, lightweight, fast, and easy to install for non-technical staff.
+An on-device meeting annotator installed on each employee's laptop. It turns audio into a per-speaker transcript and then into meeting notes. It must be accurate for Indonesian, English and Indonesian-English code-switching, lightweight, fast, and easy to install for non-technical staff.
 
 ## 2. Requirements (confirmed with the user)
 
@@ -21,14 +21,14 @@ An on-device meeting annotator installed on each employee's laptop: audio → pe
 
 ## 3. Key research findings (2026-09)
 
-- **ASR accuracy (Indonesian):** Qwen3-ASR-1.7B (Apache-2.0) FLEURS-id WER 5.16 ≈ Whisper large-v3 5.24; Qwen3-ASR-0.6B 7.92. Whisper large-v3-turbo is faster but reportedly weaker on lower-resource languages. Parakeet, Canary, Voxtral, SenseVoice, Moonshine and Kyutai do **not** support Indonesian. No public Indonesian–English code-switching benchmark exists → an internal test set is mandatory.
-- **Hardware:** Apple Silicon runs large models well above real time. CPU-only x86: Qwen3-ASR-1.7B int4 RTF ≈ 0.3, 0.6B ≈ 0.17 (Ryzen AI laptop); full Whisper large-v3 can be slower than real time. A GPU is optional.
-- **Quantization:** Whisper int8/q5 ≈ lossless, q4 costs ~2–5% relative WER. Qwen3-ASR: per-group int4 is fine; per-tensor int8 breaks the 1.7B model. Indonesian must be re-measured after quantizing.
-- **Diarization:** pyannote community-1 (CC-BY-4.0, redistributable) DER ≈ 11–17% on meeting audio. Chunked clustering during live capture is poor (38–56% DER) → provisional live labels, full re-diarization after the meeting. Assign ASR words to speakers by largest temporal overlap (WhisperX approach) using an exclusive (non-overlapping) diarization output.
-- **Online meetings:** capture mic ("me") and system audio ("others") as separate tracks; diarize only the system track. Needs echo handling when no headphones are used. macOS 14.4+: Core Audio process taps. Windows: WASAPI loopback.
-- **Python:** not an inference-speed bottleneck (engines are C++), but a distribution problem (PyTorch 0.5–4 GB, macOS notarization issues, poor installers). Successful OSS apps (Meetily, Vibe, Handy, Hyprnote) use Tauri + Rust + whisper.cpp/ONNX.
+- **ASR accuracy (Indonesian):** Qwen3-ASR-1.7B (Apache-2.0) scores FLEURS-id WER 5.16, about the same as Whisper large-v3 at 5.24; Qwen3-ASR-0.6B scores 7.92. Whisper large-v3-turbo is faster but reportedly weaker on lower-resource languages. Parakeet, Canary, Voxtral, SenseVoice, Moonshine and Kyutai do **not** support Indonesian. No public Indonesian-English code-switching benchmark exists, so an internal test set is mandatory.
+- **Hardware:** Apple Silicon runs large models well above real time. On CPU-only x86 (Ryzen AI laptop), Qwen3-ASR-1.7B int4 runs at RTF ≈ 0.3 and 0.6B at ≈ 0.17; full Whisper large-v3 can be slower than real time. A GPU is optional.
+- **Quantization:** Whisper int8/q5 is close to lossless, and q4 costs ~2 to 5% relative WER. For Qwen3-ASR, per-group int4 is fine; per-tensor int8 breaks the 1.7B model. Indonesian must be re-measured after quantizing.
+- **Diarization:** pyannote community-1 (CC-BY-4.0, redistributable) has a DER of about 11 to 17% on meeting audio. Chunked clustering during live capture is poor (38 to 56% DER), so live labels are provisional and the whole meeting is re-diarized afterward. Assign ASR words to speakers by largest temporal overlap (WhisperX approach) using an exclusive (non-overlapping) diarization output.
+- **Online meetings:** capture mic ("me") and system audio ("others") as separate tracks; diarize only the system track. It needs echo handling when no headphones are used. macOS 14.4+ uses Core Audio process taps; Windows uses WASAPI loopback.
+- **Python:** the engines are C++, so Python does not slow inference. It is a distribution problem (PyTorch 0.5 to 4 GB, macOS notarization issues, poor installers). Successful OSS apps (Meetily, Vibe, Handy, Hyprnote) use Tauri + Rust + whisper.cpp/ONNX.
 - **Other pitfalls:** Whisper hallucinates on silence (VAD + phrase filter, `condition_on_previous_text=False`); language auto-detect flips or confuses Malay (force `id`); Bluetooth headset mics drop to narrowband HFP; denoisers often hurt ASR accuracy; recordings must be crash-safe; `initial_prompt` biasing is limited to ~224 tokens.
-- **Legal:** UU PDP No. 27/2022 in force; GR 33/2026 sanctions from 2027-01-16. Requires consent/notice, visible recording indicator, retention limits and deletion covering derived data. Keeping data on-device avoids cross-border transfer rules.
+- **Legal:** UU PDP No. 27/2022 is in force, and GR 33/2026 sanctions apply from 2027-01-16. The law requires consent/notice, visible recording indicator, retention limits and deletion covering derived data. Keeping data on-device avoids cross-border transfer rules.
 
 ## 4. Target architecture
 
@@ -42,15 +42,15 @@ An on-device meeting annotator installed on each employee's laptop: audio → pe
                                               → word↔speaker alignment → transcript
                                               → LLM notes → export
   ```
-- **Storage:** local files: one folder per meeting with JSON metadata/transcript + audio (decided in 2a; SQLite only if cross-meeting search needs it); configurable auto-delete of raw audio.
+- **Storage:** local files, one folder per meeting with JSON metadata/transcript + audio (decided in 2a; SQLite only if cross-meeting search needs it); configurable auto-delete of raw audio.
 - **Python:** retained only for the offline evaluation harness (run via `uv`); never shipped to employees.
 
-## 5. Sub-projects (each gets its own spec → plan → implementation)
+## 5. Sub-projects (each gets its own spec, plan and implementation)
 
 | # | Sub-project | Output |
 |---|---|---|
 | 0 | Evaluation & model selection | Harness, datasets, benchmark report choosing default live/final models and diarization settings per hardware tier. Spec: `2026-09-25-eval-harness-design.md`. |
-| 1 | Core pipeline (Rust library + CLI) | `annotator transcribe meeting.wav` → per-speaker transcript (JSON/Markdown). |
+| 1 | Core pipeline (Rust library + CLI) | `annotator transcribe meeting.wav` produces a per-speaker transcript (JSON/Markdown). |
 | 2a | Desktop app (Tauri + React): record, transcribe, edit, export | Mic recording (crash-safe), file import, local final pass, speaker rename/segment editing, export (Markdown/DOCX/JSON). Spec: `2026-09-27-desktop-app-design.md`. |
 | 2b | Desktop app: online meetings | System-audio capture (dual track, "Saya"), live draft. |
 | 3 | Notes & release | LLM notes (llama.cpp or OpenAI-compatible endpoint, map-reduce), retention/consent settings, model download, signing/notarization, auto-update. |
@@ -61,7 +61,7 @@ The legacy backend, frontend and tests are removed when sub-project 1/2 replaces
 
 ## 6. Model decisions from sub-project 0 (provisional)
 
-Source: `eval/results/REPORT.md` (Apple Silicon M4 only). Provisional until internal Indonesian–English recordings are evaluated.
+Source: `eval/results/REPORT.md` (Apple Silicon M4 only). Provisional until internal Indonesian-English recordings are evaluated.
 
 | Tier | Final-pass ASR | Live ASR | Diarization |
 |---|---|---|---|
@@ -69,12 +69,12 @@ Source: `eval/results/REPORT.md` (Apple Silicon M4 only). Provisional until inte
 | Windows / x86 CPU-only | Deferred (user decision 2026-09-26); the Mac numbers rely on the Metal GPU and do not transfer. | Deferred | Deferred |
 
 Findings that shape sub-project 1:
-- Whisper clearly beats the available Qwen3-ASR sherpa-onnx int8 exports on Indonesian (CER 2.0 % vs 6.5–7.1 %). The community 1.7B export also leaks prompt markers and mis-detects Malay/Spanish.
+- Whisper beats the available Qwen3-ASR sherpa-onnx int8 exports on Indonesian (CER 2.0 % vs 6.5 to 7.1 %). The community 1.7B export also leaks prompt markers and mis-detects Malay/Spanish.
 - Automatic speaker counting with threshold clustering over-splits meetings (best AMI DER 34 %). The app should ask for the number of participants, and sub-project 1 must evaluate a stronger offline clustering (e.g., pyannote community-1 or small-cluster merging).
 
-OpenRouter ASR benchmark (sub-project 1, `eval/results/REPORT.md`): open-weight audio models on OpenRouter do not beat local Whisper on Indonesian. MiMo-v2.5 scores fleurs-id WER 7.2 % / CER 3.6 % and fleurs-en 3.5 % / 1.6 %; Voxtral-small is much weaker on Indonesian (fleurs-id 31.0 % / 23.0 %) despite a strong fleurs-en score (4.2 % / 2.2 %). Whisper large-v3 q5 local stays best on Indonesian (6.1 % / 1.9 %). Nemotron-3-Nano-Omni could not be benchmarked: its paid OpenRouter endpoint no longer exists, only a `:free` variant remains. Cloud ASR is not adopted as a result.
+OpenRouter ASR benchmark (sub-project 1, `eval/results/REPORT.md`): open-weight audio models on OpenRouter do not beat local Whisper on Indonesian. MiMo-v2.5 scores fleurs-id WER 7.2 % / CER 3.6 % and fleurs-en 3.5 % / 1.6 %; Voxtral-small is much weaker on Indonesian (fleurs-id 31.0 % / 23.0 %) despite a strong fleurs-en score (4.2 % / 2.2 %). Whisper large-v3 q5 local stays best on Indonesian (6.1 % / 1.9 %). Nemotron-3-Nano-Omni could not be benchmarked, because its paid OpenRouter endpoint no longer exists and only a `:free` variant remains. Cloud ASR is not adopted as a result.
 
-Superseded for the developer phase (user decision, recorded in `2026-09-27-desktop-app-design.md` §3 and `2026-09-26-core-pipeline-design.md` §4.3): the desktop app uses Whisper via OpenRouter (`openai/whisper-large-v3` final pass, `-turbo` live draft) whenever `OPENROUTER_API_KEY` is set, until a self-hosted inference server exists; local Whisper stays the fallback and the CLI default. Which ASR path ships to employees is still open.
+The ASR choices above are superseded for the developer phase (user decision, recorded in `2026-09-27-desktop-app-design.md` §3 and `2026-09-26-core-pipeline-design.md` §4.3). The desktop app uses Whisper via OpenRouter (`openai/whisper-large-v3` final pass, `-turbo` live draft) whenever `OPENROUTER_API_KEY` is set, until a self-hosted inference server exists; local Whisper stays the fallback and the CLI default. Which ASR path ships to employees is still open.
 
 ## 7. Cloud option: OpenRouter with open-weight models only (user decision 2026-09-26)
 

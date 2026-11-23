@@ -13,7 +13,7 @@
 **Environment notes:**
 - Rust tools: `export PATH="/opt/homebrew/opt/rustup/bin:$PATH"` before `cargo`.
 - Branch: `fix/2b-smoke-test` (all work is committed there).
-- The spike recording is `~/Library/Application Support/meeting-annotator/meetings/1791001848701` (mic `audio.wav`, `system.wav`, 33 s; remote speech at 0–8 s and 26–33 s, owner speech at 9–24 s). It is the user's recording: never copy it into the repo.
+- The spike recording is `~/Library/Application Support/meeting-annotator/meetings/1791001848701` (mic `audio.wav`, `system.wav`, 33 s; remote speech at 0 to 8 s and 26 to 33 s, owner speech at 9 to 24 s). It is the user's recording. Never copy it into the repo.
 - Every commit message ends with:
   ```
   Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -252,7 +252,7 @@ fn aec_error(e: sonora::Error) -> Error {
 Run: `cargo test -p annotator-core --lib aec`
 Expected: 4 passed.
 
-If `leaves_the_mic_alone_when_the_reference_never_reaches_it` or the owner check in `cancels_a_delayed_echo_and_keeps_the_owner` fails, do not loosen the threshold: report the measured dB to the controller. It means AEC would damage the owner's speech (headphone case, spec §5) and needs a decision.
+If `leaves_the_mic_alone_when_the_reference_never_reaches_it` or the owner check in `cancels_a_delayed_echo_and_keeps_the_owner` fails, do not loosen the threshold. Report the measured dB to the controller. It means AEC would damage the owner's speech (headphone case, spec §5) and needs a decision.
 
 - [ ] **Step 6: Run the whole crate and clippy**
 
@@ -318,7 +318,7 @@ Pass criteria (spec §7 step 1):
 
 - [ ] **Step 3: Decide and clean up**
 
-Delete the example: `rm core/annotator-core/examples/aec_check.rs` (and the `examples/` folder if empty). Report the printed numbers to the controller. If any criterion fails, stop here: the controller decides with the user whether to switch to `webrtc-audio-processing` (spec §3). Nothing to commit in this task.
+Delete the example: `rm core/annotator-core/examples/aec_check.rs` (and the `examples/` folder if empty). Report the printed numbers to the controller. If any criterion fails, stop here. The controller decides with the user whether to switch to `webrtc-audio-processing` (spec §3). This task has nothing to commit.
 
 ---
 
@@ -420,7 +420,7 @@ In `run`, dual-track branch, right after `warn_if_too_long(audio::seconds(len), 
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cargo test --workspace && cargo clippy --workspace --all-targets`
-Expected: all pass (the CLI and app compile because they use `..Options::default()` or are updated in Task 4; if `annotator-cli` fails to compile on the missing `echo` field, add `echo: Options::default().echo,` to its `Options { ... }` literal now and replace it in Task 4), no clippy warnings.
+Expected: all tests pass and clippy reports no warnings. The CLI and app compile because they use `..Options::default()` or are updated in Task 4. If `annotator-cli` fails to compile on the missing `echo` field, add `echo: Options::default().echo,` to its `Options { ... }` literal now and replace it in Task 4.
 
 - [ ] **Step 5: Commit**
 
@@ -509,7 +509,7 @@ In `stages`, after `diarize: "Finding speakers",`:
     echo: "Removing echo",
 ```
 
-The stage order in the pipeline is decode → echo → vad/diarize → transcribe; the progress pane looks labels up by key, so nothing else changes.
+The pipeline runs the stages in this order: decode, echo, vad/diarize, transcribe. The progress pane looks labels up by key, so nothing else changes.
 
 - [ ] **Step 2: Verify and commit**
 
@@ -730,11 +730,11 @@ cd app && npx tauri build --debug --bundles app && cd ..
 cargo build --release -p annotator-cli
 ```
 
-Rebuilding resets the system-audio permission (ad-hoc signature): the user quits the app, removes "Meeting Annotator" with "−" under Settings → Screen & System Audio Recording, reopens it and allows the prompt on the first Online Record.
+Rebuilding resets the system-audio permission because the app has an ad-hoc signature. The user quits the app, removes "Meeting Annotator" with "−" under Settings → Screen & System Audio Recording, reopens it and allows the prompt on the first Online Record.
 
 - [ ] **Step 2: The user records the script**
 
-Protocol (spec §6.2), Online, laptop speakers, no headphones: start a YouTube video with speech and press Record; video alone 20 s; pause, read sentences 1–2; resume, read 3–4 over the video; pause, read 5; Stop. Show the user the 5 sentences from `eval/echo/script.txt`. Note the new meeting folder (the newest under `~/Library/Application Support/meeting-annotator/meetings`) and check that its `system.wav` is larger than 44 bytes.
+Protocol (spec §6.2): Online, laptop speakers, no headphones. Start a YouTube video with speech and press Record; let the video play alone for 20 s; pause it and read sentences 1 and 2; resume it and read 3 and 4 over the video; pause it and read 5; press Stop. Show the user the 5 sentences from `eval/echo/script.txt`. Note the new meeting folder (the newest under `~/Library/Application Support/meeting-annotator/meetings`) and check that its `system.wav` is larger than 44 bytes.
 
 - [ ] **Step 3: Measure**
 
@@ -770,7 +770,7 @@ git add docs/superpowers/specs/2026-10-03-echo-cancellation-design.md core/annot
 git commit -m "docs: record echo cancellation measurements and chosen defaults"
 ```
 
-(Only the files that changed.)
+Add only the files that changed.
 
 ---
 
@@ -779,5 +779,5 @@ git commit -m "docs: record echo cancellation measurements and chosen defaults"
 - [ ] **Step 1:** If Task 7 changed a default, rebuild the app (and redo the permission reset from Task 7 Step 1).
 - [ ] **Step 2:** Online meeting through laptop speakers, about 1 minute with the owner talking between video passages: the final transcript has no echo segments under `Saya`, and the progress pane showed "Removing echo".
 - [ ] **Step 3:** Online meeting of about 10 minutes (a long video with occasional owner remarks): no echo under `Saya` near the end (clock drift, spec §5).
-- [ ] **Step 4:** Pending 2b checks: permission switched off (all-zero system track → mic-only transcript with speakers separated, the "System audio wasn't recorded" notice, and the "No system audio yet" hint during recording); Wi-Fi off during a recording ("Live draft unavailable", recording continues, the final transcript includes the offline part).
+- [ ] **Step 4:** Pending 2b checks. With the permission switched off, the system track is all zeros, and the app gives a mic-only transcript with speakers separated, the "System audio wasn't recorded" notice, and the "No system audio yet" hint during recording. With Wi-Fi off during a recording, the app shows "Live draft unavailable", the recording continues, and the final transcript includes the offline part.
 - [ ] **Step 5:** Record the results in the spec's "As built" and commit.

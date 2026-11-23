@@ -1,4 +1,4 @@
-# Sub-project 2a — Desktop App: Record, Transcribe, Edit, Export
+# Sub-project 2a: Desktop app (record, transcribe, edit, export)
 
 **Date:** 2026-09-27
 **Status:** Implemented (sub-project 2a)
@@ -77,7 +77,7 @@ Each module has one job. Everything except `commands.rs` is testable without a w
 | Module | Responsibility |
 |---|---|
 | `library.rs` | Meeting folders: create, list, load, save and delete. Atomic JSON writes. Applies speaker names. |
-| `recorder.rs` | `cpal` input stream → writer thread: downmix to mono, resample to 16 kHz with a new chunked `annotator_core::audio::StreamResampler` (its output equals the one-shot `resample`), write 16-bit PCM WAV with `hound`, and flush every second. Emits mic level about 10×/s. Also provides `recover(path)`, which repairs the WAV header of a truncated recording. |
+| `recorder.rs` | A `cpal` input stream feeds a writer thread that downmixes to mono, resamples to 16 kHz with a new chunked `annotator_core::audio::StreamResampler` (its output equals the one-shot `resample`), writes 16-bit PCM WAV with `hound`, and flushes every second. Emits the mic level about 10 times a second. Also provides `recover(path)`, which repairs the WAV header of a truncated recording. |
 | `jobs.rs` | One worker thread with a FIFO queue of final-pass jobs. Loads the Whisper engine, diarizer and VAD once, on first use, and keeps them. Runs `pipeline::run` with a `CancelToken` per job, forwards `pipeline::Event`s, and saves the transcript. |
 | `setup.rs` | Lists the required models that are missing or unverified, and downloads them with progress through `ModelStore`. |
 | `export.rs` | Markdown and JSON via `Transcript::to_markdown` and `Transcript::to_json`, after applying speaker names. DOCX via `docx-rs`. |
@@ -115,7 +115,7 @@ meetings/1790446534123/
 
 - The frontend formats `title` in the local time zone when creating a recording. An import uses the file name without its extension. `original_name` is set for imports.
 - `status` is one of `recording`, `recovered`, `queued`, `transcribing`, `ready`, `failed`, `cancelled`. `error` holds the message when `status` is `failed`.
-- `speaker_names` maps the pipeline's labels (`spk0`, `spk1`, …) to display names. A label without a name is shown as "Speaker N" (`spk0` → "Speaker 1"). Renaming never changes `transcript.json`, so the original labels survive.
+- `speaker_names` maps the pipeline's labels (`spk0`, `spk1`, …) to display names. A label without a name is shown as "Speaker N" (`spk0` becomes "Speaker 1"). Renaming never changes `transcript.json`, so the original labels survive.
 - Moving a segment and editing its text change `transcript.json` directly. A new speaker gets the next free label (`spkN`).
 - Every write goes to a temporary file in the same folder and is then renamed over the target, so a crash never leaves half-written JSON.
 - Deleting a meeting removes its whole folder, including derived data.
@@ -167,7 +167,7 @@ React and TypeScript. The mockups are in the brainstorming artifact (Screens for
   - elapsed time
   - mic level meter
   - input device name
-  - a Speakers selector (Auto, 2–10)
+  - a Speakers selector (Auto, 2 to 10)
   - a Stop button
   - the notice "Let everyone in the meeting know it is being recorded."
   
@@ -187,7 +187,7 @@ The rule is that recorded audio is never lost.
 
 | Case | Behaviour |
 |---|---|
-| Microphone permission denied | Message plus a button that opens System Settings → Privacy & Security → Microphone. `NSMicrophoneUsageDescription` is set in the app's Info.plist. A recording that caught only exact zeros on the mic and kept no system audio is deleted at Stop (added 2026-10-03) |
+| Microphone permission denied | Message plus a button that opens the Microphone pane under Privacy & Security in System Settings. `NSMicrophoneUsageDescription` is set in the app's Info.plist. A recording that caught only exact zeros on the mic and kept no system audio is deleted at Stop (added 2026-10-03) |
 | No input device | Record shows an error; nothing is created |
 | Device disconnected or write error while recording | Recording stops and the audio written so far is kept. The meeting is queued for transcription with a warning |
 | App crash or force-quit while recording | On the next launch, meetings in `recording` get their WAV header repaired and become `recovered` |
@@ -204,12 +204,12 @@ Test-first for the Rust modules:
   - create, list, load and delete
   - atomic writes, including that a leftover temporary file is ignored
   - speaker names are applied to exports
-  - status transitions at startup (recording → recovered, transcribing → failed)
+  - status transitions at startup (recording to recovered, transcribing to failed)
 - **`recorder` writer (fed synthetic samples, without `cpal`):** a 48 kHz stereo input produces a 16 kHz mono WAV of the right length. `recover()` restores a file whose header sizes are zero or stale.
 - **`jobs` (fake `AsrEngine`, `Diarizer` and `VoiceDetector`):**
-  - queued → transcribing → ready
-  - cancel while running → cancelled
-  - an engine error → failed with its message
+  - queued, then transcribing, then ready
+  - cancel while running ends as cancelled
+  - an engine error ends as failed with its message
   - progress events arrive in order
 - **`export`:** Markdown and JSON use the renamed speakers. The DOCX file is a valid zip whose `word/document.xml` contains the names and the text.
 - **Core:** the progress callback, tested with `httpmock`, reports increasing byte counts that end at the file size, including on resume.
@@ -234,4 +234,4 @@ Test-first for the Rust modules:
 - **Recording errors.** The backend only reports `recording-error`; the UI calls `stop_recording` when it arrives (a callback can't join its own writer thread). CPU-overload xruns are not reported, so a busy machine doesn't end a recording.
 - **Re-runs.** A cancelled or failed "Transcribe again" keeps the previous transcript (status `ready` with a note in `error`); a successful re-run clears custom speaker names.
 - **Crash-safety details.** The WAV header is written at creation, so even a crash in the first second leaves a recoverable file. Job panics fail only that job. Library writes are serialized with a lock shared by the job worker and the commands.
-- **Smoke test (2026-09-27).** Recording, crash recovery, and transcription with local Whisper and with OpenRouter (MiMo-v2.5) were checked on a Mac. Not yet confirmed on real hardware: what macOS does when microphone access is off. CoreAudio may deliver silence instead of an error, in which case the "Microphone access is off" screen never appears; fixing that needs an AVFoundation permission check (a new dependency) or a silence heuristic.
+- **Smoke test (2026-09-27).** Recording, crash recovery, and transcription with local Whisper and with OpenRouter (MiMo-v2.5) were checked on a Mac. What macOS does when microphone access is off is not yet confirmed on real hardware. CoreAudio may deliver silence instead of an error, in which case the "Microphone access is off" screen never appears; fixing that needs an AVFoundation permission check (a new dependency) or a silence heuristic.

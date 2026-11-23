@@ -1,4 +1,4 @@
-# Online Meetings and Live Draft (Sub-project 2b) Implementation Plan
+# Online meetings and live draft (sub-project 2b) implementation plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -21,7 +21,7 @@
 - Minimal code: nothing beyond the task. Comments only where the reason isn't obvious. Match the surrounding style.
 - Tests first; run them and see them fail before implementing.
 - Never start a real audio capture from tests (it triggers macOS permission prompts). Real capture is checked in the Task 7 smoke test.
-- The repository sits on iCloud Desktop. If `cargo test` fails on files named `* 2.rs` (iCloud duplicates), stop and report; don't delete them yourself.
+- The repository is on iCloud Desktop. If `cargo test` fails on files named `* 2.rs` (iCloud duplicates), stop and report; don't delete them yourself.
 
 ## File map
 
@@ -808,7 +808,7 @@ Commit message: `feat(app): add the live-draft thread`
 - Modify: `app/src-tauri/src/lib.rs` (register `open_system_audio_settings`)
 - Modify: `app/src-tauri/Info.plist`
 
-No unit tests: this is the Tauri layer (spec §6). It is verified by building, clippy, the full test suite and the Task 7 smoke test.
+This task has no unit tests, because it is the Tauri layer (spec §6). Building, clippy, the full test suite and the Task 7 smoke test verify it.
 
 - [ ] **Step 1: Imports, constants and state**
 
@@ -1112,7 +1112,7 @@ Commit message: `feat(app): record online meetings with a live draft`
 
 ---
 
-### Task 6: UI — mode choice, meters, live draft, system-audio permission
+### Task 6: UI for mode choice, meters, live draft and system-audio permission
 
 **Files:**
 - Modify: `app/src/api.ts`, `app/src/strings.ts`, `app/src/styles.css`, `app/src/App.tsx`, `app/src/components/Sidebar.tsx`, `app/src/components/RecordingPane.tsx`, `app/src/components/SpeakersSelect.tsx`, `app/src/components/StatusPane.tsx`, `app/src/components/TranscriptPane.tsx`
@@ -1544,7 +1544,7 @@ Commit message: `feat(app): online mode, live draft and system-audio permission 
 
 ### Task 7: Smoke test, docs and memory
 
-The smoke test needs a person at the Mac (audio, clicks, permission prompts). The controller asks the user to run it and report each step; nothing is marked done without that report.
+The smoke test needs a person at the Mac (audio, clicks, permission prompts). The controller asks the user to run it and report each step, and marks nothing done without that report.
 
 - [ ] **Step 1: Build and launch from the repo** (so `.env` with the OpenRouter key is found)
 
@@ -1556,7 +1556,7 @@ cd app && npm run tauri dev
 
 1. Online, with headphones, while a video plays: the draft shows "Others" lines and "Saya" lines for your own speech; the final transcript has "Saya" and remote speakers.
 2. Online without headphones: the draft may repeat remote speech under "Saya"; the final transcript drops that echo.
-3. Deny system-audio permission (System Settings → Privacy & Security → Screen & System Audio Recording): the blocked pane appears, or note that the system track is silent instead; "Continue with mic only" records.
+3. Deny system-audio permission in System Settings, under Privacy & Security, Screen & System Audio Recording. The blocked pane appears, or note that the system track is silent instead. "Continue with mic only" records.
 4. Turn Wi-Fi off during a recording: "Live draft unavailable" appears and recording continues; after Wi-Fi returns, new lines appear.
 5. Quit during an Online recording: after reopening, the meeting is Recovered and both `audio.wav` and `system.wav` are in its folder.
 6. In person still works as in 2a (no draft labels, one meter).
