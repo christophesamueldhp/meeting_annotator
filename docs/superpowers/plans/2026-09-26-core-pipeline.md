@@ -1,15 +1,15 @@
-# Core Pipeline (Rust library + CLI) Implementation Plan
+# Core pipeline (Rust library + CLI) implementation plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build `core/`: a Rust library (`annotator-core`) that turns meeting audio into a speaker-attributed transcript (final pass plus a live draft API), and a CLI (`annotator`) that exercises it with local Whisper or OpenRouter (open-weight models only).
+**Goal:** Build `core/`, which holds a Rust library (`annotator-core`) that turns meeting audio into a speaker-attributed transcript (final pass plus a live draft API), and a CLI (`annotator`) that exercises it with local Whisper or OpenRouter (open-weight models only).
 
 **Architecture:**
-- Final pass: decode → Silero VAD → sherpa-onnx diarization → build per-speaker clips (≤ 30 s) → transcribe each clip with a pluggable `AsrEngine` → filter hallucinations → export.
-- Dual-track recordings: the mic track is labelled "Saya", only the system track is diarized, and echoed mic speech is removed.
+- The final pass decodes the audio, runs Silero VAD, runs sherpa-onnx diarization, builds per-speaker clips (≤ 30 s), transcribes each clip with a pluggable `AsrEngine`, filters hallucinations, then exports.
+- For dual-track recordings, the pipeline labels the mic track "Saya", diarizes only the system track, and removes echoed mic speech.
 - Every engine is a trait (`AsrEngine`, `Diarizer`, `VoiceDetector`, `StreamingVad`), so the pipeline is unit-tested with fakes and the models stay swappable.
 
-**Tech Stack:**
+**Tech stack:**
 - Rust 1.98 (edition 2024)
 - whisper-rs 0.16 (whisper.cpp 1.8.3; Metal on macOS)
 - sherpa-onnx 1.13.8 (static onnxruntime)
@@ -34,7 +34,7 @@
   - `SileroVadModelConfig::default()` is all zeros, so set every field.
   - sherpa-onnx `create()`/`process()` return `Option`.
   - Diarization speaker ids are not contiguous, so remap them.
-  - whisper-rs timestamps are centiseconds, and `carry_initial_prompt` is not exposed. It isn't needed: clips are ≤ 30 s, i.e. one Whisper window, so the initial prompt covers the whole clip.
+  - whisper-rs timestamps are centiseconds, and `carry_initial_prompt` is not exposed. It isn't needed. Clips are ≤ 30 s, which fits in one Whisper window, so the initial prompt covers the whole clip.
   - reqwest 0.13's TLS feature is named `rustls`.
   - symphonia 0.6 uses `TrackType::Audio`, `codec_params.audio()` and `make_audio_decoder`.
   - In rubato 5, `Fft::<f32>::new(from, to, 1024, 1, FixedSync::Input)` is followed by `process_all(&InterleavedSlice, len, None)`.
@@ -42,7 +42,7 @@
 
 ---
 
-## File Structure
+## File structure
 
 ```
 core/
@@ -1082,7 +1082,7 @@ if __name__ == "__main__":
 - [ ] **Step 2: Generate the fixtures**
 
 Run: `cd eval && uv run python -m meeting_eval.fixtures`
-Expected: prints the fixtures path, which then contains 3 WAV files of about 20–25 s each and `fixtures.json`. Check with `cat ../core/annotator-core/tests/fixtures/fixtures.json`. If `StopIteration` is raised, print `set(genders().values())` to see the actual gender labels, then adjust `pick`'s labels to match.
+Expected: prints the fixtures path, which then contains 3 WAV files of about 20 to 25 s each and `fixtures.json`. Check with `cat ../core/annotator-core/tests/fixtures/fixtures.json`. If `StopIteration` is raised, print `set(genders().values())` to see the actual gender labels, then adjust `pick`'s labels to match.
 
 - [ ] **Step 3: Add attribution**
 
@@ -2579,7 +2579,7 @@ Expected: 8 passed.
 
 In `dual_track_labels_owner_and_keeps_distinct_speech`, both FakeVad regions become clips on both tracks:
 - mic: `Saya` at 0.8 and 4.8
-- system (one turn 1–3): `spk0` at 0.8
+- system (one turn, 1 to 3): `spk0` at 0.8
 
 After the stable merge, the order is Saya(0.8), spk0(0.8), Saya(4.8). If the assertion order differs, check that `dual::merge` puts mic segments first; do not change the test's expectation.
 
@@ -3334,7 +3334,7 @@ In `eval/meeting_eval/run.py`:
                      if C.applies(c, set_name) and (not c.use_glossary or rset.glossary)
                      and (not c.cloud or os.environ.get("OPENROUTER_API_KEY"))]
 ```
-- In `main()`, first line: `load_dotenv(EVAL_ROOT.parent / ".env")` (import `EVAL_ROOT` from `meeting_eval.paths`).
+- In `main()`, make the first line `load_dotenv(EVAL_ROOT.parent / ".env")` (import `EVAL_ROOT` from `meeting_eval.paths`).
 
 In `eval/meeting_eval/report.py`, exclude cloud candidates from the per-tier decisions, since their speed depends on the network, not on the laptop:
 ```python
@@ -3521,7 +3521,7 @@ In `2026-09-26-core-pipeline-design.md`:
 - [ ] **Step 2: Record the parity and OpenRouter results in the roadmap**
 
 Add to `2026-09-25-rebuild-roadmap-design.md` §6:
-- the parity table from Task 18 (Rust vs harness)
+- the parity table from Task 18 (Rust versus the harness)
 - the OpenRouter rows from `eval/results/REPORT.md`
 
 - [ ] **Step 3: Commit and push**

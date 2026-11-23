@@ -1,10 +1,10 @@
-# Evaluation Harness & Model Selection Implementation Plan
+# Evaluation harness & model selection implementation plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build `eval/`, a self-contained Python harness that benchmarks candidate ASR models (Qwen3-ASR via sherpa-onnx, Whisper via whisper.cpp) and diarization configs (sherpa-onnx) on FLEURS, AMI and internal recordings, then writes a report that picks default models per hardware tier.
 
-**Architecture:** `eval/` is its own `uv` project (no legacy torch deps) with a package `meeting_eval`. Datasets are normalized into one on-disk reference format; engines are thin wrappers over the runtimes the app will ship; each (candidate, dataset) run appends one JSON line with raw hypotheses and timings to `results/<machine>.jsonl`; `report.py` re-scores everything from those raw outputs and applies the decision rule from the spec.
+**Architecture:** `eval/` is its own `uv` project (no legacy torch deps) with a package `meeting_eval`. Datasets are normalized into one on-disk reference format. Engines are thin wrappers over the runtimes the app will ship. Each (candidate, dataset) run appends one JSON line with raw hypotheses and timings to `results/<machine>.jsonl`. `report.py` re-scores everything from those raw outputs and applies the decision rule from the spec.
 
 **Tech Stack:** Python ≥ 3.12 via `uv`, sherpa-onnx 1.13.x, whisper.cpp `whisper-cli` 1.9.x, meeteval (optional `report` extra), numpy, scipy, soundfile, soxr, psutil, huggingface-hub, pytest.
 
@@ -25,7 +25,7 @@
 
 ---
 
-## File Structure
+## File structure
 
 ```
 eval/
@@ -2530,8 +2530,8 @@ Expected: prints the path `…/eval/results/REPORT.md`. The file has Machines, A
 - [ ] **Step 4: Sanity-check the numbers against published figures**
 
 Open `results/REPORT.md` and check:
-- Qwen3-ASR-1.7B and Whisper large-v3 on `fleurs-id` land roughly in the 5–10 % WER range.
-- Diarization DER on AMI is roughly 10–30 %.
+- Qwen3-ASR-1.7B and Whisper large-v3 on `fleurs-id` score about 5 to 10 % WER.
+- Diarization DER on AMI is about 10 to 30 %.
 
 A value far outside these ranges (e.g. WER > 40 %) points to a pipeline bug, such as a wrong language, audio format or empty segments. Investigate it with superpowers:systematic-debugging before trusting the report.
 
@@ -2548,7 +2548,7 @@ git commit -m "feat(eval): add Apple Silicon benchmark results and report"
 
 This task runs on the user's Windows laptop. The steps below go to the user as instructions.
 
-**Wall time:** Whisper large-v3 on a CPU-only laptop may run at RTF 2–3. That means about 3–4 h for the ~80 min of AMI audio alone, and 6–10 h for the full run. For a first pass, run the cheaper candidates:
+**Wall time:** Whisper large-v3 on a CPU-only laptop may run at RTF 2 to 3. That means about 3 to 4 h for the roughly 80 min of AMI audio alone, and 6 to 10 h for the full run. For a first pass, run the cheaper candidates:
 `--only qwen3-0.6b-int8 qwen3-1.7b-int8 whisper-turbo-q5 seg30-campplus-zh-en-auto seg30-wespeaker-resnet34-auto`
 The rest can run later (results are resumable).
 
@@ -2586,4 +2586,4 @@ git add eval/results/ docs/superpowers/specs/2026-09-25-rebuild-roadmap-design.m
 git commit -m "docs: record model decisions from evaluation harness"
 ```
 
-When internal recordings arrive, put them in `eval/data/internal/<name>/` (`audio.wav` or `mic.wav` + `system.wav`, plus `reference.json`, optional `glossary.txt` at the set level). Then run `run internal` on both machines, regenerate the report and update section 6.
+When internal recordings arrive, put them in `eval/data/internal/<name>/` (`audio.wav`, or `mic.wav` and `system.wav`, plus `reference.json`, optional `glossary.txt` at the set level). Then run `run internal` on both machines, regenerate the report and update section 6.

@@ -1,4 +1,4 @@
-# App UI Redesign ("Ribbon")
+# App UI redesign ("Ribbon")
 
 **Date:** 2026-10-03
 **Status:** Implemented (checked in the app 2026-10-04), plan `plans/2026-10-03-ui-redesign.md`
@@ -26,7 +26,7 @@ In scope:
 Out of scope:
 - New features beyond the canvas: auto-scroll of the transcript, keyboard shortcuts, search, playback speed.
 - Changes to recording, transcription, notes generation or export behaviour.
-- A settings screen or a theme switch: the app follows the macOS appearance, as today.
+- A settings screen or a theme switch. The app follows the macOS appearance, as today.
 
 ## 3. Decisions
 
@@ -91,7 +91,7 @@ In the recording lanes, "Saya" (mic) uses index 0 and "Others" (system) index 1.
 
 ### 4.3 Type
 
-One family: Plus Jakarta Sans, weights 400–800 (variable `wght`), latin subset, from fontsource 5.3.0 (`plus-jakarta-sans-latin-wght-normal.woff2`, OFL-1.1). Files under `app/src/assets/fonts/` with the licence; `@font-face` in `styles.css`. The CSP needs no change: `default-src 'self'` covers a font served from the bundle. Fallback: `system-ui, sans-serif`.
+One family: Plus Jakarta Sans, weights 400 to 800 (variable `wght`), latin subset, from fontsource 5.3.0 (`plus-jakarta-sans-latin-wght-normal.woff2`, OFL-1.1). Files under `app/src/assets/fonts/` with the licence; `@font-face` in `styles.css`. The CSP needs no change, because `default-src 'self'` covers a font served from the bundle. Fallback: `system-ui, sans-serif`.
 
 | Role | Size / weight | Notes |
 |---|---|---|
@@ -101,10 +101,10 @@ One family: Plus Jakarta Sans, weights 400–800 (variable `wght`), latin subset
 | Notes summary | 16 / 400 | line-height 1.6 |
 | Body (transcript, notes, buttons in main) | 15 / 400 | line-height 1.6 |
 | Sidebar title, small buttons | 14 / 500 (700 selected) | |
-| Labels, meta, speaker names | 13 / 400–700 | |
-| Times, group headers, strip labels | 12 / 400–600 | tabular numerals for times |
+| Labels, meta, speaker names | 13 / 400 to 700 | |
+| Times, group headers, strip labels | 12 / 400 to 600 | tabular numerals for times |
 
-No uppercase labels. No middle-dot meta strings: meta items are separate spans with a 16px gap.
+No uppercase labels. No middle-dot meta strings. Meta items are separate spans with a 16px gap.
 
 ### 4.4 Shape, space, icons
 
@@ -123,7 +123,7 @@ No uppercase labels. No middle-dot meta strings: meta items are separate spans w
 | Primary | `--inverse` fill, `--on-inverse` text, 12px radius |
 | Secondary | `--raised` fill, 1px `--line` border |
 | Danger | `--record` fill, white text (dialog confirm for Delete) |
-| Icon | 30–38px square, `--raised` fill, 1px `--line` border, `aria-label` |
+| Icon | 30 to 38px square, `--raised` fill, 1px `--line` border, `aria-label` |
 | Round | Play/Pause 40px, `--inverse` fill |
 
 ## 5. Screens
@@ -153,7 +153,7 @@ No uppercase labels. No middle-dot meta strings: meta items are separate spans w
 
 - The root is a row: sidebar `flex: 0 0 264px`, main `flex: 1; min-width: 0`. The sidebar scrolls on its own; the main pane scrolls on its own (as today). The window never gets narrower than 800px, so the sidebar always stays beside the main pane.
 - Notes and transcript sit in a two-column grid (`minmax(280px, 380px)` and the rest) with a vertical divider. The main pane is a size container; at 800px or less of pane width (about 720px of content) a container query stacks the transcript under the notes and turns the divider horizontal.
-- At the 800px minimum window the main pane is ~536px wide: everything stacks, lanes keep their 132px label column.
+- At the 800px minimum window the main pane is ~536px wide. Everything stacks, and lanes keep their 132px label column.
 - The default window grows from 1100×720 to 1280×800 so the side-by-side layout shows at first launch; the minimum stays 800×500 (accepted, see §10).
 
 ### 5.2 Sidebar
@@ -195,9 +195,9 @@ Shares are each speaker's summed segment time over all segment time, rounded; th
 **Notes column.** Header: "Notes" (18/800), language select (`aria-label` "Notes language"), and:
 - no notes yet: a primary "Generate notes" button, and under the header one `--muted` line "Summary, decisions and action items from this transcript.";
 - notes present: an icon button "Regenerate notes" (same confirmation as today when edited);
-- generating: the button is disabled; the first time it reads "Generating notes…", on regenerate that line shows in place of the body, which is hidden (as today).
+- generating: the button is disabled. The first time, it reads "Generating notes…"; on regenerate, that line shows in place of the body, which is hidden (as today).
 
-Body: the summary as a lead paragraph (16px) without a visible heading (its placeholder still names it); "Keputusan"/"Decisions", "Action item"/"Action items" and topics as 13/700 `--muted` headings over 15px content. Each action item shows a 24px circle with the owner's initial in that speaker's colour when the owner matches a speaker name (case-insensitive), else `--trough` with `--muted` initial; then the task, then owner and due as one 13px `--muted` line of two editable fields (placeholders "owner", "due"). Topic titles are 15/700 over their points. All fields stay editable in place with the current Enter/Escape/blur rules. Exports are unchanged.
+Body: the summary as a lead paragraph (16px) without a visible heading (its placeholder still names it); "Keputusan"/"Decisions", "Action item"/"Action items" and topics as 13/700 `--muted` headings over 15px content. Each action item starts with a 24px circle holding the owner's initial. The circle takes that speaker's colour when the owner matches a speaker name (case-insensitive), else `--trough` with a `--muted` initial. The task follows, then the owner and due as one 13px `--muted` line of two editable fields (placeholders "owner", "due"). Topic titles are 15/700 over their points. All fields stay editable in place with the current Enter/Escape/blur rules. Exports are unchanged.
 
 **Transcript column.** "Transcript" (18/800), then one row per segment: a 48px time column and the content. Row padding 10/12, 12px radius. Content: a speaker line (8px dot in the speaker colour, then the speaker `<select>` styled as 13/700 text with "New speaker…" kept) and the editable text (15px, `--text`). The segment at the playhead (the last one whose start ≤ current time) gets `--panel` fill and a 700 `--ink` time. Clicking a time plays from there. Text editing rules are unchanged.
 
@@ -219,11 +219,11 @@ Live draft. The final transcript is made after you stop.
 
 - Centered column, max 720px. Meeting title with a red dot (13, `--muted`); the timer (80/800, `formatClock`).
 - Right of the timer: the speakers select (label above it: "Other participants" online, "Speakers" in person) and Stop (primary, 48px, with a `--record-mark` square).
-- **Activity lanes.** Online: "Saya" (mic device) and "Others" (system device); in person: one lane "Mic" with the device. Label column 168px (name 14/700, device 12 `--muted`, ellipsis), a 22px track, and five signal bars (heights 6–18px) on the right.
+- **Activity lanes.** Online: "Saya" (mic device) and "Others" (system device); in person: one lane "Mic" with the device. Label column 168px (name 14/700, device 12 `--muted`, ellipsis), a 22px track, and five signal bars (heights 6 to 18px) on the right.
   - Data: the existing `recording-level` event (every 100 ms per track). Samples are bucketed per whole second since the recording started; a second is active when its loudest sample has RMS ≥ `ACTIVE_RMS = 0.02`. Consecutive active seconds merge into one span.
   - The track always shows the whole recording so far: a span's left and width are its start and length over the elapsed seconds.
-  - Signal bars: lit count = `ceil(min(1, rms × 4) × 5)` of the latest sample (the scale the old meter used), in the lane colour; unlit bars `--trough`.
-  - Works with `live` false; it only needs level events.
+  - Signal bars: the lit count is `ceil(min(1, rms × 4) × 5)` of the latest sample (the scale the old meter used), in the lane colour; unlit bars `--trough`.
+  - It works with `live` false, because it only needs level events.
 - The "No system audio yet" hint and its Open System Settings link, and the recording notice, stay as today.
 - Live draft (only when `live`): caption, then rows with an 8px dot (index 0 for mic, 1 for system) and 13/700 name ("Saya"/"Others"; no dot or name in person) above 15px text. The failure caption stays.
 
@@ -289,8 +289,8 @@ New pure modules (no React, no Tauri imports) with `*.test.ts` next to them:
 
 | Module | Functions |
 |---|---|
-| `src/lib/timeline.ts` | `lanes(segments, speakers, duration)` → per speaker: share and spans in % · `ticks(duration)` · `currentIndex(segments, t)` · `stripRuns(strip)` · `ownerIndex(owner, speakers)` |
-| `src/lib/groups.ts` | `groupMeetings(metas, now)` → `{ label, items }[]` · `timeLabel(meta, now)` |
+| `src/lib/timeline.ts` | `lanes(segments, speakers, duration)` returns, per speaker, the share and spans in % · `ticks(duration)` · `currentIndex(segments, t)` · `stripRuns(strip)` · `ownerIndex(owner, speakers)` |
+| `src/lib/groups.ts` | `groupMeetings(metas, now)` returns `{ label, items }[]` · `timeLabel(meta, now)` |
 | `src/lib/activity.ts` | `addSample(buckets, elapsedS, rms)` · `activitySpans(buckets, elapsedS)` · `litBars(rms)` |
 
 Components:
@@ -307,7 +307,7 @@ Recording modes and permission panes; import; transcription progress and cancel;
 
 ## 9. Testing
 
-- `npm test` (Node): the three pure modules — lanes and shares, ticks, current segment, strip runs, owner matching, day groups and time labels (local dates built with `new Date(y, m, d, h)`), activity buckets and spans, signal bars.
+- `npm test` (Node) covers the three pure modules: lanes and shares, ticks, current segment, strip runs, owner matching, day groups and time labels (local dates built with `new Date(y, m, d, h)`), activity buckets and spans, signal bars.
 - `cargo test`: `speaker_strip` (empty transcript, overlap and ties, duration fallback, index order equals `speakers()`), and `meeting_strips` over a temp library (ready only, unreadable transcript skipped).
 - `npm run typecheck`, `cargo clippy` with no warnings.
 - Manual check in the built app (`tauri build --debug`), light and dark (switch the macOS appearance):
@@ -322,8 +322,8 @@ Recording modes and permission panes; import; transcription progress and cancel;
 
 ## 10. Trade-offs and open points
 
-- **Native audio controls go.** The custom player has play/pause and seek only. Volume, mute and any playback-speed or AirPlay menu the WebKit control offers are dropped; the system volume still works. Accepted by the user.
-- **Default window 1280×800** (from 1100×720) so notes and transcript show side by side at first launch. Accepted by the user.
+- **Native audio controls go.** The custom player has play/pause and seek only. Volume, mute and any playback-speed or AirPlay menu the WebKit control offers are dropped; the system volume still works. The user accepted this.
+- **Default window 1280×800** (from 1100×720) so notes and transcript show side by side at first launch. The user accepted this.
 - **Eight speaker colours**, then they repeat. Meetings with more than eight speakers are rare in this app's use.
 - **Activity threshold** `ACTIVE_RMS = 0.02` is a first guess; the manual recording check may tune it.
 
@@ -335,16 +335,16 @@ Recording modes and permission panes; import; transcription progress and cancel;
 
 ## 11. As built
 
-Built on branch `feat/ui-redesign` (plan tasks 1–8, each with a spec and a code-quality review, then a whole-branch review). Automated checks at the end: 73 app + 89 core + 1 CLI Rust tests, clippy clean, 19 Node tests, `tsc` clean, Vite build with the bundled font.
+Built on branch `feat/ui-redesign` (plan tasks 1 to 8, each with a spec and a code-quality review, then a whole-branch review). Automated checks at the end: 73 app + 89 core + 1 CLI Rust tests, clippy clean, 19 Node tests, `tsc` clean, Vite build with the bundled font.
 
-**Manual check (2026-10-04, debug build of `383d041`).** The user went through §9 steps 1–8 in light and dark mode and reported everything fine: font offline, sidebar groups and strips, lanes with play/seek/keyboard and the highlighted segment, speaker rename and segment moves updating lanes and strips, notes generate/edit/regenerate/export, recording in person and online, and stacking at the minimum window width. `ACTIVE_RMS` stays 0.02.
+**Manual check (2026-10-04, debug build of `383d041`).** The user went through §9 steps 1 to 8 in light and dark mode and reported everything fine: font offline, sidebar groups and strips, lanes with play/seek/keyboard and the highlighted segment, speaker rename and segment moves updating lanes and strips, notes generate/edit/regenerate/export, recording in person and online, and stacking at the minimum window width. `ACTIVE_RMS` stays 0.02.
 
 **Differences from the plan, found in review:**
-- Token `--trough` added (§4.1): in dark mode `--well` equals `--bg`, so the progress track, strips, signal bars and unknown-owner circle were invisible.
+- Token `--trough` was added (§4.1). In dark mode `--well` equals `--bg`, so the progress track, strips, signal bars and unknown-owner circle were invisible.
 - Progress bars carry `role="progressbar"` with values; the confirm dialog is labelled by its heading.
 - Lane spans are clipped to the track; strip run widths come from whole bucket counts; time of day has one formatter (`formatTime`).
 - Strip answers that arrive out of order are ignored; a deleted meeting's strip is dropped; strips refresh only after a successful segment move.
-- Transcript rows are memoised components and lanes are memoised, so playback (≈4 updates/s) doesn't re-render every row; on the recording page the activity lanes and the draft list are memoised and `addSample` keeps the array when nothing changed (≈20 level events/s).
+- Transcript rows are memoised components and lanes are memoised, so playback (about 4 updates a second) doesn't re-render every row; on the recording page the activity lanes and the draft list are memoised and `addSample` keeps the array when nothing changed (about 20 level events a second).
 - The sidebar strip has no 1px gaps between runs (the gaps pushed the end of long meetings out of view).
 - No segment is highlighted until playback has started.
 - The Stop square uses `--record` on primary buttons (contrast on the light dark-mode button).

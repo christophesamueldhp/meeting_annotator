@@ -1,4 +1,4 @@
-# App UI Redesign ("Ribbon") Implementation Plan
+# App UI redesign ("Ribbon") implementation plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -6,7 +6,7 @@
 
 **Architecture:** Layout logic goes into pure TypeScript modules under `app/src/lib/` with Node built-in tests. One new Rust command (`meeting_strips`) gives the sidebar a 48-slice speaker strip per finished meeting. React components are restyled around one stylesheet of CSS custom properties. Behaviour (recording, transcription, notes, export) does not change.
 
-**Tech Stack:** React 19 + TypeScript (Vite, Tauri 2 webview), Rust (Tauri commands), `node --test` (Node 26 strips TypeScript types), Plus Jakarta Sans (OFL, vendored woff2).
+**Tech stack:** React 19 and TypeScript (Vite, Tauri 2 webview), Rust (Tauri commands), `node --test` (Node 26 strips TypeScript types), Plus Jakarta Sans (OFL, vendored woff2).
 
 **Spec:** `docs/superpowers/specs/2026-10-03-ui-redesign-design.md`. Read §4 (tokens, type, buttons) and §5 (screens) before Task 3.
 
@@ -38,7 +38,7 @@ In `app/package.json`, add to `"scripts"`:
     "test": "node --test src/",
 ```
 
-In `app/tsconfig.json`, after `"include": ["src"]` add (there are no `@types/node`; Node type-strips the tests, `tsc` skips them):
+There are no `@types/node`. Node strips the types from the tests, and `tsc` skips them. In `app/tsconfig.json`, after `"include": ["src"]` add:
 
 ```json
   "include": ["src"],
@@ -616,7 +616,7 @@ In `app/src/api.ts`, add after `getMeeting`:
 - [ ] **Step 7: Run all Rust checks**
 
 Run: `cargo test -p annotator-app && cargo clippy --workspace --all-targets -- -D warnings`
-Expected: all tests pass (previous count + 6), clippy prints no warnings.
+Expected: all tests pass (6 more than before), clippy prints no warnings.
 
 Run: `cd app && npm run typecheck`
 Expected: no output.
@@ -640,7 +640,7 @@ git commit -m "feat(app): speaker strips of finished meetings for the sidebar"
 - Replace: `app/src/components/PaneHeader.tsx`, `Confirm.tsx`, `Toast.tsx`, `SpeakersSelect.tsx`, `ProgressPane.tsx`, `StatusPane.tsx`, `SetupScreen.tsx`
 - Modify: `app/src/components/TranscriptPane.tsx` (import `InlineInput` from its new file), `app/src/App.tsx` (empty pane)
 
-No test harness covers CSS or JSX here; the checks are `npm run typecheck`, `npm run build`, and the visual pass in Step 9.
+No test covers CSS or JSX here. The checks are `npm run typecheck`, `npm run build`, and the visual pass in Step 9.
 
 - [ ] **Step 1: Vendor the font**
 
@@ -1305,7 +1305,7 @@ git commit -m "feat(app): Ribbon visual system: bundled font, light and dark tok
 
 - [ ] **Step 9: Visual pass (controller)**
 
-Run `cd app && npm run tauri dev`, open a failed or cancelled meeting and the progress pane of a running job; check the heading sizes, buttons and the font (the "g" and "y" of Plus Jakarta Sans have open tails, unlike SF Pro). Switch macOS to dark mode and check the same panes.
+Run `cd app && npm run tauri dev`. Open a failed or cancelled meeting and the progress pane of a running job. Check the heading sizes, the buttons and the font (the "g" and "y" of Plus Jakarta Sans have open tails, unlike SF Pro). Switch macOS to dark mode and check the same panes.
 
 ---
 
@@ -2129,7 +2129,7 @@ git commit -m "feat(app): notes column with speaker-coloured action item owners"
 
 - [ ] **Step 5: Visual pass (controller)**
 
-A meeting without notes shows the hint and "Generate notes"; generating shows "Generating notes…"; the summary reads as a lead paragraph; owners named like a speaker get that speaker's colour, others a grey circle; editing a field and pressing Regenerate asks for confirmation; Markdown export still contains the notes. At a window ~1000px wide notes and transcript sit side by side; at 800px they stack.
+A meeting without notes shows the hint and "Generate notes"; generating shows "Generating notes…"; the summary reads as a lead paragraph; owners named like a speaker get that speaker's colour, others a grey circle; editing a field and pressing Regenerate asks for confirmation; Markdown export still contains the notes. At a window about 1000px wide, notes and transcript sit side by side. At 800px they stack.
 
 ---
 
@@ -2355,11 +2355,11 @@ Expected: all Rust tests pass, no clippy warnings, Node tests pass, `tsc` silent
 cd app && npm run tauri build -- --debug
 ```
 
-Expected: `Meeting Annotator.app` under `target/debug/bundle/macos/`. The rebuild resets the system-audio permission (remove and re-allow it in System Settings before the online check).
+Expected: `Meeting Annotator.app` under `target/debug/bundle/macos/`. The rebuild resets the system-audio permission. Remove and re-allow it in System Settings before the online check.
 
 - [ ] **Step 4: Manual check with the user (spec §9)**
 
-Walk through spec §9 steps 1–8 in the built app, in light and dark mode, with Wi-Fi off for step 1. Record the results.
+Walk through spec §9 steps 1 to 8 in the built app, in light and dark mode, with Wi-Fi off for step 1. Record the results.
 
 - [ ] **Step 5: Mark the spec as built**
 

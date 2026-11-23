@@ -1,4 +1,4 @@
-# Sub-project 3a — Meeting Notes
+# Sub-project 3a: Meeting notes
 
 **Date:** 2026-10-03
 **Status:** Implemented
@@ -79,7 +79,7 @@ pub fn generate(lines: &[Line], lang: NotesLang, llm: &dyn LlmEngine) -> Result<
   - notes in the chosen language, keeping English terms as spoken;
   - content taken only from the transcript;
   - an action-item owner only when the name appears in the transcript, and a due date only when one is stated; otherwise `null`;
-  - a summary of 3-5 sentences;
+  - a summary of 3 to 5 sentences;
   - JSON matching the schema above.
 - The JSON object is extracted from the reply (code fences and surrounding text are tolerated) and validated with serde. On a parse failure, `generate` asks once more with the error message appended; a second failure is an error.
 - The token count is estimated as characters / 3. Above 100,000 estimated tokens, `generate` fails before calling the LLM with an error naming the limit.
@@ -103,7 +103,7 @@ pub fn generate(lines: &[Line], lang: NotesLang, llm: &dyn LlmEngine) -> Result<
 - `generate_notes(id, lang)`, async:
   - loads the transcript, builds `Line`s with display names, calls `notes::generate`, saves `notes.json` with `edited: false` and returns it;
   - a second call for the same meeting while one runs is refused;
-  - no cancellation in this version (one call takes about 10-60 s).
+  - no cancellation in this version (one call takes about 10 to 60 s).
 - `save_notes(id, notes)` saves an edit and sets `edited: true`.
 - `get_meeting` also returns the notes when they exist.
 - A missing API key or a failed request returns an error that the UI shows as a toast; the button stays available.
@@ -127,7 +127,7 @@ pub fn generate(lines: &[Line], lang: NotesLang, llm: &dyn LlmEngine) -> Result<
 | Transcript too long (>100k estimated tokens) | Error toast naming the limit; no request is sent |
 | Empty transcript | Error toast; no request is sent |
 | Model returns an owner not in the transcript | Kept as returned (the user can edit it); counted by the comparison tool (§6) |
-| Slow or stuck provider | Each request times out after 300 s (180 s originally, see §8) and a timeout is reported, not retried, since each attempt is billed (changed 2026-11-17). Rate limits and server errors are still retried up to 4 attempts. There is no way to cancel; it comes if it shows up in practice |
+| Slow or stuck provider | Each request times out after 300 s (180 s originally, see §8) and a timeout is reported, not retried, since each attempt is billed (changed 2026-11-17). Rate limits and server errors are still retried up to 4 attempts. There is no way to cancel; cancellation is added if the need shows up in practice |
 
 ## 6. Model comparison
 
@@ -145,7 +145,7 @@ pub fn generate(lines: &[Line], lang: NotesLang, llm: &dyn LlmEngine) -> Result<
   - recall of expected decisions and action items (an item counts as found when all its keywords appear in the matching section);
   - invented owners (owners not among the transcript's speaker names or names mentioned in the text);
   - latency and cost.
-- Writes a table of these numbers and a blind side-by-side page (models labelled A-D, the mapping kept in a separate file).
+- Writes a table of these numbers and a blind side-by-side page (models labelled A to D, the mapping kept in a separate file).
 
 **Choice:** the user reads the blind page (published as a private Artifact) and picks the best notes per transcript. The model picked most often becomes `NOTES_MODEL`; `NOTES_MODELS` keeps the winner and the runner-up. The numbers and the choice are recorded in §8.
 
@@ -183,9 +183,9 @@ pub fn generate(lines: &[Line], lang: NotesLang, llm: &dyn LlmEngine) -> Result<
 **Choice (user decision 2026-10-03).** The blind page was published, but the user chose by benchmark instead of by reading: "take the one with the best intelligence benchmark". On the Artificial Analysis Intelligence Index v4.3.2 (checked 2026-10-03): DeepSeek V3.2 (reasoning) 21, Gemma 4 31B (reasoning) 15, gpt-oss-120b (high) 12, Qwen3 235B A22B 2507 (instruct) 12. `NOTES_MODEL` is `deepseek/deepseek-v3.2`; `NOTES_MODELS` holds it and the runner-up `google/gemma-4-31b-it`. Two caveats: the index score is for DeepSeek's reasoning mode, which the notes request did not enable at first (it does since 2026-10-04, see below); and in this comparison DeepSeek missed one action item in two of the four runs and was the slowest and most expensive (still under $0.003 per meeting).
 
 **Deviations from §4 and §5 (as built):**
-- No `Line` type: `notes::generate` takes transcript segments whose `speaker` already holds the display name (the app passes `library::named`, the CLI the file as is).
+- There is no `Line` type. `notes::generate` takes transcript segments whose `speaker` already holds the display name (the app passes `library::named`, the CLI the file as is).
 - `generate_notes` runs the blocking OpenRouter client on a blocking thread (`spawn_blocking`). On an async worker it panics in debug builds, which left the button stuck on "Generating notes…" (found in the final review). The busy marker is released by a drop guard, however the call ends.
-- Error wording: a second unreadable reply shows "The model returned notes in an unexpected format. Try again." (the parser detail goes to stderr); empty and too-long transcripts show a capitalised sentence without the `notes:` prefix; network and HTTP errors keep the OpenRouter message, with any echoed response body cut to 200 characters. Without an API key the app says "Notes need an OpenRouter API key (OPENROUTER_API_KEY)." (transcription has no such error to match: it falls back to the local engine).
+- Error wording: a second unreadable reply shows "The model returned notes in an unexpected format. Try again." (the parser detail goes to stderr); empty and too-long transcripts show a capitalised sentence without the `notes:` prefix; network and HTTP errors keep the OpenRouter message, with any echoed response body cut to 200 characters. Without an API key the app says "Notes need an OpenRouter API key (OPENROUTER_API_KEY)." (transcription has no such error to match, because it falls back to the local engine).
 - An unreadable `notes.json` is ignored (logged to stderr), so it cannot hide the transcript or block export.
 - The notes are hidden while (re)generating, so edits cannot be made and then silently overwritten.
 - Follow-up (2026-10-04): `MeetingDetail.notes_busy` says whether notes are being generated, and `generate_notes` emits `notes-done` (the meeting id) after clearing its busy mark. A pane reopened during generation shows "Generating notes…" and reloads the meeting on the event, so notes made while the user was elsewhere appear.
@@ -201,4 +201,4 @@ pub fn generate(lines: &[Line], lang: NotesLang, llm: &dyn LlmEngine) -> Result<
 
 Reasoning recovered the standup action items plain mode missed; sales-weekly missed one action item in both modes. Times varied from 17 to 250 s in both modes. `NOTES_REASONING` is now `true` for the app and the CLI default (`annotator notes --reasoning false` turns it off), and the notes request timeout went from 180 to 300 s because one reasoning run took 161 s.
 
-**Manual check in the app (2026-10-03, debug bundle of 6632c63):** passed, as reported by the user: notes generated in Indonesian and English (meetings `1791011232838` and `1791010533624`, model `deepseek/deepseek-v3.2`), an item edited and one cleared, Regenerate asked for confirmation after the edit, and the Markdown and Word exports showed the notes before the transcript.
+**Manual check in the app (2026-10-03, debug bundle of 6632c63):** the user reported a pass. Notes were generated in Indonesian and English (meetings `1791011232838` and `1791010533624`, model `deepseek/deepseek-v3.2`), an item was edited and one cleared, Regenerate asked for confirmation after the edit, and the Markdown and Word exports showed the notes before the transcript.

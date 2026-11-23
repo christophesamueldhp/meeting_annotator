@@ -1,4 +1,4 @@
-# Sub-project 0 — Evaluation Harness & Model Selection
+# Sub-project 0: Evaluation harness & model selection
 
 **Date:** 2026-09-25
 **Status:** Approved (design)
@@ -24,12 +24,12 @@ Out of scope: the Rust pipeline, the desktop app, LLM notes, live streaming simu
 - Sources: FLEURS from Hugging Face `google/fleurs`. AMI full-meeting SDM audio (`Array1-01`) from the official AMI corpus download, with reference RTTMs from `pyannote/AMI-diarization-setup` and word transcripts from the AMI manual annotations (the per-utterance HF `edinburghcstr/ami` set cannot be used for DER/cpWER).
 - Datasets are downloaded by script into `eval/data/` (git-ignored). Subset selection is deterministic and recorded in the report.
 - **Reference format** (one directory per recording): `audio.wav` (16 kHz mono), or `mic.wav` + `system.wav` for dual-track (mixed into `audio.wav` for evaluation); `reference.json` = `{id, lang, segments: [{speaker, start, end, text, lang}]}` where `lang ∈ {id, en, mix}`; optional `reference.rttm` (used for DER when present, otherwise derived from the segments). A set-level `glossary.txt` (one term per line) enables the glossary variants.
-- **Known gap:** no public Indonesian–English code-switching set. The report must state this; recording 1–2 consented internal mock meetings early is strongly recommended.
+- **Known gap:** no public Indonesian-English code-switching set. The report must state this. Recording 1 or 2 consented internal mock meetings early is strongly recommended.
 
 ## 4. Candidates
 
 **ASR**
-- Qwen3-ASR 0.6B (official sherpa-onnx int8 export) and 1.7B (community int8 export `solavr/sherpa-onnx-qwen3-asr-1.7B-int8`, pinned revision) via sherpa-onnx. No int4 exports are published; producing our own quantizations is out of scope. Verified constraints of the sherpa-onnx Qwen3-ASR path: no language-forcing parameter (auto-detect only; hotwords supported), inputs must stay under ~30 s (`max_total_len` 512) and the default `max_new_tokens` (128) truncates long chunks, so audio is split by Silero VAD into chunks of at most 15 s and decoded with `max_new_tokens=256`, and only the `cpu`/`cuda` providers exist (no CoreML/Metal acceleration on Macs).
+- Qwen3-ASR 0.6B (official sherpa-onnx int8 export) and 1.7B (community int8 export `solavr/sherpa-onnx-qwen3-asr-1.7B-int8`, pinned revision) via sherpa-onnx. No int4 exports are published; producing our own quantizations is out of scope. The sherpa-onnx Qwen3-ASR path has verified constraints. It has no language-forcing parameter (auto-detect only; hotwords are supported). Inputs must stay under ~30 s (`max_total_len` 512), and the default `max_new_tokens` (128) truncates long chunks, so Silero VAD splits the audio into chunks of at most 15 s, decoded with `max_new_tokens=256`. Only the `cpu`/`cuda` providers exist (no CoreML/Metal acceleration on Macs).
 - Whisper large-v3-turbo (q5_0, q8_0) and large-v3 (q5_0; no upstream q8_0) via whisper.cpp (prebuilt `whisper-cli` binary: Homebrew on macOS, release binaries on Windows), with whisper.cpp's built-in Silero VAD.
 - Variants per engine: language forced to the recording's `lang` from `reference.json` (auto-detect is compared against forced `id` only on `mix`/internal recordings); VAD on (Silero); Whisper with and without a glossary `--prompt`; Whisper context carry-over disabled (`--max-context 0`).
 
@@ -49,9 +49,9 @@ Model files are downloaded into `eval/models/` (git-ignored) from pinned URLs (r
 
 ## 6. Decision rule (agreed in advance)
 
-- **Final-pass model** per hardware tier = most accurate ASR (lowest WER on Indonesian; CER as tie-break) with **RTF ≤ 0.5** on the weakest machine of that tier.
-- **Live model** per tier = most accurate ASR with **RTF ≤ 0.3** on 5–10 s chunks. If none qualifies, live draft is disabled for that tier.
-- **Diarization** = lowest DER configuration whose RTF, added to the final-pass ASR RTF, keeps the whole final pass ≤ 0.5 on the weakest machine. If none qualifies, the fastest configuration is chosen and the report states the resulting post-meeting processing time.
+- The **final-pass model** per hardware tier is the most accurate ASR (lowest WER on Indonesian; CER as tie-break) with **RTF ≤ 0.5** on the weakest machine of that tier.
+- The **live model** per tier is the most accurate ASR with **RTF ≤ 0.3** on 5 to 10 s chunks. If none qualifies, live draft is disabled for that tier.
+- **Diarization** uses the lowest-DER configuration whose RTF, added to the final-pass ASR RTF, keeps the whole final pass ≤ 0.5 on the weakest machine. If none qualifies, the fastest configuration is chosen and the report states the resulting post-meeting processing time.
 - Tiers: Apple Silicon; Windows/x86 CPU-only. Minimum measured machines: one Apple Silicon Mac and one CPU-only Windows laptop.
 
 ## 7. Structure
@@ -71,7 +71,7 @@ eval/                     # its own uv project (no legacy torch dependencies)
 ```
 
 - Runs through `uv` inside `eval/` (`uv run python -m meeting_eval.run ...`), so test laptops install only the harness dependencies.
-- Dependencies: `sherpa-onnx`, `meeteval`, `huggingface-hub`, `soundfile`, `soxr`, `numpy`, `scipy`, `psutil`; dev: `pytest`. (`datasets` is not needed: FLEURS TSV/TAR files are fetched directly.)
+- Dependencies: `sherpa-onnx`, `meeteval`, `huggingface-hub`, `soundfile`, `soxr`, `numpy`, `scipy`, `psutil`; dev: `pytest`. (`datasets` is not needed, because the download script fetches FLEURS TSV/TAR files directly.)
 - `tests/metrics.py` logic is reused and moved into `eval/metrics.py`; the legacy sine-wave benchmark is not carried over.
 
 ## 8. Error handling
@@ -83,7 +83,7 @@ eval/                     # its own uv project (no legacy torch dependencies)
 ## 9. Testing
 
 - Metrics: hand-computed WER/CER/DER cases, normalization rules, empty-reference edge cases.
-- Dataset conversion: fixture files → expected reference JSON/RTTM.
+- Dataset conversion: fixture files convert to the expected reference JSON/RTTM.
 - Smoke test: two short utterances through one ASR and one diarization candidate end-to-end (skipped automatically when model files are absent).
 
 ## 10. Deliverables

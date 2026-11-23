@@ -9,7 +9,7 @@ How to read this document:
 - "Quoted" text is verbatim from the cited page as fetched on 2026-11-17.
 - Learn pages were fetched as raw page text, so quotes from them are exact. The support.microsoft.com pages came back through a summarising fetcher, so those quotes are short fragments and are marked "(support page, fragment)".
 - Page dates are given as `ms.date` / `updated_at` from the page metadata where it was visible.
-- Confidence: **High** = stated explicitly on the owning page. **Medium** = inferred from several pages, or stated on a page that conflicts with another. **Low** = weak or indirect evidence.
+- Confidence: **High** means stated explicitly on the owning page. **Medium** means inferred from several pages, or stated on a page that conflicts with another. **Low** means weak or indirect evidence.
 
 ## Answers at a glance
 
@@ -32,7 +32,7 @@ Three findings change the plan more than the rest:
 
 ### Indonesian is supported for transcription and captions
 
-The Teams admin page carries the list verbatim in a note under "Live transcription":
+The Teams admin page has the list verbatim in a note under "Live transcription":
 
 > "English (US), English (Canada), English (India), English (UK), English (Australia), English (New Zealand), Arabic (Saudi Arabia), Arabic (United Arab Emirates), Albanian (Albania), Bulgarian (Bulgaria), Catalan (Catalan), Chinese (Simplified, China), Chinese (Traditional, Hong Kong SAR), Chinese (Traditional, Taiwan), Croatian (Croatia), Czech (Czechia), Danish (Denmark), Dutch (Belgium), Dutch (Netherlands), Estonian (Estonia), Filipino (Philippines), Finnish (Finland), French (Canada), French (France), German (Germany), German (Switzerland), Greek (Greece), Hebrew (Israel), Hindi (India), Hungarian (Hungary), Icelandic (Iceland), **Indonesian (Indonesia)**, Italian (Italy), Japanese (Japan), Kazakh (Kazakhstan), Korean (Korea), Latvian (Latvia), Lithuanian (Lithuania), Malay (Malaysia), Maltese (Malta), Norwegian (Norway), Polish (Poland), Portuguese (Brazil), Portuguese (Portugal), Romanian (Romania), Russian (Russia), Serbian (Cyrillic, Serbia), Slovak (Slovakia), Slovenian (Slovenia), Spanish (Mexico), Spanish (Spain), Swedish (Sweden), Thai (Thailand), Turkish (Turkey), Ukrainian (Ukraine), Vietnamese (Vietnam), Welsh (United Kingdom)."
 
@@ -64,7 +64,7 @@ The meeting's language is exposed in Graph as `meetingSpokenLanguageTag`: "Speci
 - The real-time media page points to "Graph API meeting transcripts to access meeting content after transcription". Source: https://learn.microsoft.com/en-us/microsoftteams/platform/bots/calls-and-meetings/real-time-media-concepts
 - The official bot sample on the meeting APIs page waits after the meeting-end event before fetching: "Wait 30 seconds for the transcript to become available" (code comment). Source: https://learn.microsoft.com/en-us/microsoftteams/platform/apps-in-teams-meetings/meeting-apps-apis
 
-No fetched page says in so many words that `/content` fails or is empty while transcription is still running. The conclusion "not available mid-meeting" is an inference from every page describing retrieval only after the end. Confidence: Medium-High.
+No fetched page states that `/content` fails or is empty while transcription is still running. The conclusion "not available mid-meeting" is an inference from every page describing retrieval only after the end. Confidence: Medium-High.
 
 The docs also do not settle whether the trigger is the meeting ending or transcription being stopped. The wording is always "after the meeting ends" or "after an online meeting"; `callTranscript.endDateTime` is described as "Date and time at which the transcription ends". Whether a transcript stopped mid-meeting becomes readable before the meeting ends is not stated.
 
@@ -119,7 +119,7 @@ Bot registration. Source: https://learn.microsoft.com/en-us/microsoftteams/platf
 
 Media hosting. Source: https://learn.microsoft.com/en-us/graph/cloud-communications-media (ms.date 2024-11-07)
 
-- Service-hosted media is for prompts, tone detection and short clips: "to play a custom prompt ... or to detect phone tones, record short voice clips, or perform any of the various Interactive Voice Response (IVR) scenarios". The page assigns live audio streams to application-hosted media only; that service-hosted media gives none is an inference from that split.
+- Service-hosted media is for prompts, tone detection and short clips: "to play a custom prompt ... or to detect phone tones, record short voice clips, or perform any of the various Interactive Voice Response (IVR) scenarios". The page assigns live audio streams to application-hosted media only. That service-hosted media gives none is inferred from that split.
 - Application-hosted media: "If you want your bot to access a live stream of your customers' audio and video to use for recording, transcribing, translating, or sentiment analysis ... consider hosting your media locally."
 - "You **cannot** use the Media Access API to record or otherwise persist media content from calls or meetings that your application accesses, or data derived from that media content ... without first calling the updateRecordingStatus API".
 
@@ -161,7 +161,7 @@ Can ACS run on a laptop inside this app? Source: https://learn.microsoft.com/en-
 - JavaScript SDK support table: macOS has Chrome, Safari, Edge, Firefox and Electron ticked and **Webview crossed**; Windows has Chrome, Edge, Firefox and Electron ticked and **Webview crossed**.
 - "Other types of embedded browsers or WebView on other OS platforms aren't officially supported, for example, GeckoView, Chromium Embedded Framework (CEF), Microsoft Edge WebView2. Running JavaScript Calling SDK on these platforms isn't actively tested, it might or might not work."
 
-Tauri uses the system webview (WebView2 on Windows, WKWebView on macOS). Per the table above, that is an unsupported host for the ACS JavaScript SDK on both desktop platforms. ACS also needs an Azure resource, a token-issuing backend, and puts an extra visible participant in the meeting.
+Tauri uses the system webview (WebView2 on Windows, WKWebView on macOS). Per the table above, that is an unsupported host for the ACS JavaScript SDK on both desktop platforms. ACS also needs an Azure resource and a token-issuing backend, and it puts an extra visible participant in the meeting.
 
 ACS platform status. Source: https://learn.microsoft.com/en-us/azure/communication-services/acs-retirement-and-breaking-changes-guide (ms.date 2026-08-18, updated 2026-10-29)
 
@@ -212,7 +212,7 @@ From the permissions reference (source file as above):
 - The app acts as a specific user, so that user's relationship to the meeting matters: "the application can act on behalf of any user. Therefore, it is important to make sure that the user possesses the necessary privileges, such as being the organizer or co-organizer, to access the online meeting." [Application access policy](https://learn.microsoft.com/en-us/graph/cloud-communication-online-meeting-application-access-policy) (ms.date 2024-11-07)
 - For lookup by meeting ID: "These request URLs accept both the organizer's and the invited attendee's user token (delegated permission) or user ID (app permission)." This sentence sits under the by-ID request form on the page. The page does not repeat it for the `JoinWebUrl` filter form. [Get onlineMeeting](https://learn.microsoft.com/en-us/graph/api/onlinemeeting-get?view=graph-rest-1.0)
 
-Consequence for the service account: it gives access only to meetings where it is organizer or invitee. To read other people's meetings the policy must be granted to those users (or tenant-wide) and the app must call with their user IDs.
+For the service account, this means access only to meetings where it is organizer or invitee. To read other people's meetings the policy must be granted to those users (or tenant-wide) and the app must call with their user IDs.
 
 ### Application access policy: how it is granted
 
@@ -289,7 +289,7 @@ The app should therefore fetch transcripts soon after a meeting, not weeks later
 - Who can start or stop, from the same page's table: "Organizer | Yes ..." and "Person from same organization | Yes ...", while "Person from another tenant | No ..." and "Anonymous | No ..." (support page, fragments).
 - Policy on both sides: "Transcription is both a per-organizer and per-user policy setting. For meetings and events to include transcripts, the organizer must have this setting turned on. The user who starts the recording or transcript must also have this setting turned on." The Teams admin centre toggle "is **On** by default for new policies"; PowerShell `Set-CsTeamsMeetingPolicy -AllowTranscription $true`. [Source](https://learn.microsoft.com/en-us/microsoftteams/meeting-transcription-captions)
 - Automatic: "Meetings can be set to record automatically when they start. Normally, the meeting organizer makes this choice when they create the meeting." It can be enforced with a meeting template or sensitivity label. "Customers with a Microsoft 365 Education A1 subscription don't have the option to record and transcribe meetings automatically." [Source](https://learn.microsoft.com/en-us/microsoftteams/manage-meeting-recording-options) (ms.date 2024-11-12, updated 2026-08-18)
-- In Graph: `allowTranscription` ("Indicates whether transcription is enabled for the meeting.") and `recordAutomatically` ("Indicates whether to record the meeting automatically."). The AI Insights page says a meeting can be set "to autotranscribe or autorecord programmatically using the update onlineMeeting API". The update page was not read; that it needs a write permission such as `OnlineMeetings.ReadWrite.All` is an inference from the permission names.
+- In Graph: `allowTranscription` ("Indicates whether transcription is enabled for the meeting.") and `recordAutomatically` ("Indicates whether to record the meeting automatically."). The AI Insights page says a meeting can be set "to autotranscribe or autorecord programmatically using the update onlineMeeting API". The update page was not read. That it needs a write permission such as `OnlineMeetings.ReadWrite.All` is inferred from the permission names.
 - Copilot interaction: "When organizers turn off Microsoft Copilot in Teams meetings and events, recording and transcription are also turned off." [Source](https://learn.microsoft.com/en-us/microsoftteams/meeting-transcription-captions)
 - Lifetime: "By default, meeting recordings and transcripts are deleted after 120 days." [Source](https://learn.microsoft.com/en-us/microsoftteams/manage-meeting-recording-options)
 - Storage: "stored in the meeting organizer's OneDrive for Business" (support page, fragment).
@@ -370,9 +370,9 @@ This is post-meeting only, so it can correct a participant list afterwards but c
 
 ## Conflicts between primary sources
 
-1. **ACS captions in Teams meetings.** The ACS join page lists under limitations: "The Calling SDK doesn't currently support closed captions for Teams meetings." ([join-teams-meeting](https://learn.microsoft.com/en-us/azure/communication-services/concepts/join-teams-meeting), ms.date 2021-10-15). The captions concept page and the how-to both document the feature as supported ([enable-closed-captions](https://learn.microsoft.com/en-us/azure/communication-services/concepts/interop/enable-closed-captions), ms.date 2023-03-22; how-to ms.date 2025-06-28). The newer, feature-owning pages are followed here.
+1. **ACS captions in Teams meetings.** The ACS join page lists under limitations: "The Calling SDK doesn't currently support closed captions for Teams meetings." ([join-teams-meeting](https://learn.microsoft.com/en-us/azure/communication-services/concepts/join-teams-meeting), ms.date 2021-10-15). The captions concept page and the how-to both document the feature as supported ([enable-closed-captions](https://learn.microsoft.com/en-us/azure/communication-services/concepts/interop/enable-closed-captions), ms.date 2023-03-22; how-to ms.date 2025-06-28). This note follows the newer, feature-owning pages.
 2. **Ad hoc calls, beta or v1.0.** The Teams platform page says "These APIs support private chat meetings, channel meetings, and ad hoc calls only in beta." The `adhocCall` resource and its `getAllTranscripts` are published under the v1.0 reference.
-3. **Admin toggle default.** The list and get transcript pages describe the tenant setting as something an administrator "has turned off". The Teams admin page says "By default, Microsoft Graph access is off", and the `getAllTranscripts` page says "A tenant administrator must enable Microsoft Graph API access to meeting transcripts before apps can retrieve them." The admin page owns the setting and is followed here. Whether a tenant that used these APIs before July 2026 was left on or off was not stated.
+3. **Admin toggle default.** The list and get transcript pages describe the tenant setting as something an administrator "has turned off". The Teams admin page says "By default, Microsoft Graph access is off", and the `getAllTranscripts` page says "A tenant administrator must enable Microsoft Graph API access to meeting transcripts before apps can retrieve them." The admin page owns the setting, and this note follows it. No page states whether a tenant that used these APIs before July 2026 was left on or off.
 
 ## Pages read and their dates
 
@@ -422,12 +422,12 @@ This is post-meeting only, so it can correct a participant list afterwards but c
 
 ## Unverified / could not confirm
 
-- **Work IQ real-time transcript developer surface.** Only the Teams admin page describes it. No page with the endpoint, permission names, transport, latency or payload was found. Whether it is usable from a desktop app is unknown.
+- **Work IQ real-time transcript interface for developers.** Only the Teams admin page describes it. No page with the endpoint, permission names, transport, latency or payload was found. Whether it is usable from a desktop app is unknown.
 - **Whether transcript content can be fetched while transcription is still running**, and whether stopping transcription mid-meeting makes it readable before the meeting ends. No page states this either way.
 - **HTTP status of the "No application access policy" error.** The page shows the JSON body only.
 - **Meetings organised in another tenant.** No primary page covers Graph access to such meetings or their transcripts. The only related statements are that the transcript is stored in the organizer's OneDrive, that a "Person from another tenant" can view but not start, stop or download a transcript in the Teams client, and that for Work IQ "the organizer's organization decides".
-- **"Meet now" meetings.** Not stated whether transcripts are reached through `onlineMeetings` or `adhocCalls`.
-- **Whether `getAllTranscripts` needs an application access policy.** Not stated on its page.
+- **"Meet now" meetings.** No page states whether transcripts are reached through `onlineMeetings` or `adhocCalls`.
+- **Whether `getAllTranscripts` needs an application access policy.** Its page does not say.
 - **Whether the `JoinWebUrl` filter works with an invitee's user ID** (as opposed to the organizer's). The "organizer's and the invited attendee's" sentence is attached to the by-ID form only.
 - **When `subject`, `attendees` and `displayName` are populated** on `onlineMeeting`. The documented example shows them empty or null.
 - **Licence needed for basic transcription.** The pages read name Teams Premium or Copilot only for translation, multilingual recognition, and "who can record and transcribe". No baseline licence statement was found.
@@ -438,4 +438,4 @@ This is post-meeting only, so it can correct a participant list afterwards but c
 - **Create call page.** Only the first half was read, and through a summarising fetcher. The permissions table and notes are quoted from that summary.
 - **Permission descriptions.** Read from the public source repository of the Learn permissions reference, not from the rendered Learn page.
 - **support.microsoft.com quotes.** These came through a summarising fetcher that returns short fragments. The Indonesian entry is corroborated by the verbatim Learn list; other fragments should be re-read in a browser before being relied on.
-- **Forum answers were excluded.** Several Microsoft Q&A threads surfaced in search (for example on cross-tenant access and on transcripts returning 403 after July 2026). They are not primary sources and nothing here relies on them.
+- **Forum answers were excluded.** Several Microsoft Q&A threads appeared in search (for example on cross-tenant access and on transcripts returning 403 after July 2026). They are not primary sources and nothing here relies on them.
