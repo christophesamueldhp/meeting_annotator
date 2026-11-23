@@ -33,15 +33,12 @@ const NEW_SPEAKER = "__new__";
 
 interface Props {
   meta: Meta;
-  /** Not loaded yet while `null`. A change reloads the meeting: the audio deletion date depends on it. */
   settings: Settings | null;
   onError: (e: unknown) => void;
   onNotice: (message: string) => void;
   onTranscribe: (numSpeakers: number | null) => void;
   onDelete: () => void;
-  /** The meeting was renamed or lost its audio. */
   onMetaChanged: (meta: Meta) => void;
-  /** A segment moved to another speaker, so the sidebar strip changed. */
   onSegmentsChanged: () => void;
 }
 
@@ -56,11 +53,9 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
   const audio = useRef<HTMLAudioElement>(null);
   const titleId = useId();
 
-  // `meta` changes whenever the backend reports an update, e.g. after "Transcribe again".
   useEffect(() => {
     api.getMeeting(meta.id).then(setDetail).catch(onError);
-  }, [meta, settings]); // eslint-disable-line react-hooks/exhaustive-deps
-  // Notes may finish after the user left and came back, when no request of this pane is waiting.
+  }, [meta, settings]);
   useEvent(events.notesDone, (doneId) => {
     if (doneId === meta.id) api.getMeeting(meta.id).then(setDetail).catch(onError);
   });
@@ -75,7 +70,6 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
   const id = meta.id;
   const audioDeletedNote = meta.audio_deleted_at !== null ? S.audioDeleted(formatLongDate(meta.audio_deleted_at)) : undefined;
   const audioDeleted = audioDeletedNote !== undefined;
-  // `detail` is reloaded a moment after the audio was deleted; until then it still holds a date.
   const audioDeletionNote =
     audioDeleted || detail.audio_deletion_at === null
       ? null
@@ -83,10 +77,8 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
         ? S.audioDeletedSoon
         : S.audioKeptUntil(formatLongDate(detail.audio_deletion_at));
   const colorOf = new Map(detail.speakers.map((s, i) => [s.label, speakerColor(i)]));
-  // Nothing is highlighted until playback has started.
   const playingIndex = current > 0 || playing ? currentIndex(transcript.segments, current) : -1;
   const failedClips = transcript.segments.filter((s) => s.failed).length;
-  // The backend refuses a final pass while notes are being generated.
   const notesBusy = generatingNotes || detail.notes_busy;
 
   const update = (request: Promise<MeetingDetail>) => request.then(setDetail).catch(onError);
@@ -110,7 +102,6 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
     setCurrent(t);
   }
 
-  // A seek during play() aborts it, which is expected; anything else means the audio can't play.
   const playFailed = (e: unknown) => {
     if (!(e instanceof DOMException && e.name === "AbortError")) onError(S.audioUnavailable);
   };
@@ -309,8 +300,6 @@ interface RowProps {
   onEditText: (index: number, text: string) => void;
 }
 
-// Callbacks are omitted from the comparison: they only use refs, state setters, the meeting id
-// (fixed per mount, as App keys the pane on it) and props whose behaviour never changes.
 const SegmentRow = memo(
   function SegmentRow({ seg, index, current, color, speakers, canPlay, onPlay, onMove, onEditText }: RowProps) {
     return (
@@ -348,13 +337,9 @@ const SegmentRow = memo(
             spellCheck={false}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
-                // plaintext-only still inserts a newline on Enter without this.
                 e.preventDefault();
                 if (!e.shiftKey) e.currentTarget.blur();
               } else if (e.key === "Escape") {
-                // Safe because the div is keyed on seg.text: this node either never
-                // needs a further in-place text update (same key), or gets torn down
-                // entirely on the next real change (different key, full remount).
                 e.currentTarget.textContent = seg.text;
                 e.currentTarget.blur();
               }
@@ -373,7 +358,6 @@ const SegmentRow = memo(
   (a, b) => a.seg === b.seg && a.index === b.index && a.current === b.current && a.color === b.color && a.speakers === b.speakers && a.canPlay === b.canPlay,
 );
 
-/** Dropdown on a native <details>; picking an item, Escape or a click outside closes it. */
 function Menu({ summary, summaryClass, label, children }: { summary: ReactNode; summaryClass: string; label?: string; children: ReactNode }) {
   const ref = useRef<HTMLDetailsElement>(null);
   const [open, setOpen] = useState(false);

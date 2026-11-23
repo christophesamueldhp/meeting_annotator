@@ -34,7 +34,6 @@ def machine_id() -> str:
 
 
 def default_threads() -> int:
-    """Physical cores; on Apple Silicon only the performance cores (efficiency cores slow onnxruntime down)."""
     if tier() == "apple-silicon":
         out = subprocess.run(["sysctl", "-n", "hw.perflevel0.physicalcpu"], capture_output=True, text=True)
         if out.stdout.strip().isdigit():
@@ -57,8 +56,6 @@ def machine_profile() -> dict:
 
 
 class PeakRss:
-    """Tracks the peak resident memory of this process plus its children (e.g. whisper-cli)."""
-
     def __init__(self, interval: float = 0.1):
         self.interval = interval
         self._peak = 0

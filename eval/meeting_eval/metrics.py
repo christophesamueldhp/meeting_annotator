@@ -9,10 +9,6 @@ _SPACES = re.compile(r"\s+")
 
 
 def normalize_text(text: str) -> str:
-    """Lowercase and drop punctuation, keeping word-internal hyphens (Indonesian reduplication).
-
-    Apostrophes are deleted rather than turned into spaces, so "don't"/"dont" and "Ma'ruf"/"Maruf" match.
-    """
     if not text:
         return ""
     text = unicodedata.normalize("NFKC", text).lower()
@@ -68,14 +64,13 @@ def _seglst(segments) -> list[dict]:
 
 
 def cpwer(reference, hypothesis) -> ErrorCount:
-    """Concatenated minimum-permutation WER. Inputs are sequences of objects with speaker/start/end/text."""
     ref, hyp = _seglst(reference), _seglst(hypothesis)
     ref_words = sum(len(s["words"].split()) for s in ref)
     if not hyp:
         return ErrorCount(ref_words, ref_words)
     if not ref:
         return ErrorCount(sum(len(s["words"].split()) for s in hyp), 0)
-    import meeteval  # optional "report" extra; not installed on benchmark-only machines
+    import meeteval
 
     result = meeteval.wer.cpwer(ref, hyp)["s"]
     return ErrorCount(result.errors, result.length)

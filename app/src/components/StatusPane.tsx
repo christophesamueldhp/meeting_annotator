@@ -8,7 +8,6 @@ import { SpeakersSelect } from "./SpeakersSelect";
 
 interface Props {
   meta: Meta;
-  /** The stored transcript could not be read; shown instead of the status. */
   transcriptError?: string;
   onTranscribe: (numSpeakers: number | null) => void;
   onDelete: () => void;

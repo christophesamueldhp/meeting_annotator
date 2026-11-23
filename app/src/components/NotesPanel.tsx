@@ -8,21 +8,16 @@ import { Icon } from "./Icon";
 interface Props {
   id: string;
   stored: StoredNotes | null;
-  /** Owners named like a speaker get that speaker's colour. */
   speakers: Speaker[];
-  /** Notes are being generated, by this panel or by a request from before the pane was reopened. */
   busy: boolean;
-  /** This panel's own request started or ended. */
   onGenerating: (generating: boolean) => void;
   onError: (e: unknown) => void;
   onChange: (stored: StoredNotes) => void;
 }
 
-/** Generate, show and edit a meeting's notes (meeting-notes spec §4.4). */
 export function NotesPanel({ id, stored, speakers, busy, onGenerating, onError, onChange }: Props) {
   const [lang, setLang] = useState<NotesLang>(stored?.notes.lang ?? "id");
   const [confirming, setConfirming] = useState(false);
-  // Saves still in flight count as edits, so Regenerate right after an edit still asks first.
   const saving = useRef(0);
 
   async function generate() {
@@ -36,7 +31,6 @@ export function NotesPanel({ id, stored, speakers, busy, onGenerating, onError, 
     onGenerating(false);
   }
 
-  // Edits would be lost, so ask first.
   const regenerate = () => (stored?.edited || saving.current > 0 ? setConfirming(true) : generate());
 
   const save = (notes: Notes) => {
@@ -98,7 +92,6 @@ export function NotesPanel({ id, stored, speakers, busy, onGenerating, onError, 
   );
 }
 
-/** Replaces item `i`, or removes it when `value` is null. */
 function replaced<T>(list: T[], i: number, value: T | null): T[] {
   return value === null ? list.filter((_, j) => j !== i) : list.map((x, j) => (j === i ? value : x));
 }
@@ -181,11 +174,9 @@ function NotesBody({ notes, names, onSave }: { notes: Notes; names: string[]; on
   );
 }
 
-/** Text edited in place: Enter or blur saves the trimmed text, Escape restores it. */
 function Editable({ text, placeholder, className, onSave }: { text: string; placeholder?: string; className?: string; onSave: (text: string) => void }) {
   return (
     <span
-      // Keyed on the text so an outside change remounts the node instead of fighting the edit.
       key={text}
       className={className ? `editable ${className}` : "editable"}
       contentEditable="plaintext-only"

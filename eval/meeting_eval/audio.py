@@ -8,7 +8,6 @@ SR = 16000
 
 
 def load_audio(path: Path) -> np.ndarray:
-    """Mono float32 samples at 16 kHz."""
     data, sr = sf.read(str(path), dtype="float32", always_2d=True)
     mono = data.mean(axis=1)
     if sr != SR:

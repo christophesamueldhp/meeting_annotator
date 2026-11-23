@@ -24,8 +24,6 @@ def test_score_is_zero_for_a_perfect_owner_transcript():
 
 
 def test_score_attributes_errors_to_sentence_classes():
-    # "dua" -> "x" is a substitution in the id sentence; trailing "lima" is an insertion
-    # counted for the sentence of the nearest preceding reference word (mix).
     s = score([("id", "satu dua"), ("mix", "tiga empat")], "satu x tiga empat lima")
     assert s == {"wer": 0.5, "wer_id": 0.5, "wer_mix": 0.5, "insertions": 1}
 

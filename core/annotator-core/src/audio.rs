@@ -28,8 +28,6 @@ pub fn decode_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
     Ok((mono, rate))
 }
 
-/// Decodes `path` packet by packet, handing `on_samples` the sample rate, the track's frame
-/// count when the container states it, and the packet's mono samples. Returns the sample rate.
 fn decode_packets(
     path: &Path,
     mut on_samples: impl FnMut(u32, Option<u64>, &[f32]) -> Result<()>,
@@ -72,7 +70,7 @@ fn decode_packets(
         }
         let buf = match decoder.decode(&packet) {
             Ok(b) => b,
-            Err(SymError::DecodeError(_)) => continue, // skip a corrupt packet
+            Err(SymError::DecodeError(_)) => continue,
             Err(e) => return Err(audio_err(path, e)),
         };
         rate = buf.spec().rate();
@@ -131,7 +129,6 @@ pub struct StreamResampler {
     from: u32,
     pending: Vec<f32>,
     received: u64,
-    /// Output frames still to drop for the filter's startup delay.
     skip: usize,
     emitted: u64,
 }
@@ -248,8 +245,6 @@ pub fn load_16k(path: &Path) -> Result<Vec<f32>> {
         if out.capacity() == 0
             && let Some(frames) = frames
         {
-            // Sized once: growing by doubling would briefly need up to three times the audio.
-            // A wrong header must not abort on a huge request, so a failure is ignored.
             let _ =
                 out.try_reserve_exact((frames * SAMPLE_RATE as u64).div_ceil(rate as u64) as usize);
         }
@@ -288,13 +283,13 @@ pub fn wav_bytes(pcm: &[f32], rate: u32) -> Vec<u8> {
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(36 + data_len).to_le_bytes());
     out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk size
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&rate.to_le_bytes());
-    out.extend_from_slice(&(rate * 2).to_le_bytes()); // byte rate
-    out.extend_from_slice(&2u16.to_le_bytes()); // block align
-    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
     for s in pcm {
@@ -360,8 +355,6 @@ mod tests {
         }
     }
 
-    /// Resamples `n` frames of the 220 Hz test sine and checks size and every sample
-    /// against the ideal 16 kHz sine, skipping 2 ms at each end for filter edge effects.
     fn assert_resampled_sine(from: u32, n: usize) {
         let input = sine(from, n as f64 / from as f64);
         assert_eq!(input.len(), n);
@@ -432,7 +425,6 @@ mod tests {
             let expected = resample(&input, from, SAMPLE_RATE).unwrap();
             let mut r = StreamResampler::new(from).unwrap();
             let mut out = Vec::new();
-            // uneven chunk sizes, like audio callbacks
             for chunk in input.chunks(333) {
                 out.extend(r.push(chunk).unwrap());
             }

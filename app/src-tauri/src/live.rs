@@ -1,5 +1,3 @@
-//! Live draft: transcribes each finished utterance of one track while recording.
-
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::thread;
@@ -24,11 +22,9 @@ pub struct DraftLine {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LiveMsg {
     Line(DraftLine),
-    /// Sent once when transcription starts failing; a later line means it recovered.
     Error(String),
 }
 
-/// Runs until the recorder closes the channel.
 pub fn run(
     mut session: LiveSession,
     track: Track,
@@ -59,8 +55,6 @@ pub fn run(
     }
 }
 
-/// Starts the live draft for one track on its own thread. The unfinished last utterance is
-/// dropped at Stop, because the draft is discarded anyway.
 pub fn spawn(
     track: Track,
     api_key: String,
@@ -69,8 +63,6 @@ pub fn spawn(
     emit: impl Fn(LiveMsg) + Send + 'static,
 ) {
     thread::spawn(move || {
-        // The final pass's retry backoff would delay "Live draft unavailable" and recovery
-        // far too long for a live draft; fail and retry immediately instead.
         let engines = OpenRouterEngine::new(LIVE_MODEL, &api_key)
             .map(|e| e.with_backoff(Duration::ZERO))
             .and_then(|asr| Ok((asr, SileroStream::for_live_draft(&vad_model)?)));
@@ -82,8 +74,6 @@ pub fn spawn(
                 &emit,
             ),
             Err(e) => {
-                // Errors are dropped until the recording is registered; the first chunk means
-                // the recorder is running, so emitting after it reaches the subscribed UI.
                 let _ = audio.recv();
                 emit(LiveMsg::Error(e.to_string()));
             }
@@ -101,7 +91,6 @@ mod tests {
 
     use super::*;
 
-    /// One utterance per pushed chunk, one second apart.
     struct PerChunk(f64);
     impl StreamingVad for PerChunk {
         fn push(&mut self, pcm: &[f32]) -> Vec<Utterance> {
@@ -114,7 +103,6 @@ mod tests {
         }
     }
 
-    /// Replies with the scripted results in order; `None` is an error.
     struct Script(Mutex<Vec<Option<&'static str>>>);
     impl AsrEngine for Script {
         fn transcribe(

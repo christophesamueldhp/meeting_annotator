@@ -26,5 +26,4 @@ def _speaker_for(seg: AsrSegment, turns: list[Turn]) -> str:
 
 
 def assign_speakers(asr: list[AsrSegment], turns: list[Turn]) -> list[Segment]:
-    """Give each ASR segment the speaker with the largest total overlap, summed over that speaker's turns."""
     return [Segment(_speaker_for(s, turns), s.start, s.end, s.text, "") for s in asr]

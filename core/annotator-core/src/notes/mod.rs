@@ -1,5 +1,3 @@
-//! Meeting notes from a transcript with an LLM (spec 2026-10-03-meeting-notes-design.md).
-
 pub mod openrouter;
 
 use serde::{Deserialize, Serialize};
@@ -62,7 +60,6 @@ pub trait LlmEngine: Send + Sync {
     fn name(&self) -> String;
 }
 
-/// The model's reply: `Notes` without `lang`, which `generate` sets.
 #[derive(Deserialize)]
 struct Reply {
     summary: String,
@@ -81,7 +78,6 @@ pub fn generate(segments: &[Segment], lang: NotesLang, llm: &dyn LlmEngine) -> R
     if text.is_empty() {
         return Err(Error::Notes("the transcript is empty".into()));
     }
-    // About three characters per token for Indonesian and English text.
     let tokens = text.chars().count() / 3;
     if tokens > MAX_PROMPT_TOKENS {
         return Err(Error::Notes(format!(
@@ -153,7 +149,6 @@ fn system_prompt(lang: NotesLang) -> String {
     )
 }
 
-/// Reads the first `{` to the last `}` of `reply`, so code fences and chatter around it pass.
 fn parse_reply(reply: &str) -> std::result::Result<Reply, String> {
     let (Some(start), Some(end)) = (reply.find('{'), reply.rfind('}')) else {
         return Err("no JSON object in the reply".into());
@@ -226,7 +221,6 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// Returns the queued replies in order and records every (system, user) pair.
     struct FakeLlm {
         replies: Mutex<Vec<String>>,
         calls: Mutex<Vec<(String, String)>>,
@@ -368,7 +362,7 @@ mod tests {
         let llm = FakeLlm::new(&[REPLY]);
         let err = generate(&[seg("Rina", 0.0, "  ")], NotesLang::Id, &llm).unwrap_err();
         assert!(err.to_string().contains("empty"), "{err}");
-        let long = "kata ".repeat(70_000); // 350,000 chars, about 116,000 tokens
+        let long = "kata ".repeat(70_000);
         let err = generate(&[seg("Rina", 0.0, &long)], NotesLang::Id, &llm).unwrap_err();
         assert!(err.to_string().contains("too long"), "{err}");
         assert!(llm.calls().is_empty());

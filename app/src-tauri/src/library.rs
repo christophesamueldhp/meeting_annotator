@@ -1,5 +1,3 @@
-//! Meeting folders on disk: `meta.json`, the audio file and `transcript.json`.
-
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -18,9 +16,7 @@ use crate::settings::{Retention, Settings};
 const META: &str = "meta.json";
 const TRANSCRIPT: &str = "transcript.json";
 const NOTES: &str = "notes.json";
-/// File name of the system-audio track of an online meeting.
 pub const SYSTEM_AUDIO: &str = "system.wav";
-/// File name of the mixed mic+system track played back for online meetings.
 pub const PLAYBACK: &str = "playback.wav";
 const SECONDS_PER_DAY: u64 = 86_400;
 
@@ -53,7 +49,6 @@ pub struct Meta {
     pub source: Source,
     pub original_name: Option<String>,
     pub audio_file: String,
-    /// System-audio track of an online meeting; absent in meetings saved before 2b.
     #[serde(default)]
     pub system_audio_file: Option<String>,
     pub status: Status,
@@ -70,19 +65,15 @@ pub struct Meta {
 }
 
 impl Meta {
-    /// Recorded with a system-audio track for the remote participants.
     pub fn online(&self) -> bool {
         self.system_audio_file.is_some()
     }
 
-    /// A final pass needs the audio.
     pub fn can_transcribe(&self) -> bool {
         self.audio_deleted_at.is_none()
     }
 }
 
-/// A meeting as the frontend receives it: the stored metadata plus answers derived from it,
-/// which are not written to `meta.json`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MeetingView {
     #[serde(flatten)]
@@ -101,34 +92,21 @@ impl From<Meta> for MeetingView {
     }
 }
 
-/// How a recording ended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordingEnd {
-    /// Saved, and the final pass is queued next; the status stays until then.
-    Saved {
-        duration_s: f64,
-    },
-    /// Saved without a final pass: on quit, after a crash, or when queueing failed.
-    Recovered {
-        duration_s: f64,
-    },
+    Saved { duration_s: f64 },
+    Recovered { duration_s: f64 },
     Failed(String),
 }
 
-/// How a final pass ended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PassEnd {
-    Done {
-        duration_s: f64,
-    },
+    Done { duration_s: f64 },
     Cancelled,
     Failed(String),
-    /// The app quit or crashed while the pass was queued or running.
     Interrupted,
 }
 
-/// When the audio of a meeting has outlived `retention` (unix seconds); never for audio
-/// that is kept forever or already deleted.
 pub fn audio_due_at(meta: &Meta, retention: Retention) -> Option<u64> {
     let days = retention.days()?;
     meta.audio_deleted_at
@@ -149,7 +127,6 @@ pub struct Speaker {
     pub name: String,
 }
 
-/// Notes of a meeting with how they were made; `edited` once the user changed them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredNotes {
     pub notes: annotator_core::notes::Notes,
@@ -164,7 +141,6 @@ pub struct StoredNotes {
 #[derive(Clone)]
 pub struct Library {
     root: PathBuf,
-    /// Serializes reads-modify-writes across all clones (background job + Tauri commands).
     lock: Arc<Mutex<()>>,
 }
 
@@ -176,7 +152,6 @@ impl Library {
         }
     }
 
-    /// `<data dir>/meeting-annotator/meetings`, next to the models directory.
     pub fn default_root() -> PathBuf {
         dirs::data_dir()
             .unwrap_or_else(std::env::temp_dir)
@@ -198,7 +173,6 @@ impl Library {
             .map(|f| self.root.join(&meta.id).join(f))
     }
 
-    /// The mixed mic+system track for an online meeting, once it exists; else the mic-only audio.
     pub fn playback_path(&self, meta: &Meta) -> PathBuf {
         let playback = self.root.join(&meta.id).join(PLAYBACK);
         if meta.system_audio_file.is_some() && playback.exists() {
@@ -208,7 +182,6 @@ impl Library {
         }
     }
 
-    /// Meeting ids are creation times in milliseconds, so only digits are valid.
     fn dir(&self, id: &str) -> Result<PathBuf> {
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
             bail!("invalid meeting id {id:?}");
@@ -216,7 +189,6 @@ impl Library {
         Ok(self.root.join(id))
     }
 
-    /// Creates the folder and `meta.json`; the caller writes the audio file.
     pub fn create(
         &self,
         title: &str,
@@ -228,7 +200,6 @@ impl Library {
         self.create_with(title, source, audio_ext, original_name, status, |_| {})
     }
 
-    /// A meeting about to be recorded, with a system-audio track when `online`.
     pub fn create_recording(&self, title: &str, online: bool) -> Result<Meta> {
         self.create_with(
             title,
@@ -286,7 +257,6 @@ impl Library {
         Ok(meta)
     }
 
-    /// All meetings, newest first; folders without a readable `meta.json` are skipped.
     pub fn list(&self) -> Result<Vec<Meta>> {
         let Ok(entries) = fs::read_dir(&self.root) else {
             return Ok(Vec::new());
@@ -337,8 +307,6 @@ impl Library {
         self.update(id, |m| m.title = title.to_string())
     }
 
-    /// Records how a recording ended. A system track that was not kept (silent, empty or
-    /// broken) is dropped, which loses only the remote side.
     pub fn recording_ended(&self, id: &str, system_kept: bool, end: RecordingEnd) -> Result<Meta> {
         self.update(id, |m| {
             if !system_kept {
@@ -358,7 +326,6 @@ impl Library {
         })
     }
 
-    /// Marks the meeting queued for a final pass; refused once its audio was deleted.
     pub fn queue_final_pass(&self, id: &str, num_speakers: Option<usize>) -> Result<Meta> {
         let _guard = self.lock.lock().unwrap();
         let mut meta = self.load(id)?;
@@ -376,8 +343,6 @@ impl Library {
         self.update(id, |m| m.status = Status::Transcribing)
     }
 
-    /// Records how a final pass ended. A pass that did not finish must not hide a transcript
-    /// from an earlier run: the meeting stays `ready` and the error says what happened.
     pub fn final_pass_ended(&self, id: &str, end: PassEnd) -> Result<Meta> {
         let _guard = self.lock.lock().unwrap();
         let mut meta = self.load(id)?;
@@ -455,7 +420,6 @@ impl Library {
         write_atomic(&self.dir(id)?.join(NOTES), json.as_bytes())
     }
 
-    /// Replaces the notes' content with the user's edit and marks them edited.
     pub fn edit_notes(&self, id: &str, notes: annotator_core::notes::Notes) -> Result<StoredNotes> {
         let _guard = self.lock.lock().unwrap();
         let mut stored = self
@@ -467,7 +431,6 @@ impl Library {
         Ok(stored)
     }
 
-    /// Flags existing notes as written from an earlier transcript; no notes is not an error.
     fn mark_notes_outdated_locked(&self, id: &str) -> Result<()> {
         let Some(mut stored) = self.load_notes(id)? else {
             return Ok(());
@@ -476,14 +439,12 @@ impl Library {
         self.save_notes_locked(id, &stored)
     }
 
-    /// Removes the meeting folder with its audio and all derived data.
     pub fn delete(&self, id: &str) -> Result<()> {
         let _guard = self.lock.lock().unwrap();
         fs::remove_dir_all(self.dir(id)?)?;
         Ok(())
     }
 
-    /// Removes the audio files and records when; the transcript, notes and metadata stay.
     pub fn delete_audio(&self, id: &str) -> Result<Meta> {
         let _guard = self.lock.lock().unwrap();
         let mut meta = self.load(id)?;
@@ -497,7 +458,6 @@ impl Library {
             bail!("Cancel the transcription first.");
         }
         let dir = self.dir(id)?;
-        // By name, not through `system_audio_file`: a dropped system track can still be on disk.
         for name in [meta.audio_file.as_str(), SYSTEM_AUDIO, PLAYBACK] {
             match fs::remove_file(dir.join(name)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -509,8 +469,6 @@ impl Library {
         Ok(meta)
     }
 
-    /// Meetings whose audio has outlived `retention` at `now` (unix seconds). Only meetings
-    /// with a readable transcript count, and never one that is recording or being transcribed.
     pub fn audio_due(&self, retention: Retention, now: u64) -> Vec<Meta> {
         if retention.days().is_none() {
             return Vec::new();
@@ -524,8 +482,6 @@ impl Library {
         due
     }
 
-    /// Deletes the audio that is due and returns the meetings it was removed from. Does
-    /// nothing until the first-launch retention notice has been answered.
     pub fn delete_due_audio(&self, settings: &Settings, now: u64) -> Vec<Meta> {
         if !settings.retention_notice_answered {
             return Vec::new();
@@ -542,7 +498,6 @@ impl Library {
             .collect()
     }
 
-    /// How many meetings would lose their audio at `now` under each period.
     pub fn audio_due_counts(&self, now: u64) -> BTreeMap<Retention, usize> {
         [
             Retention::Days7,
@@ -555,8 +510,6 @@ impl Library {
         .collect()
     }
 
-    /// Stores the answer to the first-launch retention notice, then deletes the audio that
-    /// is due. Nothing is deleted when the answer cannot be saved.
     pub fn answer_retention_notice(
         &self,
         settings_path: &Path,
@@ -572,7 +525,6 @@ impl Library {
         Ok((settings, deleted))
     }
 
-    /// An empty name removes the custom name, so the default label shows again.
     pub fn rename_speaker(&self, id: &str, label: &str, name: &str) -> Result<Meta> {
         let name = name.trim();
         self.update(id, |m| {
@@ -584,9 +536,6 @@ impl Library {
         })
     }
 
-    /// Repairs state left by a crash: unfinished recordings become `recovered`
-    /// (or `failed` if the audio can't be repaired); interrupted jobs become `failed`,
-    /// or `ready` if a transcript from an earlier run already exists.
     pub fn recover_after_crash(&self, repair_wav: impl Fn(&Path) -> Result<f64>) -> Result<()> {
         for meta in self.list()? {
             let result = match meta.status {
@@ -633,9 +582,6 @@ impl Library {
     }
 }
 
-/// Assigns a segment to `label`, or to a new speaker when `label` is `None`.
-/// `speaker_names` is consulted too, so a new speaker never reuses a label that
-/// still carries a custom name from an earlier, now-orphaned assignment.
 pub fn move_segment(
     t: &mut Transcript,
     index: usize,
@@ -666,7 +612,6 @@ fn next_label(t: &Transcript, speaker_names: &BTreeMap<String, String>) -> Strin
     format!("spk{}", max.map_or(0, |n| n + 1))
 }
 
-/// The user's name for a pipeline label, else "Speaker N" for `spk{N-1}`, else the label.
 pub fn display_name(meta: &Meta, label: &str) -> String {
     if let Some(name) = meta.speaker_names.get(label) {
         return name.clone();
@@ -680,7 +625,6 @@ pub fn display_name(meta: &Meta, label: &str) -> String {
     }
 }
 
-/// Speakers in order of first appearance, with display names.
 pub fn speakers(meta: &Meta, t: &Transcript) -> Vec<Speaker> {
     let mut out: Vec<Speaker> = Vec::new();
     for seg in &t.segments {
@@ -694,8 +638,6 @@ pub fn speakers(meta: &Meta, t: &Transcript) -> Vec<Speaker> {
     out
 }
 
-/// Who talks most in each of `buckets` equal slices of the meeting, as an index into
-/// `speakers(meta, t)` (first appearance order); `None` where nobody talks.
 pub fn speaker_strip(t: &Transcript, buckets: usize) -> Vec<Option<u8>> {
     let mut order: Vec<&str> = Vec::new();
     for seg in &t.segments {
@@ -730,14 +672,12 @@ pub fn speaker_strip(t: &Transcript, buckets: usize) -> Vec<Option<u8>> {
             talk.iter()
                 .enumerate()
                 .filter(|(_, talk_s)| **talk_s > 0.0)
-                // On equal talk time the earlier speaker wins.
                 .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
                 .map(|(i, _)| u8::try_from(i).unwrap_or(u8::MAX))
         })
         .collect()
 }
 
-/// Copy of the transcript with display names in place of labels, for export.
 pub fn named(meta: &Meta, t: &Transcript) -> Transcript {
     let mut t = t.clone();
     for seg in &mut t.segments {
@@ -794,7 +734,6 @@ pub(crate) mod tests {
     const DAY: u64 = 86_400;
     const NOW: u64 = 1_800_000_000;
 
-    /// A meeting created `age_days` ago, with audio on disk.
     fn aged(lib: &Library, status: Status, age_days: u64, with_transcript: bool) -> Meta {
         let m = lib
             .create("T", Source::Recorded, "wav", None, status)
@@ -933,7 +872,6 @@ pub(crate) mod tests {
     fn an_answer_that_cannot_be_saved_deletes_nothing() {
         let (d, lib) = lib();
         let old = aged(&lib, Status::Ready, 400, true);
-        // A folder where the settings file should be makes the save fail.
         let path = d.path().join("settings.json");
         fs::create_dir(&path).unwrap();
         assert!(
@@ -945,7 +883,6 @@ pub(crate) mod tests {
 
     #[test]
     fn strip_marks_who_talks_most_per_slice() {
-        // Segments of one second at 0, 1 and 2; the meeting is 9 s long.
         let t = transcript(&["spk1", "spk0", "spk1"]);
         assert_eq!(speaker_strip(&t, 3), vec![Some(0), None, None]);
         assert_eq!(
@@ -1017,7 +954,7 @@ pub(crate) mod tests {
         assert_eq!(b.audio_file, "audio.m4a");
         assert_eq!(lib.audio_path(&b), lib.root().join(&b.id).join("audio.m4a"));
         let ids: Vec<_> = lib.list().unwrap().into_iter().map(|m| m.id).collect();
-        assert_eq!(ids, vec![b.id.clone(), a.id.clone()]); // newest first
+        assert_eq!(ids, vec![b.id.clone(), a.id.clone()]);
         assert_eq!(lib.load(&a.id).unwrap(), a);
         lib.delete(&a.id).unwrap();
         assert!(!lib.root().join(&a.id).exists());
@@ -1183,7 +1120,6 @@ pub(crate) mod tests {
         let named = named(&m, &t);
         assert_eq!(named.segments[0].speaker, "Budi");
         assert_eq!(named.segments[1].speaker, "Speaker 1");
-        // an empty name restores the default
         let m = lib.rename_speaker(&m.id, "spk1", " ").unwrap();
         assert!(m.speaker_names.is_empty());
         assert_eq!(display_name(&m, "Saya"), "Saya");
@@ -1287,8 +1223,6 @@ pub(crate) mod tests {
 
     #[test]
     fn move_to_new_speaker_skips_labels_with_a_custom_name() {
-        // spk3 has no segments left but still carries a custom name from an earlier move;
-        // a new speaker must not reuse it even though it's higher than any current label.
         let mut t = transcript(&["spk0", "spk1"]);
         let mut names = BTreeMap::new();
         names.insert("spk3".to_string(), "Charlie".to_string());
@@ -1442,15 +1376,12 @@ pub(crate) mod tests {
         let good = lib.load(&good.id).unwrap();
         assert_eq!((good.status, good.duration_s), (Status::Recovered, 3.0));
         assert_eq!(good.system_audio_file.as_deref(), Some(SYSTEM_AUDIO));
-        // A broken system track loses only the remote side; the microphone is kept.
         let broken = lib.load(&broken.id).unwrap();
         assert_eq!(broken.status, Status::Recovered);
         assert_eq!(broken.system_audio_file, None);
-        // A system track that repaired to zero samples (denied capture) is dropped too.
         let empty = lib.load(&empty.id).unwrap();
         assert_eq!(empty.status, Status::Recovered);
         assert_eq!(empty.system_audio_file, None);
-        // So is one holding only exact zeros (capture switched off in System Settings).
         let silent = lib.load(&silent.id).unwrap();
         assert_eq!(silent.status, Status::Recovered);
         assert_eq!(silent.system_audio_file, None);
@@ -1510,7 +1441,6 @@ pub(crate) mod tests {
             .create("T", Source::Imported, "m4a", None, Status::Ready)
             .unwrap();
         let folder = lib.root().join(&m.id);
-        // `system_audio_file` is unset, as after a recovery that gave up on the system track.
         for name in ["audio.m4a", "system.wav"] {
             fs::write(folder.join(name), "pcm").unwrap();
         }

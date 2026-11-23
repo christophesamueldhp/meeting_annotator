@@ -65,9 +65,6 @@ pub fn run() {
                 let mut last_run: Option<SystemTime> = None;
                 loop {
                     let now = SystemTime::now();
-                    // Wall-clock time, checked hourly: one long sleep would not count the
-                    // hours the computer spends asleep.
-                    // A clock set back past the last run counts as due, or the runs would stall.
                     if last_run.is_none_or(|t| !now.duration_since(t).is_ok_and(|d| d < DAY)) {
                         last_run = Some(now);
                         let settings = Settings::load(&Settings::default_path());
@@ -132,7 +129,6 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building the app")
         .run(|app, event| {
-            // Closing the window and Cmd+Q both end here; save a running recording first.
             if let RunEvent::Exit = event
                 && let Err(e) = commands::save_on_exit(&app.state::<AppState>())
             {

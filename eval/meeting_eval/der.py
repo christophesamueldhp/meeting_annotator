@@ -5,7 +5,7 @@ from scipy.optimize import linear_sum_assignment
 
 from meeting_eval.reference import Turn
 
-FRAME = 0.01  # seconds
+FRAME = 0.01
 
 
 @dataclass(frozen=True)
@@ -40,7 +40,6 @@ def _activity(turns: list[Turn], speakers: list[str], n_frames: int) -> np.ndarr
 
 
 def diarization_error(ref: list[Turn], hyp: list[Turn], collar: float = 0.25) -> DerResult:
-    """Frame-based DER with overlap scored and an optimal one-to-one speaker mapping."""
     end = max((t.end for t in ref + hyp), default=0.0)
     n = int(round(end / FRAME)) + 1
     ref_spk = sorted({t.speaker for t in ref})

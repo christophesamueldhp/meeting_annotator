@@ -1,5 +1,3 @@
-//! Transcript and notes export with the user's speaker names: Markdown, JSON and Word.
-
 use std::fs::{self, File};
 use std::path::Path;
 
@@ -63,7 +61,6 @@ fn bullet(text: &str) -> Paragraph {
     Paragraph::new().add_run(Run::new().add_text(format!("• {text}")))
 }
 
-/// The same sections as `Notes::to_markdown`.
 fn notes_paragraphs(mut doc: Docx, n: &Notes) -> Docx {
     let [summary, decisions, actions, topics] = n.headings();
     doc = doc
@@ -93,7 +90,6 @@ fn notes_paragraphs(mut doc: Docx, n: &Notes) -> Docx {
     doc
 }
 
-/// Same grouping as `Transcript::to_markdown`: consecutive segments of one speaker share a paragraph.
 fn docx(title: &str, t: &Transcript, notes: Option<&Notes>) -> Docx {
     let mut doc = Docx::new()
         .add_paragraph(Paragraph::new().add_run(Run::new().add_text(title).bold().size(32)));

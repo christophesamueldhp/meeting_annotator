@@ -11,7 +11,6 @@ const WEEK_DAYS = 7;
 
 const dayStart = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 
-/** Whole local days between the meeting and `now` (rounded, so daylight-saving shifts don't matter). */
 function daysAgo(createdAt: number, now: Date): number {
   return Math.round((dayStart(now) - dayStart(new Date(createdAt * 1000))) / DAY_MS);
 }
@@ -24,7 +23,6 @@ function groupLabel(createdAt: number, now: Date): string {
   return new Date(createdAt * 1000).toLocaleDateString("en-GB", { month: "long", year: "numeric" });
 }
 
-/** Meetings (newest first) under day and month headings. */
 export function groupMeetings<T extends { created_at: number }>(metas: T[], now: Date): Group<T>[] {
   const groups: Group<T>[] = [];
   for (const meta of metas) {
@@ -36,7 +34,6 @@ export function groupMeetings<T extends { created_at: number }>(metas: T[], now:
   return groups;
 }
 
-/** Time of day for today and yesterday, else the date. */
 export function timeLabel(createdAt: number, now: Date): string {
   return daysAgo(createdAt, now) > 1 ? formatDate(createdAt) : formatTime(createdAt);
 }

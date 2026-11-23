@@ -1,5 +1,3 @@
-//! A recording session: the tracks being captured for one meeting, from Record to Stop.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -10,11 +8,9 @@ use anyhow::Result;
 use crate::library::{Library, Meta, RecordingEnd};
 use crate::recorder::{self, Recorder, Track};
 
-/// One track being captured into a file.
 pub trait Capture: Send {
     fn path(&self) -> &Path;
     fn device(&self) -> &str;
-    /// Stops capture and returns the duration in seconds.
     fn stop(self: Box<Self>) -> Result<f64>;
 }
 
@@ -32,9 +28,6 @@ impl Capture for Recorder {
     }
 }
 
-/// Starts capturing a track of the meeting `id` into a file that begins at the given instant.
-/// The flag is shared by the two tracks of an online recording: the system track sets it once
-/// it carries sound.
 pub type Open<'a> =
     &'a dyn Fn(&str, Track, &Path, Instant, Option<Arc<AtomicBool>>) -> Result<Box<dyn Capture>>;
 
@@ -44,18 +37,12 @@ pub struct Session {
     system: Option<Box<dyn Capture>>,
 }
 
-/// What stopping a session left behind.
 pub struct Stopped {
-    /// The meeting as it was left; `None` when it held nothing and was deleted.
     pub meta: Option<Meta>,
-    /// Why no final pass was queued although the recording was saved.
     pub queue_error: Option<anyhow::Error>,
 }
 
 impl Session {
-    /// Creates the meeting and starts the microphone and, for online meetings, the system
-    /// track, both aligned to one start instant. The meeting is removed again when a track
-    /// cannot start.
     pub fn start(lib: &Library, title: &str, online: bool, open: Open) -> Result<(Self, Meta)> {
         let meta = lib.create_recording(title, online)?;
         match Self::open_tracks(lib, &meta, open) {
@@ -109,19 +96,14 @@ impl Session {
         self.system.as_deref().map(Capture::device)
     }
 
-    /// Stops both tracks. Returns the microphone duration and whether the system track, if
-    /// any, was saved with sound in it.
     fn stop_tracks(self) -> (Result<f64>, bool) {
         let system = self.system.map(|c| (c.path().to_path_buf(), c.stop()));
         let mic = self.mic.stop();
-        // Scanned only after both tracks stopped: a silent track is read to the end.
         let system_kept =
             system.is_none_or(|(path, d)| d.is_ok_and(|d| d > 0.0) && recorder::has_sound(&path));
         (mic, system_kept)
     }
 
-    /// Stops the recording and saves it, then queues the final pass through `queue`. A
-    /// recording that holds nothing (see `nothing_recorded`) is deleted instead.
     pub fn stop(self, lib: &Library, queue: impl FnOnce(&str) -> Result<Meta>) -> Result<Stopped> {
         let id = self.id.clone();
         let mic_path: PathBuf = self.mic.path().to_path_buf();
@@ -154,7 +136,6 @@ impl Session {
                 queue_error: None,
             }),
             Err(e) => {
-                // Best-effort: don't leave the meeting stuck showing REC.
                 let recovered = RecordingEnd::Recovered { duration_s };
                 match lib.recording_ended(&id, system_kept, recovered) {
                     Ok(meta) => Ok(Stopped {
@@ -167,8 +148,6 @@ impl Session {
         }
     }
 
-    /// On quit: saves the recording as `recovered` (the job queue dies with the process, so
-    /// nothing is queued). If saving fails, startup crash recovery repairs the file instead.
     pub fn save_on_exit(self, lib: &Library) -> Result<()> {
         let id = self.id.clone();
         let (mic, system_kept) = self.stop_tracks();
@@ -178,8 +157,6 @@ impl Session {
     }
 }
 
-/// True when the mic caught not one non-zero sample (a blocked microphone records only zeros)
-/// and no system audio was kept either.
 fn nothing_recorded(mic: &Path, system_heard: bool) -> bool {
     !system_heard && !recorder::has_sound(mic)
 }
@@ -237,7 +214,6 @@ mod tests {
         }
     }
 
-    /// Fake devices: what each track records, and which track fails to start or to stop.
     struct Rig {
         mic: &'static [i16],
         system: &'static [i16],

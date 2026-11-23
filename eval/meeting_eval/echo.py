@@ -1,8 +1,4 @@
-"""Scores the owner's ("Saya") words of a scripted dual-track recording (echo-cancellation spec §6).
-
-Usage (from eval/, with OPENROUTER_API_KEY in the environment):
-    uv run python -m meeting_eval.echo --cli ../target/release/annotator --meeting <meeting folder>
-"""
+"""Scores the owner's ("Saya") words of a scripted dual-track recording (echo-cancellation spec §6)."""
 import argparse
 import json
 import subprocess
@@ -32,7 +28,6 @@ def owner_text(transcript: dict) -> str:
 
 
 def align(ref: list[str], hyp: list[str]) -> list[tuple[int | None, int | None]]:
-    """Levenshtein alignment as (ref index, hyp index) pairs; None marks an insertion or a deletion."""
     d = [[i + j if i == 0 or j == 0 else 0 for j in range(len(hyp) + 1)] for i in range(len(ref) + 1)]
     for i in range(1, len(ref) + 1):
         for j in range(1, len(hyp) + 1):
@@ -53,11 +48,6 @@ def align(ref: list[str], hyp: list[str]) -> list[tuple[int | None, int | None]]
 
 
 def score(script: list[tuple[str, str]], hyp: str) -> dict:
-    """WER overall and per sentence class, plus inserted words (leaked echo).
-
-    Substitutions and deletions count for the sentence of their reference word; insertions for the
-    sentence of the nearest preceding reference word (the first sentence for leading insertions).
-    """
     ref, classes = [], []
     for cls, text in script:
         words = normalize_text(text).split()

@@ -1,5 +1,3 @@
-//! User settings stored as `settings.json` in the app's data folder.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -39,12 +37,10 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// `settings.json` next to the meetings folder.
     pub fn default_path() -> PathBuf {
         Library::default_root().with_file_name("settings.json")
     }
 
-    /// The defaults when the file is missing or unreadable, so a damaged file never enables deletion.
     pub fn load(path: &Path) -> Self {
         fs::read_to_string(path)
             .ok()
@@ -104,7 +100,6 @@ mod tests {
         assert_eq!(Settings::load(&path), settings);
         Settings::default().save(&path).unwrap();
         assert_eq!(Settings::load(&path), Settings::default());
-        // Written to a temporary file and renamed, so only the settings file is left.
         let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name())

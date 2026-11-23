@@ -71,7 +71,7 @@ def test_run_all_reruns_job_when_set_gained_a_recording(tmp_path):
     calls.clear()
     grown = RecordingSet("fleurs-id", [Recording("r1", None, "id", []), Recording("r2", None, "id", [])], [])
     run_all(["fleurs-id"], {"asr"}, only, 2, PROFILE, tmp_path, asr_runner=asr_runner, loader=lambda name: grown)
-    assert calls == ["qwen3-0.6b-int8"]  # reran because the recording ids changed
+    assert calls == ["qwen3-0.6b-int8"]
 
 
 def test_run_all_skips_record_without_recording_ids(tmp_path):
@@ -79,7 +79,7 @@ def test_run_all_skips_record_without_recording_ids(tmp_path):
 
     def asr_runner(cand, rset, threads):
         calls.append(cand.id)
-        return {"kind": "asr", "candidate": cand.id, "set": rset.name, "status": "ok"}  # no recording_ids
+        return {"kind": "asr", "candidate": cand.id, "set": rset.name, "status": "ok"}
 
     only = {"qwen3-0.6b-int8"}
     rset = RecordingSet("fleurs-id", [Recording("r1", None, "id", [])], [])
@@ -88,7 +88,7 @@ def test_run_all_skips_record_without_recording_ids(tmp_path):
 
     calls.clear()
     run_all(["fleurs-id"], {"asr"}, only, 2, PROFILE, tmp_path, asr_runner=asr_runner, loader=lambda name: rset)
-    assert calls == []  # still considered done: older records without the field are never rerun
+    assert calls == []
 
 
 def test_cloud_candidates_are_skipped_without_api_key(tmp_path, monkeypatch):
@@ -124,7 +124,7 @@ def test_cloud_candidates_run_only_when_named_in_only(tmp_path, monkeypatch, cap
 
 
 def test_cloud_candidate_named_in_only_still_needs_a_non_blank_key(tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv("OPENROUTER_API_KEY", "   ")  # blank after stripping
+    monkeypatch.setenv("OPENROUTER_API_KEY", "   ")
     seen = []
 
     def asr_runner(cand, rset, threads):

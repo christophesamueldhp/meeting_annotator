@@ -42,10 +42,6 @@ pub fn build_clips(turns: &[Turn], speech: &[Speech], total_s: f64, cfg: &ClipCo
 
     let mut sorted = turns.to_vec();
     sorted.sort_by(|a, b| a.start.total_cmp(&b.start));
-    // Track each speaker's most recently produced clip by index: merge into it when this turn
-    // is consecutive (no other speaker's turn came between) and within the gap, or when it
-    // overlaps that clip outright (diarization can nest a same-speaker turn inside another).
-    // A different speaker's turn in between -- e.g. a backchannel -- must not bridge the merge.
     let mut merged: Vec<Clip> = Vec::new();
     let mut last_by_speaker: HashMap<usize, usize> = HashMap::new();
     for t in sorted {
@@ -85,10 +81,7 @@ pub fn speech_within(speech: &[Speech], start: f64, end: f64) -> f64 {
         .sum()
 }
 
-/// Split at the middle of the longest silence inside the clip (at least 1 s from either edge),
-/// or into equal pieces of at most `max_len` when there is none, until every piece fits.
 fn split_long(clip: Clip, speech: &[Speech], max_len: f64) -> Vec<Clip> {
-    // A small tolerance avoids re-splitting a child whose length rounds a hair above max_len.
     if clip.end - clip.start <= max_len + 1e-6 {
         return vec![clip];
     }
@@ -96,7 +89,7 @@ fn split_long(clip: Clip, speech: &[Speech], max_len: f64) -> Vec<Clip> {
         .iter()
         .filter(|s| s.end > clip.start && s.start < clip.end)
         .collect();
-    let mut best: Option<(f64, f64)> = None; // (silence length, split point)
+    let mut best: Option<(f64, f64)> = None;
     for pair in inside.windows(2) {
         let (gap_start, gap_end) = (pair[0].end, pair[1].start);
         let point = (gap_start + gap_end) / 2.0;
@@ -122,14 +115,10 @@ fn split_long(clip: Clip, speech: &[Speech], max_len: f64) -> Vec<Clip> {
             ));
             out
         }
-        // No usable silence: cut directly into equal pieces instead of recursing on a
-        // `clip.start + max_len` fallback point, which can float-round to just over max_len
-        // and re-split at the same point forever.
         None => split_equal(clip, max_len),
     }
 }
 
-/// Split a clip with no usable silence into `ceil(len / max_len)` equal pieces, each `<= max_len`.
 fn split_equal(clip: Clip, max_len: f64) -> Vec<Clip> {
     let len = clip.end - clip.start;
     let n = (len / max_len).ceil() as usize;
@@ -200,9 +189,6 @@ mod tests {
         );
     }
 
-    // With the fixed fallback, a clip with no usable silence splits into equal pieces
-    // (ceil(65/30) = 3 pieces of 65/3 s each) rather than greedy 30/30/5 s chunks, so there's
-    // no tiny tail clip.
     #[test]
     fn long_clips_without_silence_split_at_max_length() {
         let clips = build_clips(&[t(0, 0.0, 65.0)], &[s(0.0, 65.0)], 65.0, &no_pad());
@@ -234,10 +220,6 @@ mod tests {
         assert!(clips.is_empty());
     }
 
-    // Regression: for a start like 2.023, `start + max_len` rounds to 30.000000000000004,
-    // so the old fallback split point recreated a child that was still (barely) over max_len
-    // and re-split at the same point forever. With the old code, this test crashes the test
-    // binary with a stack overflow instead of failing an assertion.
     #[test]
     fn split_terminates_at_a_float_boundary_that_overflowed_the_old_fallback() {
         let clips = build_clips(
@@ -249,8 +231,6 @@ mod tests {
         assert!(clips.iter().all(|c| c.end - c.start <= 30.0 + 1e-6));
     }
 
-    // Regression: padding was applied after splitting at max_len_s, so a padded clip could
-    // reach max_len_s + 2*pad_s (30.4 s) -- more than one Whisper window.
     #[test]
     fn padded_clips_fit_within_one_whisper_window() {
         let clips = build_clips(
@@ -262,8 +242,6 @@ mod tests {
         assert!(clips.iter().all(|c| c.end - c.start <= 30.0));
     }
 
-    // Regression: merging only checked merged.last(), so an interrupting different-speaker
-    // turn broke the merge and the same speaker got two overlapping clips.
     #[test]
     fn merge_considers_the_speakers_last_clip_not_just_the_previous_turn() {
         let speech = [s(0.0, 12.0)];
@@ -287,9 +265,6 @@ mod tests {
         build_clips(&[t(0, 0.0, 1.0)], &[s(0.0, 1.0)], 1.0, &cfg);
     }
 
-    // Regression: merging must only bridge *consecutive* same-speaker turns (or ones that
-    // truly overlap). A different speaker's backchannel between two A turns must not glue
-    // them into one clip -- that would transcribe the backchannel's time range twice.
     #[test]
     fn merge_does_not_bridge_a_different_speakers_backchannel() {
         let speech = [s(0.0, 5.0)];

@@ -1,5 +1,3 @@
-//! Microphone and system-audio recording to crash-safe 16 kHz mono WAVs.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -16,7 +14,6 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use serde::Serialize;
 
-/// The source a recorder captures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Track {
@@ -39,7 +36,6 @@ pub struct WavSink {
     input_rate: u32,
     unflushed: usize,
     written: u64,
-    /// Start of the recording; taken when the first audio arrives.
     t0: Option<Instant>,
     live: Option<Sender<Vec<f32>>>,
 }
@@ -65,26 +61,21 @@ impl WavSink {
         })
     }
 
-    /// Pads the file with silence from `t0` to the first audio, so tracks started together line up.
     pub fn aligned_to(mut self, t0: Instant) -> Self {
         self.t0 = Some(t0);
         self
     }
 
-    /// Also sends the 16 kHz audio to `live`; a receiver that has gone away is ignored.
     pub fn with_live(mut self, live: Sender<Vec<f32>>) -> Self {
         self.live = Some(live);
         self
     }
 
-    /// Mono samples at the input rate.
     pub fn write(&mut self, mono: &[f32]) -> Result<()> {
         if let Some(t0) = self.t0.take() {
-            // The chunk has just arrived, so its capture began one chunk length ago.
             let lead = t0.elapsed().as_secs_f64() - mono.len() as f64 / self.input_rate as f64;
             let pad = vec![0.0; (lead.max(0.0) * SAMPLE_RATE as f64) as usize];
             self.append(&pad)?;
-            // Live-draft times must be relative to t0 too, so the lead silence counts as audio.
             if let Some(live) = &self.live {
                 let _ = live.send(pad);
             }
@@ -103,8 +94,6 @@ impl WavSink {
         }
         self.written += pcm.len() as u64;
         self.unflushed += pcm.len();
-        // flush rewrites the header sizes so the file stays readable; recover() restores
-        // anything written after the last flush
         if self.unflushed >= SAMPLE_RATE as usize {
             self.writer.flush()?;
             self.unflushed = 0;
@@ -112,7 +101,6 @@ impl WavSink {
         Ok(())
     }
 
-    /// Flushes the resampler, finalizes the file and returns its duration in seconds.
     pub fn finish(self) -> Result<f64> {
         let Self {
             mut writer,
@@ -134,15 +122,11 @@ fn to_i16(s: f32) -> i16 {
     (s.clamp(-1.0, 1.0) * 32767.0) as i16
 }
 
-/// Whether a WAV holds any non-zero sample: a system-audio tap switched off in System
-/// Settings records exact zeros, which must count as no system audio.
 pub fn has_sound(path: &Path) -> bool {
     hound::WavReader::open(path)
         .is_ok_and(|r| r.into_samples::<i16>().any(|s| s.is_ok_and(|s| s != 0)))
 }
 
-/// Repairs a recording written by `WavSink` after a crash: the RIFF and data sizes are
-/// rewritten from the file length. Returns the duration in seconds.
 pub fn recover(path: &Path) -> Result<f64> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut head = vec![0u8; 4096];
@@ -162,7 +146,7 @@ pub fn recover(path: &Path) -> Result<f64> {
         }
         pos += 8 + size + (size & 1);
     };
-    let data_len = (file.metadata()?.len() - data_start) & !1; // whole 16-bit samples only
+    let data_len = (file.metadata()?.len() - data_start) & !1;
     file.set_len(data_start + data_len)?;
     file.seek(SeekFrom::Start(4))?;
     file.write_all(&((data_start + data_len - 8) as u32).to_le_bytes())?;
@@ -172,7 +156,6 @@ pub fn recover(path: &Path) -> Result<f64> {
     Ok(data_len as f64 / 2.0 / SAMPLE_RATE as f64)
 }
 
-/// Interleaved frames to mono by averaging the channels.
 pub fn downmix(interleaved: &[f32], channels: usize) -> Vec<f32> {
     if channels <= 1 {
         return interleaved.to_vec();
@@ -190,10 +173,6 @@ pub fn rms(pcm: &[f32]) -> f32 {
     (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt()
 }
 
-/// Sums `a` and `b` sample-by-sample into `out`, clamped to i16 range, continuing with
-/// whichever file is longer. Streams both files, so memory use stays constant. Writes to a
-/// temporary file next to `out` and renames it over `out`, so a crash never leaves a
-/// half-written file.
 pub fn mix(a: &Path, b: &Path, out: &Path) -> Result<()> {
     let mut ra = hound::WavReader::open(a)?;
     let mut rb = hound::WavReader::open(b)?;
@@ -215,13 +194,10 @@ pub fn mix(a: &Path, b: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Error texts for a blocked permission, where the UI offers the macOS privacy settings.
 const PERMISSION_DENIED: &str = "microphone-permission-denied";
 const SYSTEM_PERMISSION_DENIED: &str = "system-audio-permission-denied";
-/// Warning the UI shows without stopping: the microphone is silent while system audio arrives.
 const MIC_SILENT: &str = "microphone-silent";
 
-/// A recording problem as the UI receives it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Problem {
@@ -247,8 +223,6 @@ impl Problem {
     }
 }
 const LEVEL_INTERVAL: Duration = Duration::from_millis(100);
-/// How long the microphone must be exactly silent (real mics always carry some noise) before
-/// we suspect macOS denied access without reporting an error.
 const MIC_SILENCE_CHECK: Duration = Duration::from_secs(2);
 
 enum Msg {
@@ -264,9 +238,6 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// Starts capturing `track` into `path`. The file is padded to begin at `t0`, and `live`
-    /// receives the 16 kHz audio as it is written. `system_sound` is shared by the two tracks
-    /// of an online recording: the system track sets it once it carries sound.
     pub fn start(
         track: Track,
         path: &Path,
@@ -312,7 +283,7 @@ impl Recorder {
         let err_tx = tx.clone();
         let on_stream_error = move |e: cpal::Error| {
             if e.kind() == cpal::ErrorKind::Xrun {
-                return; // CPU overload glitch; the recording should keep running
+                return;
             }
             let _ = err_tx.send(Msg::Error(format!("{} error: {e}", track.name())));
         };
@@ -339,7 +310,6 @@ impl Recorder {
         }
         .map_err(|e| start_err(track, e))?;
         stream.play().map_err(|e| start_err(track, e))?;
-        // Spawned only after play() succeeds, so a failed play() doesn't leave an orphaned writer thread.
         let writer = thread::spawn(move || {
             write_loop(
                 rx,
@@ -363,10 +333,8 @@ impl Recorder {
         &self.path
     }
 
-    /// Stops capture and returns the duration; falls back to header recovery if the
-    /// writer failed, so the audio already on disk is kept.
     pub fn stop(self) -> Result<f64> {
-        drop(self.stream); // ends the callbacks, which closes the channel
+        drop(self.stream);
         match self.writer.join() {
             Ok(Ok(duration)) => Ok(duration),
             _ => recover(&self.path),
@@ -399,17 +367,14 @@ fn write_loop(
     let mut sum_sq = 0.0f32;
     let mut count = 0usize;
     let mut failed = false;
-    // Mic: watch for exact silence until either real audio arrives or the check fires.
     let mic_silence_frames = sink.input_rate as u64 * MIC_SILENCE_CHECK.as_secs();
     let mut checking_mic = track == Track::Mic;
     let mut silent_frames = 0u64;
-    // System audio has no such check: an allowed tap also stays silent until something plays,
-    // so a denied tap can't be told apart; an empty system track is dropped at Stop instead.
     while let Ok(msg) = rx.recv() {
         match msg {
             Msg::Audio(data) => {
                 if failed {
-                    continue; // drain the channel but stop touching the sink and the level meter
+                    continue;
                 }
                 let mono = downmix(&data, channels);
                 if let (Track::System, Some(sound)) = (track, system_sound)
@@ -424,8 +389,6 @@ fn write_loop(
                     } else {
                         silent_frames += mono.len() as u64;
                         if silent_frames >= mic_silence_frames {
-                            // With system audio arriving, a muted microphone is the likelier
-                            // cause and the meeting is still worth recording.
                             let online = system_sound.is_some_and(|s| s.load(Ordering::Relaxed));
                             on_error(
                                 if online {
@@ -581,7 +544,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.wav");
         let sink = WavSink::create(&path, 16_000).unwrap();
-        std::mem::forget(sink); // simulates a crash right after create, before any write
+        std::mem::forget(sink);
         assert_eq!(recover(&path).unwrap(), 0.0);
     }
 
@@ -613,7 +576,7 @@ mod tests {
             .append(true)
             .open(&path)
             .unwrap();
-        f.write_all(&vec![0u8; 3_201]).unwrap(); // 1600 samples + half a sample
+        f.write_all(&vec![0u8; 3_201]).unwrap();
         drop(f);
         let duration = recover(&path).unwrap();
         assert!((duration - 1.1).abs() < 1e-6, "{duration}");
@@ -638,16 +601,12 @@ mod tests {
             .unwrap()
             .aligned_to(t0)
             .with_live(tx);
-        // A 0.1 s chunk arriving 0.6 s after t0 started 0.5 s after it.
         sink.write(&sine(16_000, 0.1, 1)).unwrap();
         sink.write(&sine(16_000, 0.1, 1)).unwrap();
-        // Collected before finish: the live draft must see the lead silence too, so its
-        // timestamps stay relative to t0.
         let forwarded: Vec<f32> = rx.try_iter().flatten().collect();
         assert!(forwarded.len() >= 8_000 + 3_000, "{}", forwarded.len());
         assert!(forwarded[..7_900].iter().all(|&s| s == 0.0));
         let duration = sink.finish().unwrap();
-        // 0.5 s lead + 0.2 s audio, with slack for the test's own run time
         assert!((0.7..0.9).contains(&duration), "{duration}");
         let lead: Vec<i16> = hound::WavReader::open(&path)
             .unwrap()
@@ -670,10 +629,8 @@ mod tests {
         }
         sink.finish().unwrap();
         let forwarded: usize = rx.try_iter().map(|c| c.len()).sum();
-        // the resampler holds back a short tail that only `finish` writes
         assert!((14_000..=16_000).contains(&forwarded), "{forwarded}");
 
-        // A live thread that has gone away must not stop the recording.
         let (tx, rx) = mpsc::channel();
         drop(rx);
         let mut sink = WavSink::create(&dir.path().join("b.wav"), 16_000)
@@ -829,7 +786,7 @@ mod tests {
         let path = dir.path().join("a.wav");
         let sink = WavSink::create(&path, 16_000).unwrap();
         let (tx, rx) = mpsc::channel();
-        tx.send(Msg::Audio(vec![0.5f32; 100])).unwrap(); // one non-zero chunk ends the check
+        tx.send(Msg::Audio(vec![0.5f32; 100])).unwrap();
         let frames = (16_000.0 * 3.0) as usize;
         for chunk in vec![0.0f32; frames].chunks(1_600) {
             tx.send(Msg::Audio(chunk.to_vec())).unwrap();
@@ -845,8 +802,6 @@ mod tests {
 
     #[test]
     fn write_loop_does_not_flag_a_system_track_without_callbacks() {
-        // An allowed tap also stays silent until something plays (seen on macOS 2026-10-03),
-        // so a missing callback is not evidence of a denied permission.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.wav");
         let sink = WavSink::create(&path, 16_000).unwrap();

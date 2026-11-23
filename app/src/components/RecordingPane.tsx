@@ -18,7 +18,6 @@ interface Props {
   speakers: number | null;
   onSpeakersChange: (n: number | null) => void;
   onStop: (numSpeakers: number | null) => void;
-  /** A stop is in flight; finishing the audio files can take a while after a long meeting. */
   stopping: boolean;
   onOpenSystemSettings: () => void;
 }
@@ -26,7 +25,6 @@ interface Props {
 /** A silent system track can't be told apart from a denied one, so only hint after a while. */
 const NO_SYSTEM_AUDIO_HINT_MS = 5000;
 const BAR_HEIGHTS = [6, 9, 12, 15, 18];
-/** Colour index per track: the owner's mic first, the others second. */
 const TRACK_COLOR: Record<Track, number> = { mic: 0, system: 1 };
 
 const ActivityLane = memo(function ActivityLane({
@@ -187,7 +185,6 @@ export function RecordingPane({
   );
 }
 
-/** A meeting stuck showing `recording` that isn't this session's active recording, e.g. after a webview reload. */
 export function RecordingElsewhere({ meta, stopping, onStop }: { meta: Meta; stopping: boolean; onStop: () => void }) {
   return (
     <div className="pane-body">

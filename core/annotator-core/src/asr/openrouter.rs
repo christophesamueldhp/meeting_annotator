@@ -16,7 +16,6 @@ use crate::{Error, Result};
 pub const ALLOWED_MODELS: &[&str] = &[
     "xiaomi/mimo-v2.5",
     "mistralai/voxtral-small-24b-2507",
-    // No paid endpoint as of 2026-09-26 (HTTP 404); kept on the allowlist but not the default.
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
 ];
 /// Open-weight Whisper models on OpenRouter's `/audio/transcriptions` endpoint (checked 2026-10-03).
@@ -115,8 +114,6 @@ pub fn request_body(model: &str, prompt: &str, wav: &[u8]) -> Value {
     })
 }
 
-/// Body for `/audio/transcriptions`. There is no glossary: OpenRouter ignores a `prompt` here
-/// (checked 2026-10-03), and `provider.options` would tie it to one provider.
 pub fn transcription_body(model: &str, opts: &AsrOptions, wav: &[u8]) -> Value {
     let mut body = json!({
         "model": model,
@@ -150,7 +147,6 @@ pub fn clean_output(text: &str) -> String {
 
 impl AsrEngine for OpenRouterEngine {
     fn transcribe(&self, clip: &[f32], opts: &AsrOptions, cancel: &CancelToken) -> Result<String> {
-        // Counted once per call, not per HTTP attempt: retries resend the same audio.
         self.audio_samples_sent
             .fetch_add(clip.len(), Ordering::Relaxed);
         let wav = wav_bytes_16k(clip);
@@ -230,7 +226,6 @@ mod tests {
                 &CancelToken::default(),
             )
             .unwrap();
-        // Whisper output is plain text: only trimmed, unlike chat replies.
         assert_eq!(text, "\"Halo,\" katanya.");
         assert_eq!(engine.usage().prompt_tokens, 12);
         assert_eq!(engine.usage().completion_tokens, 3);
@@ -402,7 +397,6 @@ mod tests {
                 "choices": [{"message": {"role": "assistant", "content": "ok"}}]
             }));
         });
-        // A large default backoff would make this test slow if Retry-After weren't honoured.
         let eng = OpenRouterEngine::new(MODEL, "test-key")
             .unwrap()
             .with_base_url(&server.base_url())
@@ -425,7 +419,6 @@ mod tests {
         m2.assert();
     }
 
-    /// Runs `transcribe`, cancels it after 300 ms and returns the error and how long it took.
     fn cancel_mid_call(eng: &OpenRouterEngine) -> (Error, Duration) {
         let cancel = CancelToken::default();
         let start = std::time::Instant::now();

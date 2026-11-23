@@ -16,7 +16,6 @@ def test_build_whisper_command_forced_language_with_prompt():
                                 [(Path("a.wav"), Path("out/0")), (Path("b.wav"), Path("out/1"))])
     assert cmd[:3] == ["whisper-cli", "-m", "m.bin"]
     assert cmd[cmd.index("-l") + 1] == "id"
-    # "Qwen, Tauri" has 11 chars -> min(224, 11 // 2 + 2) == 7
     assert cmd[cmd.index("-mc") + 1] == "7"
     assert "--vad" in cmd and cmd[cmd.index("-vm") + 1] == "vad.bin"
     assert cmd[cmd.index("--prompt") + 1] == "Qwen, Tauri"
@@ -40,14 +39,13 @@ def test_transcribe_many_uses_timeout_factor_times_audio_seconds(monkeypatch):
 
     def fake_run(cmd, timeout):
         seen_timeouts.append(timeout)
-        # write an empty transcription for every -of output prefix in the command
         for idx, tok in enumerate(cmd):
             if tok == "-of":
                 Path(cmd[idx + 1] + ".json").write_text(json.dumps({"transcription": []}))
 
     monkeypatch.setattr(engine, "_run", fake_run)
     engine.transcribe_many([Path("a.wav")], "en")
-    assert seen_timeouts == [1000.0]  # WHISPER_TIMEOUT_FACTOR (10.0) * 100.0 audio seconds
+    assert seen_timeouts == [1000.0]
 
 
 def test_transcribe_many_timeout_factor_overridable_by_env(monkeypatch):
@@ -239,7 +237,7 @@ def test_transcribe_many_sends_a_short_recording_as_one_whole_request(tmp_path):
     client = httpx.Client(transport=httpx.MockTransport(handler))
     engine = OpenRouterEngine("mistralai/voxtral-small-24b-2507", tmp_path / "vad.onnx", "key", client=client, backoff=0)
     wav = tmp_path / "rec.wav"
-    write_wav16k(wav, np.zeros(3 * SR, dtype=np.float32))  # 3 s, well under the 29.6 s whole-utterance cap
+    write_wav16k(wav, np.zeros(3 * SR, dtype=np.float32))
 
     (segments,), _ = engine.transcribe_many([wav], "id")
 

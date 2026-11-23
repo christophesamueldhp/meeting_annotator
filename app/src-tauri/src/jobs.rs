@@ -1,7 +1,3 @@
-//! Final-pass queue: one worker thread; engines are loaded on first use and kept.
-//! Also knows which meetings have notes being generated: notes and a final pass for the
-//! same meeting refuse each other, since the pass replaces the transcript the notes read.
-
 use std::any::Any;
 use std::collections::HashSet;
 use std::panic::{self, AssertUnwindSafe};
@@ -44,14 +40,11 @@ pub enum JobEvent {
 
 #[derive(Default)]
 struct Shared {
-    /// Queued and not started; removing an id here cancels it.
     pending: HashSet<String>,
     running: Option<(String, CancelToken)>,
-    /// Meetings whose notes are being generated.
     notes: HashSet<String>,
 }
 
-/// Marks a meeting's notes as being generated until dropped.
 pub struct NotesClaim {
     shared: Arc<Mutex<Shared>>,
     id: String,
@@ -94,7 +87,6 @@ impl Jobs {
         }
     }
 
-    /// Marks the meeting queued and adds it to the queue.
     pub fn enqueue(&self, id: &str, num_speakers: Option<usize>) -> Result<Meta> {
         let meta = {
             let mut shared = self.shared.lock().unwrap();
@@ -116,7 +108,6 @@ impl Jobs {
         Ok(meta)
     }
 
-    /// Stops the running job at its next checkpoint, or drops a queued one right away.
     pub fn cancel(&self, id: &str) -> Result<()> {
         let meta = {
             let mut shared = self.shared.lock().unwrap();
@@ -135,14 +126,11 @@ impl Jobs {
         Ok(())
     }
 
-    /// Queued or running.
     pub fn is_busy(&self, id: &str) -> bool {
         let shared = self.shared.lock().unwrap();
         shared.pending.contains(id) || is_running(&shared, id)
     }
 
-    /// Claims the meeting for generating notes; refused while a final pass is queued or
-    /// running and while notes are already being generated.
     pub fn begin_notes(&self, id: &str) -> Result<NotesClaim> {
         let mut shared = self.shared.lock().unwrap();
         if shared.pending.contains(id) || is_running(&shared, id) {
@@ -191,14 +179,13 @@ impl Worker {
         {
             let mut shared = self.shared.lock().unwrap();
             if !shared.pending.remove(id) {
-                return; // cancelled while queued, or a duplicate after re-queueing
+                return;
             }
             shared.running = Some((id.to_string(), token.clone()));
         }
         let result = match panic::catch_unwind(AssertUnwindSafe(|| self.transcribe(id, &token))) {
             Ok(result) => result,
             Err(payload) => {
-                // The engines may be left in a broken state; reload them for the next job.
                 self.engines = None;
                 Err(anyhow!(
                     "internal error: {}",
@@ -206,7 +193,6 @@ impl Worker {
                 ))
             }
         };
-        // Held across the write so `is_busy` never reports idle before the final status lands.
         let updated = {
             let mut shared = self.shared.lock().unwrap();
             let end = match &result {
@@ -299,7 +285,6 @@ mod tests {
         }
     }
 
-    /// Blocks in `diarize` until the test sends on the gate (when one is set).
     struct FakeDiarizer {
         gate: Option<Mutex<mpsc::Receiver<()>>>,
         fail: bool,
@@ -381,7 +366,6 @@ mod tests {
         }
     }
 
-    /// `gate`: diarize waits for a message per job; `fail`: diarize errors; `load_fails`: first load errors.
     fn setup(gate: Option<mpsc::Receiver<()>>, fail: bool, load_fails: bool) -> Setup {
         let asr_calls = Arc::new(AtomicUsize::new(0));
         let gate = Mutex::new(gate);
@@ -446,7 +430,6 @@ mod tests {
         assert!((done.duration_s - 2.0).abs() < 0.01);
         let t = s.lib.load_transcript(&m.id).unwrap().unwrap();
         assert_eq!(t.segments[0].text, "rapat dimulai");
-        // The status is on disk before the event is sent.
         let start = Instant::now();
         let events = loop {
             let events = s.events.lock().unwrap();
@@ -492,7 +475,6 @@ mod tests {
         assert!(s.jobs.enqueue(&m.id, None).is_err());
         assert!(s.jobs.is_busy(&m.id));
         tx.send(()).unwrap();
-        // Not busy must imply the final status is already written.
         let start = Instant::now();
         while s.jobs.is_busy(&m.id) {
             assert!(start.elapsed() < Duration::from_secs(10), "still busy");
@@ -530,7 +512,6 @@ mod tests {
         assert_eq!(s.lib.load(&second.id).unwrap().status, Status::Cancelled);
         tx.send(()).unwrap();
         tx.send(()).unwrap();
-        // FIFO: the third being done means the second entry was consumed and skipped.
         wait_for(&s.lib, &third.id, Status::Ready);
         assert_eq!(s.lib.load(&first.id).unwrap().status, Status::Ready);
         assert_eq!(s.lib.load(&second.id).unwrap().status, Status::Cancelled);
@@ -598,7 +579,6 @@ mod tests {
         assert_eq!(s.asr_calls.load(Ordering::SeqCst), 1);
     }
 
-    /// A short and a long utterance, each by its own speaker.
     struct TwoUtterances;
     impl VoiceDetector for TwoUtterances {
         fn regions(&self, _pcm: &[f32]) -> annotator_core::Result<Vec<Speech>> {
@@ -632,7 +612,6 @@ mod tests {
         }
     }
 
-    /// Fails every clip under a second.
     struct FailsShortClips;
     impl AsrEngine for FailsShortClips {
         fn transcribe(
@@ -731,7 +710,6 @@ mod tests {
         assert_eq!(s.lib.load_transcript(&m.id).unwrap().unwrap(), original);
     }
 
-    /// Succeeds on the first call, then hangs like a stalled request until cancelled.
     struct HangsAfterFirst(Arc<AtomicUsize>);
     impl AsrEngine for HangsAfterFirst {
         fn transcribe(
@@ -800,13 +778,11 @@ mod tests {
         let s = setup(Some(rx), false, false);
         let busy = meeting(&s.lib);
         let m = meeting(&s.lib);
-        // Finish `m` once so it already has a transcript.
         s.jobs.enqueue(&m.id, None).unwrap();
         wait_for(&s.lib, &m.id, Status::Transcribing);
         tx.send(()).unwrap();
         wait_for(&s.lib, &m.id, Status::Ready);
 
-        // Occupy the worker with `busy`, then queue `m` again behind it and cancel it before it runs.
         s.jobs.enqueue(&busy.id, None).unwrap();
         wait_for(&s.lib, &busy.id, Status::Transcribing);
         s.jobs.enqueue(&m.id, None).unwrap();
@@ -915,7 +891,6 @@ mod tests {
         s.jobs.enqueue(&m.id, None).unwrap();
         wait_for(&s.lib, &m.id, Status::Ready);
         let t = s.lib.load_transcript(&m.id).unwrap().unwrap();
-        // Both tracks say the same two words; echo removal ignores mic segments under three words.
         let mut labels: Vec<&str> = t.segments.iter().map(|s| s.speaker.as_str()).collect();
         labels.sort();
         assert_eq!(labels, vec!["Saya", "spk0"]);

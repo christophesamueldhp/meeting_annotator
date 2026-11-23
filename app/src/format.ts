@@ -8,7 +8,6 @@ export function formatTimestamp(seconds: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
-/** Elapsed recording time, always h:mm:ss with two-digit hours. */
 export function formatClock(seconds: number): string {
   const t = Math.max(0, Math.floor(seconds));
   return [Math.floor(t / 3600), Math.floor((t % 3600) / 60), t % 60].map(pad).join(":");

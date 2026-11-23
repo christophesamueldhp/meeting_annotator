@@ -1,5 +1,3 @@
-//! Notes through OpenRouter's chat completions, open-weight models only.
-
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -14,11 +12,7 @@ use crate::{Error, Result};
 /// code change.
 pub const NOTES_MODELS: &[&str] = &["deepseek/deepseek-v3.2", "google/gemma-4-31b-it"];
 pub const NOTES_MODEL: &str = "deepseek/deepseek-v3.2";
-/// Reasoning finds more action items (24/26 vs 21/26 on the synthetic transcripts, notes spec §8)
-/// for about 40% more cost.
 pub const NOTES_REASONING: bool = true;
-/// One call writes a whole meeting's notes, which takes far longer than a speech clip; with
-/// reasoning a short meeting already took 161 s once.
 const TIMEOUT: Duration = Duration::from_secs(300);
 
 pub struct OpenRouterLlm {
@@ -36,7 +30,6 @@ impl OpenRouterLlm {
             )));
         }
         Ok(Self {
-            // Each attempt is billed, and one that timed out may still finish on the provider.
             client: Client::new(api_key, TIMEOUT)?.without_timeout_retries(),
             model: model.into(),
             reasoning: false,

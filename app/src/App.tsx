@@ -77,7 +77,6 @@ function Main() {
     try {
       localStorage.setItem(MODE_KEY, next);
     } catch {
-      // storage unavailable; the choice lasts for this session only
     }
   }
   function show({ blocked, toast }: Reaction) {
@@ -86,10 +85,8 @@ function Main() {
     if (toast !== null) setToast(toast);
   }
   const fail = (e: unknown) => setToast(errorText(e));
-  // Strips change when a transcript is (re)made or a segment moves to another speaker.
   const stripRequest = useRef(0);
   const loadStrips = () => {
-    // An earlier, slower request must not overwrite a newer answer.
     const request = ++stripRequest.current;
     api
       .meetingStrips()
@@ -101,7 +98,7 @@ function Main() {
     api.listMeetings().then(setMeetings).catch(fail);
     api.getSettings().then(setSettings).catch(fail);
     loadStrips();
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, []);
   useEvent(events.meetingUpdated, (meta) => {
     setMeetings((list) => upsert(list, meta));
     if (meta.status === "queued") {
@@ -136,14 +133,10 @@ function Main() {
   }
 
   async function stopRecording(numSpeakers: number | null) {
-    // The Stop buttons and the recording-error handler all end here; one stop at a time.
     if (stopping) return;
     setStopping(true);
-    // Clear only after the backend confirms, so the pane doesn't flash to StatusPane
-    // in between (meta.status is still "recording" until this resolves).
     try {
       const meta = await api.stopRecording(numSpeakers);
-      // null: the backend deleted a recording that held nothing (e.g. a blocked microphone)
       if (meta === null) setMeetings(await api.listMeetings());
       if (recording?.systemDevice && meta && !meta.online) {
         setToast(S.systemAudioMissing);
@@ -280,7 +273,6 @@ function Main() {
   );
 }
 
-/** Replaces or adds a meeting, keeping newest first (ids are creation times). */
 function upsert(list: Meta[], meta: Meta): Meta[] {
   return [meta, ...list.filter((m) => m.id !== meta.id)].sort((a, b) => Number(b.id) - Number(a.id));
 }

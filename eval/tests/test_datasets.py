@@ -52,7 +52,7 @@ def test_prepare_fleurs_with_fake_fetch(tmp_path):
     rec = rset.recordings[0]
     assert rec.lang == "id" and rec.segments[0].end == 0.5
     assert json.loads((set_dir / "subset.json").read_text())["seed"] == 1
-    assert prepare_fleurs("id", data_dir=tmp_path / "data", n=2, seed=1, fetch=None) == set_dir  # cached
+    assert prepare_fleurs("id", data_dir=tmp_path / "data", n=2, seed=1, fetch=None) == set_dir
 
 
 def test_parse_ami_words_groups_on_gaps_and_skips_punctuation():
@@ -80,7 +80,7 @@ def test_prepare_ami_with_fake_fetch(tmp_path):
     assert rec.id == "ES2004a" and rec.lang == "en"
     assert {s.speaker for s in rec.segments} == {"A", "B"}
     assert [s.start for s in rec.segments] == sorted(s.start for s in rec.segments)
-    assert rec.num_speakers == 1  # from reference.rttm
+    assert rec.num_speakers == 1
 
 
 def test_load_set_mixes_dual_track_and_reads_glossary(tmp_path):
