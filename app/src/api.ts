@@ -16,13 +16,9 @@ export interface Meta {
   error: string | null;
   num_speakers: number | null;
   speaker_names: Record<string, string>;
-  /** Unix seconds; set once the audio files were removed. The transcript and notes stay. */
   audio_deleted_at: number | null;
-  /** Unix seconds; when the user confirmed the participants were told about the recording. */
   consent_confirmed_at: number | null;
-  /** Recorded with a system-audio track for the remote participants. */
   online: boolean;
-  /** False once the audio was deleted: a final pass needs it. */
   can_transcribe: boolean;
 }
 
@@ -31,7 +27,6 @@ export interface Segment {
   start: number;
   end: number;
   text: string;
-  /** The clip could not be transcribed; `text` holds a marker. */
   failed?: boolean;
 }
 
@@ -73,21 +68,17 @@ export interface StoredNotes {
   model: string;
   created_at: number;
   edited: boolean;
-  /** Written from an earlier transcript; left out of exports until regenerated. */
   outdated: boolean;
 }
 
 export interface MeetingDetail {
   meta: Meta;
   transcript: Transcript | null;
-  /** Why the stored transcript could not be read. */
   transcript_error: string | null;
   speakers: Speaker[];
   audio_path: string;
   notes: StoredNotes | null;
-  /** Notes are being generated, possibly by a request made before the meeting was reopened. */
   notes_busy: boolean;
-  /** Unix seconds; when the audio will be deleted automatically, if it will be. */
   audio_deletion_at: number | null;
 }
 
@@ -95,7 +86,6 @@ export type Retention = "days7" | "days30" | "days90" | "never";
 
 export interface Settings {
   retention: Retention;
-  /** No audio is deleted automatically until the first-launch notice was answered. */
   retention_notice_answered: boolean;
 }
 
@@ -128,7 +118,6 @@ export interface RecordingStarted {
   meta: Meta;
   device: string;
   system_device: string | null;
-  /** Whether live-draft events will arrive (OpenRouter engine only). */
   live: boolean;
 }
 
@@ -144,11 +133,9 @@ export interface DraftLine {
   text: string;
 }
 
-/** A recording problem, as `start_recording` rejects with and `recording-error` carries. */
 export type RecordingProblem =
   | { kind: "mic_blocked" }
   | { kind: "system_blocked" }
-  /** The microphone is silent while system audio arrives; the recording goes on. */
   | { kind: "mic_silent" }
   | { kind: "other"; message: string };
 
@@ -193,7 +180,6 @@ export const api = {
 
 type Handler<T> = (value: T) => void;
 
-/** Event names match the constants in `commands.rs`. */
 export const events = {
   meetingUpdated: (cb: Handler<Meta>) => listen<Meta>("meeting-updated", (e) => cb(e.payload)),
   jobProgress: (cb: Handler<JobProgress>) => listen<JobProgress>("job-progress", (e) => cb(e.payload)),
@@ -205,6 +191,5 @@ export const events = {
     listen<DownloadProgress>("setup-progress", (e) => cb(e.payload)),
   setupDone: (cb: Handler<null>) => listen<null>("setup-done", (e) => cb(e.payload)),
   setupError: (cb: Handler<string>) => listen<string>("setup-error", (e) => cb(e.payload)),
-  /** Payload: the meeting id, once its notes generation has ended (saved or failed). */
   notesDone: (cb: Handler<string>) => listen<string>("notes-done", (e) => cb(e.payload)),
 };

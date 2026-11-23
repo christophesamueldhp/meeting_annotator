@@ -1,5 +1,3 @@
-/** Layout of speakers over the meeting's time line: lanes, ticks, strips. All percentages are of the meeting length. */
-
 export interface TimedSegment {
   speaker: string;
   start: number;
@@ -13,14 +11,11 @@ export interface Span {
 
 export interface Lane {
   label: string;
-  /** Position in the speakers list, which picks the colour. */
   index: number;
-  /** Share of all speech time, rounded to whole percent. */
   share: number;
   spans: Span[];
 }
 
-/** One entry per slice of the meeting: the index of the speaker who talks most, or null. */
 export type Strip = (number | null)[];
 
 export interface Run {
@@ -33,7 +28,6 @@ const TICK_STEPS_S = [60, 300, 600, 1800, 3600];
 const MAX_TICK_GAPS = 5;
 
 export const speakerColor = (index: number) => `var(--spk-${index % PALETTE_SIZE})`;
-/** Text colour that stays readable on `speakerColor(index)`. */
 export const speakerInk = (index: number) => `var(--on-spk-${index % PALETTE_SIZE})`;
 
 export function meetingLength(segments: TimedSegment[], duration: number): number {
@@ -42,7 +36,6 @@ export function meetingLength(segments: TimedSegment[], duration: number): numbe
 
 const spoken = (segments: TimedSegment[]) => segments.reduce((sum, s) => sum + Math.max(0, s.end - s.start), 0);
 
-/** A segment as a span clipped to the track; none when it has no length inside it. */
 function span(s: TimedSegment, total: number): Span[] {
   const left = Math.min(100, Math.max(0, (100 * s.start) / total));
   const right = Math.min(100, (100 * s.end) / total);
@@ -69,7 +62,6 @@ export function ticks(duration: number): number[] {
   return Array.from({ length: Math.floor(duration / step) + 1 }, (_, i) => i * step);
 }
 
-/** Index of the last segment that started at or before `t`, or -1. Segments are in time order. */
 export function currentIndex(segments: { start: number }[], t: number): number {
   for (let i = segments.length - 1; i >= 0; i--) {
     if (segments[i].start <= t) return i;
@@ -87,7 +79,6 @@ export function stripRuns(strip: Strip): Run[] {
   return counts.map(({ index, count }) => ({ index, width: (100 * count) / strip.length }));
 }
 
-/** Index of the speaker whose name is the action item's owner, or null. */
 export function ownerIndex(owner: string | null, names: string[]): number | null {
   const wanted = owner?.trim().toLowerCase();
   if (!wanted) return null;

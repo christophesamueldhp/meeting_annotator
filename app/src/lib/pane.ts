@@ -5,16 +5,10 @@ export type Pane = "mic-blocked" | "system-blocked" | "empty" | "recording" | "r
 interface View {
   micBlocked: boolean;
   systemBlocked: boolean;
-  /** The selected meeting, if any. */
   meta: { id: string; status: Status } | undefined;
-  /** The meeting this window is recording, if any. */
   recordingId: string | null;
 }
 
-/**
- * Which pane the main area shows. The order is the rule: a blocked permission comes before
- * everything, and the recording this window started comes before the stored status.
- */
 export function choosePane({ micBlocked, systemBlocked, meta, recordingId }: View): Pane {
   if (micBlocked) return "mic-blocked";
   if (systemBlocked) return "system-blocked";

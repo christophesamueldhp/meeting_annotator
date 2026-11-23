@@ -1,5 +1,3 @@
-//! HTTP client shared by the OpenRouter engines (speech and notes): API key, retries, usage.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -24,7 +22,6 @@ pub(crate) struct Client {
     completion_tokens: AtomicU64,
 }
 
-/// Status, `Retry-After` and body of one HTTP exchange.
 type Reply = (
     reqwest::StatusCode,
     Option<Duration>,
@@ -55,13 +52,11 @@ impl Client {
         self
     }
 
-    /// A request that times out is reported instead of sent again.
     pub(crate) fn without_timeout_retries(mut self) -> Self {
         self.retry_timeouts = false;
         self
     }
 
-    /// Overrides the API base URL; only meant for pointing tests at a mock server.
     pub(crate) fn with_base_url(mut self, url: &str) -> Self {
         self.base_url = url.trim_end_matches('/').into();
         self
@@ -72,7 +67,6 @@ impl Client {
         self
     }
 
-    /// Prompt and completion tokens over all successful calls.
     pub(crate) fn tokens(&self) -> (u64, u64) {
         (
             self.prompt_tokens.load(Ordering::Relaxed),
@@ -80,9 +74,6 @@ impl Client {
         )
     }
 
-    /// POSTs `body` to `path` and returns the string at JSON pointer `text_at`, retrying rate
-    /// limits, timeouts and server errors up to `MAX_ATTEMPTS` times. Returns `Error::Cancelled`
-    /// soon after `cancel` fires, also mid-request or while waiting to retry.
     pub(crate) fn call(
         &self,
         path: &str,
@@ -181,7 +172,6 @@ impl Client {
                     completion_tokens,
                 })
                 .ok_or_else(|| {
-                    // Only the start of the body: a toast must not carry a whole response.
                     let body: String = v.to_string().chars().take(200).collect();
                     Error::OpenRouter(format!("response without text: {body}"))
                 });
@@ -199,7 +189,7 @@ impl Client {
         } else if matches!(status.as_u16(), 401..=403) {
             Err(Error::Refused(message))
         } else {
-            Err(Error::OpenRouter(message)) // e.g. 400: retrying cannot help
+            Err(Error::OpenRouter(message))
         }
     }
 
@@ -224,8 +214,6 @@ fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
         .map_err(|e| Error::OpenRouter(e.to_string()))
 }
 
-/// Sends `request` and reads the body on a helper thread, so a cancel takes effect while the
-/// request is in flight. A cancelled request's thread finishes or times out on its own.
 fn send(
     request: reqwest::blocking::RequestBuilder,
     cancel: &CancelToken,
@@ -252,7 +240,6 @@ fn send(
     }
 }
 
-/// `Retry-After` (integer seconds) on 429/503, capped so a bad header can't stall us for long.
 fn retry_after_header(
     response: &reqwest::blocking::Response,
     status: reqwest::StatusCode,

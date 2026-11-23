@@ -90,7 +90,6 @@ impl StreamingVad for SileroStream {
 
     fn flush(&mut self) -> Vec<Utterance> {
         if !self.pending.is_empty() {
-            // sherpa drops a waveform shorter than one window, so pad the tail to WINDOW.
             let mut rest = std::mem::take(&mut self.pending);
             rest.resize(WINDOW, 0.0);
             self.vad.accept_waveform(&rest);
@@ -119,7 +118,6 @@ impl SileroVad {
 impl VoiceDetector for SileroVad {
     fn regions(&self, pcm: &[f32]) -> Result<Vec<Speech>> {
         let mut stream = SileroStream::new(&self.model, 0.25, 30.0)?;
-        // Only the times are kept: holding every utterance's samples would copy all the speech.
         let mut regions = Vec::new();
         let mut keep = |utterances: Vec<Utterance>| {
             regions.extend(utterances.into_iter().map(|(start, s)| Speech {

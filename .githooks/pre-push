@@ -1,7 +1,4 @@
 #!/bin/sh
-# Runs every test suite before a push. Tests that need real models or an API key stay skipped.
-# Enable once per clone: git config core.hooksPath .githooks
-# Skip in an emergency: git push --no-verify
 set -e
 
 # Rust may be installed where a non-login shell does not look.

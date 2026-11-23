@@ -80,7 +80,7 @@ def run_diar(cand: C.DiarCandidate, rset: RecordingSet, threads: int, factory=ma
         for rec in rset.recordings:
             samples = load_audio(rec.audio)
             n = rec.num_speakers if cand.speaker_count == "oracle" else -1
-            diarizer.instance(n)  # model construction stays outside the timed region
+            diarizer.instance(n)
             t = time.perf_counter()
             turns = diarizer.diarize(samples, n)
             process += time.perf_counter() - t

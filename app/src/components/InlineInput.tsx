@@ -1,6 +1,5 @@
 import { useRef, useState } from "react";
 
-/** Enter or blur saves, Escape restores; `onDone` fires once. */
 export function InlineInput({ initial, className, onDone }: { initial: string; className: string; onDone: (value: string) => void }) {
   const [value, setValue] = useState(initial);
   const finished = useRef(false);

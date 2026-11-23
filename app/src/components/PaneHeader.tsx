@@ -2,7 +2,6 @@ import type { Meta } from "../api";
 import { formatDateTime, formatDuration } from "../format";
 import { S } from "../strings";
 
-/** Title and meta row of a meeting; `extra` adds items such as the speaker count. */
 export function PaneHeader({ meta, extra = [] }: { meta: Meta; extra?: string[] }) {
   const details = [formatDateTime(meta.created_at)];
   if (meta.duration_s > 0) details.push(formatDuration(meta.duration_s));

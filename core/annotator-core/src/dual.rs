@@ -26,14 +26,11 @@ fn is_echo(m: &Segment, system: &[Segment]) -> bool {
     if overlap_share(m, &overlapping) < ECHO_MIN_OVERLAP {
         return false;
     }
-    // Bigrams must follow time order, so the joined text must be in start order too.
     overlapping.sort_by(|a, b| a.start.total_cmp(&b.start));
     let system_text: Vec<&str> = overlapping.iter().map(|s| s.text.as_str()).collect();
     bigram_containment(&m.text, &system_text.join(" ")) >= ECHO_MIN_SIMILARITY
 }
 
-/// Share of `m`'s duration covered by `overlapping`, merging overlapping system intervals first
-/// (sherpa-onnx can emit overlapping turns, which would otherwise double-count).
 fn overlap_share(m: &Segment, overlapping: &[&Segment]) -> f64 {
     let duration = m.end - m.start;
     let mut intervals: Vec<(f64, f64)> = overlapping

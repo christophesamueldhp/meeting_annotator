@@ -74,7 +74,6 @@ mod tests {
     use crate::asr::AsrOptions;
     use crate::vad::Utterance;
 
-    /// Emits one utterance per second of audio; flush emits the remainder.
     struct EverySecond {
         buf: Vec<f32>,
         t: f64,
@@ -173,7 +172,6 @@ mod tests {
         assert!(feed(&mut session, 2.0).is_empty());
     }
 
-    /// Fails on the first call, succeeds on every call after.
     struct FlakyOnce(AtomicUsize);
     impl AsrEngine for FlakyOnce {
         fn transcribe(
@@ -205,13 +203,11 @@ mod tests {
             }),
             AsrOptions::default(),
         );
-        // One push spanning 2 s of audio drains two utterances at once; the first fails.
         let events = session.push(&vec![0.0f32; 32_000]);
         assert_eq!(events.len(), 2);
         assert!(events[0].is_err());
         assert_eq!(events[1].as_ref().unwrap().text, "kata");
 
-        // The session keeps working after the error.
         assert_eq!(
             feed(&mut session, 1.0),
             vec![LiveEvent {

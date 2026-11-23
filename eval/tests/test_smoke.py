@@ -8,7 +8,7 @@ from meeting_eval.engines import QwenSherpaEngine, SherpaDiarizer, WhisperCliEng
 from meeting_eval.models import model_root
 
 QWEN = model_root("qwen3-asr-0.6b-int8")
-SAMPLE = QWEN / "test_wavs" / "codeswitch.wav"  # ships inside the sherpa-onnx Qwen3-ASR archive
+SAMPLE = QWEN / "test_wavs" / "codeswitch.wav"
 VAD = model_root("silero-vad")
 WHISPER_CLI = os.environ.get("WHISPER_CLI") or shutil.which("whisper-cli")
 needs_qwen = pytest.mark.skipif(not (SAMPLE.exists() and VAD.exists()), reason="models not downloaded")

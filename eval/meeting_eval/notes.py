@@ -1,11 +1,4 @@
-"""Compares notes models on the synthetic transcripts in eval/notes (meeting-notes spec §6).
-
-Usage (from eval/, with OPENROUTER_API_KEY in the environment):
-    uv run python -m meeting_eval.notes --cli ../target/release/annotator --out <dir>
-
-Prints recall, invented owners, latency and cost per run, and writes <dir>/blind.md (models as
-A-D) and <dir>/mapping.json (which label is which model).
-"""
+"""Compares notes models on the synthetic transcripts in eval/notes (meeting-notes spec §6)."""
 import argparse
 import json
 import random
@@ -39,7 +32,6 @@ def action_text(item: dict) -> str:
 
 
 def recall(notes: dict, expected: dict) -> dict:
-    """(found, total) per section; an item is found when one entry holds all its keywords."""
     decisions = notes["decisions"]
     actions = [action_text(a) for a in notes["action_items"]]
     hit = lambda item, entries: any(found(item["keywords"], e) for e in entries)  # noqa: E731
@@ -50,7 +42,6 @@ def recall(notes: dict, expected: dict) -> dict:
 
 
 def invented_owners(notes: dict, transcript: dict) -> list[str]:
-    """Owners with a word that appears nowhere in the transcript (speaker names or text)."""
     corpus = set(normalize_text(" ".join(f"{s['speaker']} {s['text']}" for s in transcript["segments"])).split())
     owners = [a["owner"] for a in notes["action_items"] if a.get("owner")]
     return [o for o in owners if not set(normalize_text(o).split()) <= corpus]
@@ -64,7 +55,6 @@ def parse_usage(stderr: str) -> tuple[int, int, float]:
 
 
 def prices(models: tuple[str, ...]) -> dict[str, tuple[float, float]]:
-    """USD per prompt and per completion token, from OpenRouter's public model list."""
     data = httpx.get("https://openrouter.ai/api/v1/models", timeout=30).json()["data"]
     by_id = {m["id"]: m["pricing"] for m in data}
     return {m: (float(by_id[m]["prompt"]), float(by_id[m]["completion"])) for m in models if m in by_id}
@@ -97,7 +87,6 @@ def to_markdown(notes: dict) -> str:
 
 
 def blind(results: dict, seed: int = 0) -> tuple[str, dict]:
-    """Markdown with each transcript's notes under shuffled labels A, B, ..., plus the mapping."""
     rng = random.Random(seed)
     parts, mapping = [], {}
     for (name, lang), by_model in results.items():

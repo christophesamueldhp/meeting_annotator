@@ -54,7 +54,7 @@ def test_machines_table_has_accelerator_column(tmp_path):
         {"kind": "profile", "machine_id": "box", "tier": "x86-cpu", "os": "t", "arch": "x", "cpu": "c",
          "physical_cores": 4, "ram_gb": 16.0, "accelerator": "cpu"},
         {"kind": "profile", "machine_id": "old-box", "tier": "x86-cpu", "os": "t", "arch": "x", "cpu": "c",
-         "physical_cores": 4, "ram_gb": 16.0},  # older profile, no accelerator field
+         "physical_cores": 4, "ram_gb": 16.0},
     ]
     (results / "box.jsonl").write_text("\n".join(json.dumps(l) for l in lines) + "\n")
 
@@ -89,7 +89,7 @@ def test_build_report_flags_records_scored_on_a_different_recording_subset(tmp_p
     write_wav16k(fleurs.audio, np.zeros(SR, dtype=np.float32))
     seg = lambda s, e, t: {"start": s, "end": e, "text": t}
     record = _asr("qwen3-0.6b-int8", "fleurs-id", 1.0, {"u1": [seg(0.0, 1.0, "halo apa kabar")]})
-    record["recording_ids"] = ["u1", "u2"]  # current set only has u1
+    record["recording_ids"] = ["u1", "u2"]
     lines = [
         {"kind": "profile", "machine_id": "box", "tier": "x86-cpu", "os": "t", "arch": "x", "cpu": "c",
          "physical_cores": 4, "ram_gb": 16.0},
@@ -122,9 +122,9 @@ def test_diar_note_uses_fastest_asr_rtf_when_none_qualifies(tmp_path):
         {"kind": "profile", "machine_id": "box", "tier": "x86-cpu", "os": "t", "arch": "x", "cpu": "c",
          "physical_cores": 4, "ram_gb": 16.0},
         _asr("qwen3-0.6b-int8", "fleurs-id", 1.0, {"u1": [seg(0.0, 1.0, "halo apa kabar")]}),
-        _asr("qwen3-0.6b-int8", "ami", 8.0, ami_hyp),  # rtf 0.8, over budget
+        _asr("qwen3-0.6b-int8", "ami", 8.0, ami_hyp),
         _asr("whisper-turbo-q5", "fleurs-id", 2.0, {"u1": [seg(0.0, 1.0, "halo apa")]}),
-        _asr("whisper-turbo-q5", "ami", 6.0, ami_hyp),  # rtf 0.6, over budget but fastest
+        _asr("whisper-turbo-q5", "ami", 6.0, ami_hyp),
         {"kind": "diar", "candidate": "seg30-campplus-zh-en-auto", "set": "ami", "status": "ok", "machine": "box",
          "load_sec": 0.2, "process_sec": 1.0, "audio_sec": 10.0, "rtf": 0.1, "peak_rss_mb": 300.0,
          "recordings": [{"id": "m1", "turns": [{"speaker": "spk0", "start": 0.0, "end": 2.0},
@@ -139,7 +139,7 @@ def test_diar_note_uses_fastest_asr_rtf_when_none_qualifies(tmp_path):
 
     assert "none qualifies" in final_line
     assert "nothing fits" in diar_line
-    assert "42 min" in diar_line  # (0.6 fastest-ASR RTF + 0.1 diar RTF) * 60
+    assert "42 min" in diar_line
 
 
 def test_ranking_stays_on_fleurs_when_internal_incomplete(tmp_path):
@@ -194,17 +194,17 @@ def test_final_pass_rtf_is_max_across_tier_machines(tmp_path):
     (results / "mac-a.jsonl").write_text("\n".join(json.dumps(l) for l in [
         profile("mac-a"),
         asr("whisper-turbo-q5", "fleurs-id", 2.0, fleurs_hyp, "mac-a"),
-        asr("whisper-turbo-q5", "ami", 2.0, ami_hyp, "mac-a"),  # rtf 0.2
+        asr("whisper-turbo-q5", "ami", 2.0, ami_hyp, "mac-a"),
     ]) + "\n")
     (results / "mac-b.jsonl").write_text("\n".join(json.dumps(l) for l in [
         profile("mac-b"),
-        asr("whisper-turbo-q5", "ami", 6.0, ami_hyp, "mac-b"),  # rtf 0.6
+        asr("whisper-turbo-q5", "ami", 6.0, ami_hyp, "mac-b"),
     ]) + "\n")
 
     report = build_report(results, data)
     final_line = next(l for l in report.splitlines() if l.startswith("- Final-pass ASR"))
 
-    assert "none qualifies" in final_line  # tier RTF = max(0.2, 0.6) = 0.6 > 0.5 budget
+    assert "none qualifies" in final_line
 
 
 def test_build_report_end_to_end(tmp_path):
@@ -240,4 +240,4 @@ def test_build_report_end_to_end(tmp_path):
     assert "**whisper-turbo-q5**" in final_line
     assert "**qwen3-0.6b-int8**" in live_line
     assert "**seg30-campplus-zh-en-auto**" in diar_line
-    assert "provisional" in report  # no internal recordings
+    assert "provisional" in report

@@ -1,6 +1,3 @@
-//! Acoustic echo cancellation of the microphone track, with the system-audio track as the
-//! far-end reference (spec 2026-10-03-echo-cancellation-design.md).
-
 use sonora::config::{
     AdaptiveDigital, EchoCanceller, GainController2, HighPassFilter, NoiseSuppression,
     TransparentModeType,
@@ -22,7 +19,6 @@ pub enum EchoCancel {
 
 /// 10 ms, the frame size of WebRTC audio processing.
 const FRAME: usize = SAMPLE_RATE as usize / 100;
-/// About 10 s of audio between cancellation checks.
 const CANCEL_CHECK_FRAMES: usize = 1_000;
 
 /// Removes the far-end signal `reference` from `mic`. Both are 16 kHz mono of equal length;
@@ -84,7 +80,6 @@ mod tests {
 
     const S: usize = 16_000;
 
-    /// Deterministic white noise (xorshift), so the tests need no `rand`.
     fn noise(seed: u32, len: usize, gain: f32) -> Vec<f32> {
         let mut x = seed;
         (0..len)
@@ -103,8 +98,6 @@ mod tests {
 
     #[test]
     fn cancels_a_delayed_echo_and_keeps_the_owner() {
-        // 0-6 s: only the far end plays; its echo reaches the mic 40 ms later at 30 %.
-        // 6-9 s: only the owner talks.
         let mut reference = noise(1, 9 * S, 0.3);
         reference[6 * S..].fill(0.0);
         let mut owner = noise(2, 9 * S, 0.1);
@@ -133,7 +126,6 @@ mod tests {
 
     #[test]
     fn leaves_the_mic_alone_when_the_reference_never_reaches_it() {
-        // Headphones: the far end plays but never reaches the mic.
         let mic = noise(3, 6 * S, 0.1);
         let reference = noise(4, 6 * S, 0.3);
         let out = cancel_echo(&mic, &reference, EchoCancel::Aec, &CancelToken::default()).unwrap();

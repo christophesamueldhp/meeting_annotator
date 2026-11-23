@@ -39,20 +39,18 @@ impl WhisperEngine {
 
 impl AsrEngine for WhisperEngine {
     fn transcribe(&self, clip: &[f32], opts: &AsrOptions, _cancel: &CancelToken) -> Result<String> {
-        // Matches the benchmarked whisper-cli defaults (beam search 5) that measured this model's WER/RTF.
         let mut params = FullParams::new(SamplingStrategy::BeamSearch {
             beam_size: 5,
             patience: -1.0,
         });
         params.set_language(Some(opts.lang.code()));
         params.set_no_context(true); // no carry-over between windows (avoids repetition loops)
-        params.set_suppress_nst(true); // suppress non-speech tokens such as [MUSIC]
+        params.set_suppress_nst(true);
         params.set_n_threads(self.threads);
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
-        // Clips are at most ~30 s (one Whisper window), so the initial prompt covers the whole clip.
         let prompt = opts.glossary.join(", ");
         if !prompt.is_empty() {
             params.set_initial_prompt(&prompt);

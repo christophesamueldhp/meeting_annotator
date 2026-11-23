@@ -1,12 +1,3 @@
-//! Runs the final pass with the real VAD and diarizer but a stand-in ASR, to measure memory and
-//! to check that pipeline changes leave the clips unchanged. Run in release mode:
-//!
-//! `cargo run --release -p annotator-core --example final_pass -- <main> [system]`
-//! `cargo run --release -p annotator-core --example final_pass -- --loop <in.wav> <out.wav> <seconds>`
-//!
-//! The transcript goes to stdout; each stage and the resident memory at its start go to stderr.
-//! Wrap the run in `/usr/bin/time -l` (macOS) for the peak.
-
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
@@ -18,7 +9,6 @@ use annotator_core::models::ModelStore;
 use annotator_core::pipeline::{self, CancelToken, Engines, Event, Inputs, Options};
 use annotator_core::vad::SileroVad;
 
-/// Describes each clip by its length and sample sum, so any change in the audio shows.
 struct Fingerprint;
 impl AsrEngine for Fingerprint {
     fn transcribe(

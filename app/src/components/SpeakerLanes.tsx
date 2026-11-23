@@ -17,11 +17,9 @@ interface Props {
   onToggle: () => void;
   onSeek: (t: number) => void;
   onRename: (label: string, name: string) => void;
-  /** Why there is no audio; shown in place of the position, with playback and seeking off. */
   unavailable?: string;
 }
 
-/** Play/pause, one lane per speaker over the meeting's time line, and the playhead. */
 export function SpeakerLanes({ speakers, segments, duration, current, playing, onToggle, onSeek, onRename, unavailable }: Props) {
   const [editing, setEditing] = useState<string | null>(null);
   const off = unavailable !== undefined;

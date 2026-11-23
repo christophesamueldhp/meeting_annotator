@@ -9,7 +9,6 @@ interface Props {
   onError: (e: unknown) => void;
 }
 
-/** Shown once, on the first launch with audio retention. It has no Cancel: nothing is deleted until it is answered. */
 export function RetentionNotice({ retention, onAnswered, onError }: Props) {
   const [value, setValue] = useState(retention);
   const [counts, setCounts] = useState<Record<Retention, number> | null>(null);
@@ -17,7 +16,7 @@ export function RetentionNotice({ retention, onAnswered, onError }: Props) {
 
   useEffect(() => {
     api.retentionNoticeCounts().then(setCounts).catch(onError);
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, []);
 
   async function answer() {
     setBusy(true);

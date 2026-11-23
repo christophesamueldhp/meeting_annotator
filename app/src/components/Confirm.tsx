@@ -6,19 +6,16 @@ interface Props {
   body: string;
   confirmLabel: string;
   danger?: boolean;
-  /** Focus Cancel first, so a held Enter key cannot confirm. */
   focusCancel?: boolean;
   children?: ReactNode;
   onConfirm: () => void;
   onCancel: () => void;
 }
 
-/** In-app confirmation; the webview's confirm() dialog is not used. */
 export function Confirm({ title, body, confirmLabel, danger, focusCancel = danger, children, onConfirm, onCancel }: Props) {
   const [busy, setBusy] = useState(false);
   const titleId = useId();
 
-  // A container onKeyDown would miss Escape once a backdrop click moves focus to <body>.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") onCancel();

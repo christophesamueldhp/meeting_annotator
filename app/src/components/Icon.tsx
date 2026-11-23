@@ -33,7 +33,6 @@ const SHAPES = {
 
 export type IconName = keyof typeof SHAPES;
 
-/** Decorative stroke icon; the button around it carries the text or `aria-label`. */
 export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
   return (
     <svg

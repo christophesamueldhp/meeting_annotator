@@ -4,9 +4,9 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class AsrCandidate:
     id: str
-    engine: str                 # "qwen" | "whisper" | "openrouter"
-    model: str                  # key in models.MODELS, or an OpenRouter model id when cloud=True
-    lang_mode: str = "forced"   # "forced" = recording language (mix → id); "auto" = detect
+    engine: str
+    model: str
+    lang_mode: str = "forced"
     use_glossary: bool = False
     internal_only: bool = False
     cloud: bool = False
@@ -16,13 +16,13 @@ class AsrCandidate:
 @dataclass(frozen=True)
 class DiarCandidate:
     id: str
-    embedding: str              # key in models.MODELS
-    speaker_count: str          # "auto" (threshold clustering) | "oracle" (true count given)
+    embedding: str
+    speaker_count: str
     segmentation: str = "pyannote-seg-3.0"
     threshold: float = 0.5
 
 
-CLOUD_SETS = ("fleurs-id", "fleurs-en")  # public sets only: private meeting recordings must not leave the device
+CLOUD_SETS = ("fleurs-id", "fleurs-en")
 
 ASR_CANDIDATES = [
     AsrCandidate("qwen3-0.6b-int8", "qwen", "qwen3-asr-0.6b-int8", lang_mode="auto"),
@@ -48,7 +48,6 @@ DIAR_CANDIDATES = [
     for emb in ("campplus-zh-en", "wespeaker-resnet34")
     for count in ("auto", "oracle")
 ] + [
-    # threshold 0.5 (sherpa-onnx's example default) over-splits AMI into 60-230 speakers
     DiarCandidate(f"seg30-campplus-zh-en-auto-t{t}", "campplus-zh-en", "auto", threshold=t)
     for t in (0.7, 0.8, 0.9, 0.93, 0.95, 0.97)
 ]

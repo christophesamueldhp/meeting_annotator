@@ -127,8 +127,6 @@ enum ModelsAction {
     Download { keys: Vec<String> },
 }
 
-/// The concrete ASR engine in use, kept alongside the `dyn AsrEngine` so the OpenRouter usage
-/// counters (spec §4.3) stay reachable after a run.
 enum EngineHandle {
     Local(WhisperEngine),
     Openrouter(OpenRouterEngine),
@@ -142,11 +140,9 @@ impl EngineHandle {
         }
     }
 
-    /// Prints audio seconds sent and token usage for an OpenRouter run; a no-op for local runs.
     fn report_usage(&self) {
         if let EngineHandle::Openrouter(e) = self {
             let usage = e.usage();
-            // Whisper is billed by audio length and reports no tokens; "0 tokens" read like a bug.
             let tokens = if usage.prompt_tokens + usage.completion_tokens > 0 {
                 format!(
                     ", {} prompt + {} completion tokens",
@@ -370,7 +366,6 @@ fn write_notes(
     Ok(())
 }
 
-/// Streams `audio_path` through `session`, printing every event. Returns whether any utterance errored.
 fn run_live(mut session: LiveSession, audio_path: &Path, speed: f64) -> Result<bool> {
     let pcm = audio::load_16k(audio_path)?;
     let started = Instant::now();
@@ -399,7 +394,7 @@ fn run_live(mut session: LiveSession, audio_path: &Path, speed: f64) -> Result<b
             }
         }
     };
-    let chunk = audio::SAMPLE_RATE as usize / 10; // 100 ms
+    let chunk = audio::SAMPLE_RATE as usize / 10;
     for (i, samples) in pcm.chunks(chunk).enumerate() {
         if speed > 0.0 {
             let due = Duration::from_secs_f64((i + 1) as f64 * 0.1 / speed);

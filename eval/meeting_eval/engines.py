@@ -20,8 +20,8 @@ from meeting_eval.reference import Turn
 
 WHISPER_BATCH = 50         # keeps the command line under Windows' 32k-character limit
 QWEN_MAX_SPEECH = 15.0     # audio tokens + prompt + generated tokens must fit max_total_len 512
-QWEN_MAX_NEW_TOKENS = 256  # the default 128 truncates fast speech in 20 s chunks
-WHISPER_TIMEOUT_FACTOR = 10.0  # seconds of timeout per second of audio; CPU laptops need headroom
+QWEN_MAX_NEW_TOKENS = 256
+WHISPER_TIMEOUT_FACTOR = 10.0
 
 
 def _one(directory: Path, pattern: str) -> Path:
@@ -32,7 +32,6 @@ def _one(directory: Path, pattern: str) -> Path:
 
 
 def vad_segments(samples: np.ndarray, vad_model: Path, max_speech: float = QWEN_MAX_SPEECH):
-    """Split audio into speech chunks with Silero VAD; returns [(start_seconds, samples)]."""
     cfg = sherpa_onnx.VadModelConfig()
     cfg.silero_vad.model = str(vad_model)
     cfg.silero_vad.min_silence_duration = 0.5
@@ -71,13 +70,10 @@ _QWEN_MARKER = re.compile(r"(?:language\s+\w+\s*)?<asr_text>\s*")
 
 
 def clean_qwen_text(text: str) -> str:
-    """Some Qwen3-ASR exports leak their `language X<asr_text>` prompt markers into the transcript."""
     return re.sub(r"\s+", " ", _QWEN_MARKER.sub(" ", text)).strip()
 
 
 class QwenSherpaEngine:
-    """Qwen3-ASR via sherpa-onnx. This path has no language parameter: language is always auto-detected."""
-
     def __init__(self, model_dir: Path, vad_model: Path, num_threads: int):
         self.model_dir, self.vad_model, self.num_threads = model_dir, vad_model, num_threads
         self.recognizer = None
@@ -114,8 +110,7 @@ class QwenSherpaEngine:
 
 def build_whisper_command(cli: str, model: Path, vad_model: Path, threads: int, lang: str | None,
                           prompt: str | None, inputs: list[tuple[Path, Path]]) -> list[str]:
-    # whisper.cpp only feeds --prompt to the decoder when max-context > 0. The token estimate below
-    # is a conservative over-estimate of the prompt length, so almost no rolling context carries over.
+    # whisper.cpp only feeds --prompt to the decoder when max-context > 0.
     max_context = min(224, len(prompt) // 2 + 2) if prompt else 0
     cmd = [cli, "-m", str(model), "-l", lang or "auto", "-t", str(threads), "-mc", str(max_context),
            "--vad", "-vm", str(vad_model), "-oj", "-np"]
@@ -144,9 +139,6 @@ def whisper_cli() -> str:
 
 
 class WhisperCliEngine:
-    """Whisper via the whisper.cpp CLI with its built-in Silero VAD; context carry-over is disabled
-    except for a prompt-sized rolling window on glossary runs."""
-
     def __init__(self, cli: str, model: Path, vad_model: Path, num_threads: int):
         self.cli, self.model, self.vad_model, self.num_threads = cli, model, vad_model, num_threads
         self.prompt: str | None = None
@@ -159,10 +151,6 @@ class WhisperCliEngine:
             raise RuntimeError(f"whisper-cli exited {proc.returncode}: {proc.stderr[-2000:]}")
 
     def load(self, glossary: list[str]) -> None:
-        """Every CLI call reloads the model, so load time is measured on 1 s of silence and subtracted later.
-
-        Runs twice; the second, warm timing is kept.
-        """
         self.prompt = ", ".join(glossary) or None
         with tempfile.TemporaryDirectory() as tmp:
             silence = Path(tmp) / "silence.wav"
@@ -195,13 +183,11 @@ class WhisperCliEngine:
 
 
 class SherpaDiarizer:
-    """pyannote segmentation + speaker embeddings + clustering via sherpa-onnx."""
-
     def __init__(self, seg_model: Path, emb_model: Path, num_threads: int, threshold: float = 0.5):
         self.seg_model, self.emb_model = seg_model, emb_model
         self.num_threads, self.threshold = num_threads, threshold
         self.load_seconds = 0.0
-        self._instances: dict[int, object] = {}  # built once per speaker count, so RTF excludes model load
+        self._instances: dict[int, object] = {}
 
     def _build(self, num_speakers: int):
         cfg = sherpa_onnx.OfflineSpeakerDiarizationConfig(
@@ -236,21 +222,17 @@ class SherpaDiarizer:
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_MAX_CHUNK = 30.0
-OPENROUTER_WHOLE_MAX = 29.6  # Rust caps padded clips at 30 s; below this, send the whole recording as one request
+OPENROUTER_WHOLE_MAX = 29.6
 OPENROUTER_ATTEMPTS = 4
 OPENROUTER_MAX_RETRY_AFTER = 30.0
-# Open-weight, audio-capable models on OpenRouter (checked 2026-09-26), matching the Rust
-# core's allowlist (core/annotator-core/src/asr/openrouter.rs). Changing this list is a code change.
 OPENROUTER_MODELS = (
     "xiaomi/mimo-v2.5",
     "mistralai/voxtral-small-24b-2507",
-    # No paid endpoint as of 2026-09-26 (HTTP 404); kept on the allowlist but not the default.
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
 )
 
 
 def openrouter_instruction(lang: str | None, glossary: list[str]) -> str:
-    """Same instruction as the Rust core (core/annotator-core/src/asr/openrouter.rs)."""
     language = "English" if lang == "en" else "mostly Indonesian, sometimes English"
     text = (f"Transcribe this audio verbatim in the language spoken ({language}). "
             "Do not translate or summarize. Output only the transcript.")
@@ -260,7 +242,6 @@ def openrouter_instruction(lang: str | None, glossary: list[str]) -> str:
 
 
 def openrouter_request(model: str, prompt: str, wav: bytes) -> dict:
-    # Reasoning models (e.g. MiMo) otherwise return the transcript in `reasoning` with null `content`.
     return {"model": model, "temperature": 0, "reasoning": {"enabled": False}, "messages": [{"role": "user", "content": [
         {"type": "text", "text": prompt},
         {"type": "input_audio", "input_audio": {"data": base64.b64encode(wav).decode(), "format": "wav"}},
@@ -268,7 +249,6 @@ def openrouter_request(model: str, prompt: str, wav: bytes) -> dict:
 
 
 def clean_openrouter_text(text: str) -> str:
-    """Strip a leading <think>...</think> block (reasoning models), then a label/quote wrapper."""
     t = text.strip()
     if t.startswith("<think>"):
         end = t.find("</think>")
@@ -281,7 +261,6 @@ def clean_openrouter_text(text: str) -> str:
 
 
 def _openrouter_retry_after(response: httpx.Response) -> float | None:
-    """Integer Retry-After (seconds) on 429/503, capped so a bad header can't stall us for long."""
     if response.status_code not in (429, 503):
         return None
     try:
@@ -298,13 +277,6 @@ def _wav_bytes(samples: np.ndarray) -> bytes:
 
 
 class OpenRouterEngine:
-    """Open-weight audio models on OpenRouter; recordings up to 29.6 s are sent whole, longer audio
-    is VAD-split into chunks of at most 30 s.
-
-    Mirrors the Rust core's retry behavior: retries on 429/408/5xx/transport errors and on a 2xx
-    whose JSON has an `error` object or fails to decode; no retry on other 4xx.
-    """
-
     def __init__(self, model: str, vad_model: Path, api_key: str, client: httpx.Client | None = None,
                  backoff: float = 2.0):
         if model not in OPENROUTER_MODELS:

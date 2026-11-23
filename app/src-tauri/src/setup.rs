@@ -1,5 +1,3 @@
-//! First-run model setup and loading the final-pass engines.
-
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
@@ -17,7 +15,6 @@ use crate::jobs::LoadedEngines;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
-/// Where speech recognition runs; chosen once at startup. No `Debug`, so the key is never printed.
 #[derive(Clone)]
 pub enum Asr {
     OpenRouter { api_key: String },
@@ -87,7 +84,6 @@ pub fn missing(store: &ModelStore, asr: &Asr) -> Vec<MissingModel> {
         .collect()
 }
 
-/// Downloads the missing models one by one; progress is throttled per file.
 pub fn download_missing(
     store: &ModelStore,
     asr: &Asr,
@@ -113,13 +109,11 @@ pub fn download_missing(
     Ok(())
 }
 
-/// The final-pass engines with the default models.
 pub fn load_engines(store: &ModelStore, asr: &Asr) -> Result<LoadedEngines> {
     if !missing(store, asr).is_empty() {
         bail!("Speech models are missing. Quit and reopen the app to download them.");
     }
     let threads = config::default_threads();
-    // Local Whisper serializes anyway.
     let (engine, concurrency): (Box<dyn AsrEngine>, usize) = match asr {
         Asr::OpenRouter { api_key } => (
             Box::new(OpenRouterEngine::new(FINAL_MODEL, api_key)?),

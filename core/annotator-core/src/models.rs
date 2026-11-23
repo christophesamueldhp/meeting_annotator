@@ -130,7 +130,6 @@ impl ModelStore {
     }
 
     pub fn ensure_with_progress(&self, m: &ModelFile, progress: Progress) -> Result<PathBuf> {
-        // Serializes concurrent downloads of the same file (parallel callers share a `.part`).
         static ENSURE_LOCK: Mutex<()> = Mutex::new(());
         let _guard = ENSURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -182,7 +181,6 @@ impl ModelStore {
         )))
     }
 
-    /// Resumes from an existing `.part` file with an HTTP Range request.
     fn download_once(&self, url: &str, part: &Path, progress: Progress) -> Result<()> {
         let have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
         let mut request = self.client.get(url);
@@ -192,7 +190,7 @@ impl ModelStore {
         let mut response = request.send().map_err(|e| Error::Model(e.to_string()))?;
         let status = response.status();
         if status == StatusCode::RANGE_NOT_SATISFIABLE {
-            return Ok(()); // the .part file is already complete; the checksum decides
+            return Ok(());
         }
         if !status.is_success() {
             return Err(Error::Model(format!("HTTP {status}")));
@@ -270,7 +268,7 @@ mod tests {
         let p = store.ensure(&mf).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"hello world");
         store.ensure(&mf).unwrap();
-        m.assert(); // exactly one request
+        m.assert();
     }
 
     #[test]

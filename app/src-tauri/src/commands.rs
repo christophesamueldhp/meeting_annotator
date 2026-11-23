@@ -1,5 +1,3 @@
-//! Tauri command and event layer; the logic lives in the other modules.
-
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -74,13 +72,10 @@ fn err(e: anyhow::Error) -> String {
 pub struct MeetingDetail {
     meta: MeetingView,
     transcript: Option<Transcript>,
-    /// Why `transcript.json` could not be read; the meeting stays openable so it can be deleted or
-    /// transcribed again.
     transcript_error: Option<String>,
     speakers: Vec<Speaker>,
     audio_path: String,
     notes: Option<StoredNotes>,
-    /// Notes are being generated, possibly by a request made before the pane was reopened.
     notes_busy: bool,
     /// When the audio will be deleted automatically (unix seconds), if it will be.
     audio_deletion_at: Option<u64>,
@@ -111,7 +106,6 @@ fn detail(
         .unwrap_or_default();
     let audio_path = lib.playback_path(&meta).to_string_lossy().into_owned();
     let notes = readable_notes(lib, id);
-    // The same conditions as the deletion run: answered notice, readable transcript.
     let audio_deletion_at = (settings.retention_notice_answered && transcript.is_some())
         .then(|| library::audio_due_at(&meta, settings.retention))
         .flatten();
@@ -127,8 +121,6 @@ fn detail(
     })
 }
 
-/// The meeting's notes, or none when `notes.json` can't be read: a broken notes file must not hide
-/// the transcript or block export.
 fn readable_notes(lib: &Library, id: &str) -> Option<StoredNotes> {
     lib.load_notes(id).unwrap_or_else(|e| {
         eprintln!("ignoring unreadable notes of meeting {id}: {e:#}");
@@ -136,15 +128,12 @@ fn readable_notes(lib: &Library, id: &str) -> Option<StoredNotes> {
     })
 }
 
-/// Notes that match the current transcript; outdated notes stay out of exports until regenerated.
 fn exportable_notes(lib: &Library, id: &str) -> Option<StoredNotes> {
     readable_notes(lib, id).filter(|n| !n.outdated)
 }
 
-/// Slices per meeting in the sidebar strip.
 const STRIP_BUCKETS: usize = 48;
 
-/// Sidebar strips of every finished meeting; an unreadable transcript is skipped.
 fn strips(lib: &Library) -> anyhow::Result<HashMap<String, Vec<Option<u8>>>> {
     let mut out = HashMap::new();
     for meta in lib.list()? {
@@ -230,7 +219,6 @@ pub fn meeting_strips(state: State<'_, AppState>) -> Res<HashMap<String, Vec<Opt
     strips(&state.library).map_err(err)
 }
 
-/// The API key and VAD model for the live draft; `None` with the local engine.
 fn live_config(state: &AppState) -> Option<(String, PathBuf)> {
     match &state.asr {
         setup::Asr::OpenRouter { api_key } => {
@@ -254,7 +242,6 @@ fn start_track(
         let app = app.clone();
         let id = id.to_string();
         live::spawn(track, api_key.clone(), vad_model.clone(), rx, move |msg| {
-            // Draft threads outlive Stop; drop their late lines so they can't reach the next recording.
             let current = app
                 .state::<AppState>()
                 .recording
@@ -319,8 +306,6 @@ pub fn start_recording(
     Ok(result)
 }
 
-/// Stops the recording, saves it and queues the final pass. `None` when there was no
-/// recording, or it held nothing and was deleted.
 pub fn stop(
     app: &AppHandle,
     state: &AppState,
@@ -340,7 +325,6 @@ pub fn stop(
     }
 }
 
-/// On quit: saves a running recording without queueing a final pass.
 pub fn save_on_exit(state: &AppState) -> anyhow::Result<()> {
     match state.recording.lock().unwrap().take() {
         Some(session) => session.save_on_exit(&state.library),
@@ -547,7 +531,6 @@ pub fn export_meeting(
     .map_err(err)
 }
 
-/// Writes notes for a meeting's transcript with the user's speaker names, and saves them.
 fn make_notes(
     lib: &Library,
     id: &str,
@@ -573,7 +556,6 @@ fn make_notes(
     Ok(stored)
 }
 
-/// Notes errors as the user should read them (spec §5); other errors keep their detail.
 fn notes_error(e: anyhow::Error) -> String {
     match e.downcast_ref::<annotator_core::Error>() {
         Some(annotator_core::Error::NotesFormat(detail)) => {
@@ -603,7 +585,6 @@ pub async fn generate_notes(
     let (api_key, library, job_id) = (api_key.clone(), state.library.clone(), id.clone());
     // The OpenRouter client is blocking; on an async worker it panics in debug builds.
     let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<StoredNotes> {
-        // Released when the work ends, so a pane that reloads on the event no longer sees it.
         let _claim = claim;
         let llm = OpenRouterLlm::new(NOTES_MODEL, &api_key)?.with_reasoning(NOTES_REASONING);
         make_notes(&library, &job_id, lang, &llm, NOTES_MODEL)
@@ -673,7 +654,6 @@ mod tests {
 
     use annotator_core::notes::{LlmEngine, NotesLang};
 
-    /// A queue that is never asked to transcribe.
     fn idle_jobs(lib: &Library) -> Jobs {
         Jobs::start(
             lib.clone(),
@@ -684,7 +664,6 @@ mod tests {
 
     struct EchoLlm;
     impl LlmEngine for EchoLlm {
-        /// Puts the transcript it was given into the summary.
         fn complete(&self, _system: &str, user: &str) -> annotator_core::Result<String> {
             Ok(serde_json::json!({"summary": user, "decisions": [], "action_items": [], "topics": []}).to_string())
         }
@@ -902,7 +881,6 @@ mod tests {
                 .audio_deletion_at
         };
 
-        // Audio without a transcript is never deleted automatically.
         assert_eq!(at(&answered(Retention::Days30)), None);
         lib.save_transcript(&m.id, &crate::library::tests::transcript(&["spk0"]))
             .unwrap();
@@ -911,7 +889,6 @@ mod tests {
             Some(m.created_at + 30 * 86_400)
         );
         assert_eq!(at(&answered(Retention::Never)), None);
-        // Nothing is deleted before the first-launch notice was answered.
         assert_eq!(at(&Settings::default()), None);
         lib.delete_audio(&m.id).unwrap();
         assert_eq!(at(&answered(Retention::Days30)), None);

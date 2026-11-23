@@ -1,7 +1,3 @@
-//! Integration tests with small real models. Run with:
-//! `cargo test --release -p annotator-core --test real_models -- --ignored`
-//! Models download into `ModelStore::default_dir()` on first use (about 70 MB).
-
 use std::path::PathBuf;
 
 use annotator_core::audio;

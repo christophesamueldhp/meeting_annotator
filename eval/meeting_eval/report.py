@@ -38,7 +38,6 @@ def choose_diarization(options: list[Option], asr_rtf: float, budget: float = FI
 
 
 def load_results(results_dir: Path):
-    """Latest profile per machine and latest successful record per (machine, kind, candidate, set)."""
     profiles, records = {}, {}
     for path in sorted(results_dir.glob("*.jsonl")):
         for line in path.read_text(encoding="utf-8").splitlines():

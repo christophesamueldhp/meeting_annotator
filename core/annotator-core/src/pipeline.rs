@@ -39,7 +39,6 @@ impl CancelToken {
         }
     }
 
-    /// Waits `duration`, or returns `Error::Cancelled` within `CANCEL_POLL` of a cancel.
     pub(crate) fn sleep(&self, duration: Duration) -> Result<()> {
         let end = Instant::now() + duration;
         loop {
@@ -53,7 +52,6 @@ impl CancelToken {
     }
 }
 
-/// How often waits on the network look at the cancel token.
 pub(crate) const CANCEL_POLL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -101,8 +99,6 @@ pub struct Engines<'a> {
 
 type OnEvent<'a> = &'a (dyn Fn(Event) + Sync);
 
-/// Decoded audio longer than this warns about memory use: ~460 MB of f32 PCM per track at 16 kHz,
-/// and a final pass of 2 h peaked at 1.3-1.4 GB (core pipeline spec §5).
 const LONG_AUDIO_WARNING_S: f64 = 2.0 * 3600.0;
 
 fn warn_if_too_long(duration_s: f64, on_event: OnEvent) {
@@ -149,8 +145,6 @@ pub fn run(
             mic.resize(len, 0.0);
             system.resize(len, 0.0);
             warn_if_too_long(audio::seconds(len), on_event);
-            // The echo-cancelled copy of the mic is only needed to find the owner's speech, so it
-            // is dropped before the system track is diarized.
             let owner_speech = {
                 let cleaned = if opts.echo == EchoCancel::Off {
                     None
@@ -208,7 +202,6 @@ fn diarized_segments(
     on_event(Event::Stage("diarize"));
     let mut turns = engines.diarizer.diarize(pcm, opts.num_speakers)?;
     if turns.is_empty() {
-        // very short recordings can yield no turns; treat all speech as one speaker
         turns = speech
             .iter()
             .map(|s| Turn {
@@ -232,8 +225,6 @@ fn diarized_segments(
     )
 }
 
-/// Transcribes the owner's `speech`, found in the mic after AEC, from `asr_pcm`, the raw mic: AEC
-/// also suppresses the owner while the far end talks, which costs Whisper words.
 fn owner_segments(
     speech: &[Speech],
     asr_pcm: &[f32],
@@ -264,11 +255,8 @@ fn owner_segments(
     )
 }
 
-/// With this many failed clips and none transcribed yet, the run stops: the engine is most likely
-/// unreachable, and each further clip would only wait through its own retries.
 const GIVE_UP_AFTER: usize = 3;
 
-/// Clip outcomes over the whole run, both tracks of a dual-track run included.
 #[derive(Default)]
 struct Tally {
     succeeded: AtomicUsize,
@@ -296,9 +284,6 @@ impl Tally {
     }
 }
 
-/// Transcribe clips with up to `opts.concurrency` workers; empty and hallucinated text is dropped.
-/// A clip that still fails after the engine's own retries is tried once more after the others,
-/// then kept as a failed segment.
 #[allow(clippy::too_many_arguments)]
 fn transcribe(
     pcm: &[f32],
@@ -315,7 +300,6 @@ fn transcribe(
         |clip: &Clip| asr.transcribe(audio::slice(pcm, clip.start, clip.end), &opts.asr, cancel);
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
-    // None: the clip failed (every clip is tried unless the run stops early).
     let texts: Mutex<Vec<Option<String>>> = Mutex::new(vec![None; clips.len()]);
     let stop: Mutex<Option<Error>> = Mutex::new(None);
     let workers = opts.concurrency.clamp(1, clips.len().max(1));
@@ -348,7 +332,6 @@ fn transcribe(
                             None
                         }
                     };
-                    // Hold the lock while emitting so `done` values reach on_event in order.
                     let mut slots = texts.lock().unwrap();
                     slots[i] = text;
                     let finished = done.fetch_add(1, Ordering::SeqCst) + 1;
@@ -365,8 +348,6 @@ fn transcribe(
     }
     cancel.check()?;
     let mut texts = texts.into_inner().unwrap();
-    // Retries in a row that failed; past GIVE_UP_AFTER the rest stay failed without waiting on
-    // each one, e.g. when the network went away late in the run.
     let mut failing = 0;
     for (clip, slot) in clips.iter().zip(&mut texts) {
         if slot.is_some() || failing >= GIVE_UP_AFTER {
@@ -387,7 +368,6 @@ fn transcribe(
             }
         }
     }
-    // Engines that ignore the token (local Whisper) return normally after a cancel.
     cancel.check()?;
     Ok(clips
         .iter()
@@ -561,7 +541,6 @@ mod tests {
             &inputs,
             &FakeAsr(by_amplitude),
             vec![turn(0, 1.0, 3.0)],
-            // These fixtures are DC levels, not audio; AEC is covered by its own test.
             &Options {
                 echo: EchoCancel::Off,
                 ..Options::default()
@@ -585,7 +564,6 @@ mod tests {
             &inputs,
             &same,
             vec![turn(0, 1.0, 3.0), turn(0, 5.0, 8.0)],
-            // These fixtures are DC levels, not audio; AEC is covered by its own test.
             &Options {
                 echo: EchoCancel::Off,
                 ..Options::default()
@@ -638,7 +616,6 @@ mod tests {
         assert_eq!(Options::default().echo, EchoCancel::Full);
     }
 
-    /// Finds speech only in audio without a DC offset, i.e. after the high-pass filter of AEC.
     struct CleanedOnlyVad;
     impl VoiceDetector for CleanedOnlyVad {
         fn regions(&self, pcm: &[f32]) -> Result<Vec<Speech>> {
@@ -712,7 +689,6 @@ mod tests {
         assert!(matches!(err, Error::Asr(_)));
     }
 
-    /// Ten clips of different lengths (1.4 s, 1.5 s, ... 2.3 s after padding).
     fn ten_clips(
         asr: &dyn AsrEngine,
         concurrency: usize,
@@ -746,7 +722,6 @@ mod tests {
         (result, warnings.into_inner().unwrap())
     }
 
-    /// The fourth clip is 1.7 s long.
     fn is_fourth(clip: &[f32]) -> bool {
         clip.len() == 27_200
     }
@@ -774,7 +749,6 @@ mod tests {
         );
     }
 
-    /// Fails the fourth clip on its first try only.
     struct FourthFailsOnce(AtomicBool);
     impl AsrEngine for FourthFailsOnce {
         fn transcribe(
@@ -804,7 +778,6 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
-    /// Counts calls and answers every one with `reply`.
     struct Counting(AtomicUsize, fn(&CancelToken) -> Result<String>);
     impl AsrEngine for Counting {
         fn transcribe(
@@ -821,7 +794,6 @@ mod tests {
         }
     }
 
-    /// Transcribes the first three clips, then fails every call; the calls are counted.
     struct GoesOffline(AtomicUsize);
     impl AsrEngine for GoesOffline {
         fn transcribe(
@@ -849,8 +821,6 @@ mod tests {
         assert_eq!(asr.0.load(Ordering::SeqCst), 10 + GIVE_UP_AFTER);
     }
 
-    /// Fails the first clip, ignores the token like local Whisper, and is cancelled while it
-    /// retries that clip.
     struct CancelledDuringRetry(AtomicUsize);
     impl AsrEngine for CancelledDuringRetry {
         fn transcribe(
@@ -912,7 +882,6 @@ mod tests {
     #[test]
     fn a_cancel_after_a_failed_clip_never_yields_a_transcript() {
         let asr = Counting(AtomicUsize::new(0), |cancel| {
-            // The first clip fails; the cancel lands while the second succeeds.
             if cancel.is_cancelled() {
                 return Ok("halo".into());
             }

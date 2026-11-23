@@ -1,5 +1,3 @@
-//! Provisional defaults from `eval/results/REPORT.md`; every value is overridable by callers.
-
 pub const FINAL_MODEL_APPLE_SILICON: &str = "whisper-large-v3-q5_0";
 pub const FINAL_MODEL_OTHER: &str = "whisper-large-v3-turbo-q5_0";
 pub const LIVE_MODEL: &str = "whisper-large-v3-turbo-q8_0";

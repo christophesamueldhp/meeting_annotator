@@ -15,8 +15,8 @@ class ChecksumError(RuntimeError):
 @dataclass(frozen=True)
 class ModelFile:
     url: str
-    dest: str                       # path relative to the models directory
-    extract_to: str | None = None   # directory created by extracting a .tar.bz2 archive
+    dest: str
+    extract_to: str | None = None
 
 
 GH = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
@@ -56,12 +56,11 @@ DOWNLOAD_ATTEMPTS = 5
 
 
 def download_file(url: str, dest: Path) -> None:
-    """Download via curl (bundled with macOS and Windows 10+): large CDN downloads stall, so retry and resume."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
     cmd = ["curl", "--location", "--fail", "--silent", "--show-error", "--http1.1",
            "--retry", "10", "--retry-delay", "5",
-           "--speed-limit", "10240", "--speed-time", "60",  # treat < 10 KB/s for 60 s as a stall
+           "--speed-limit", "10240", "--speed-time", "60",
            "--continue-at", "-", "--output", str(part), url]
     for attempt in range(DOWNLOAD_ATTEMPTS):
         # curl's own --retry skips some errors (e.g. dropped streams); each rerun resumes the .part file
@@ -82,7 +81,6 @@ def sha256_file(path: Path) -> str:
 
 def ensure_model(key: str, models_dir: Path = MODELS_DIR, lock_path: Path = MODELS_LOCK,
                  download=download_file) -> None:
-    """Download (once), verify against the sha256 lock (pinned on first download) and extract archives."""
     lock = json.loads(lock_path.read_text()) if lock_path.exists() else {}
     for f in MODELS[key]:
         dest = models_dir / f.dest
