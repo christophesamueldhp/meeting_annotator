@@ -3,7 +3,6 @@
 __pycache__/
 .pytest_cache/
 .DS_Store
-.superpowers/
 node_modules/
 app/dist/
 app/src-tauri/gen/
