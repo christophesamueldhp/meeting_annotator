@@ -5,8 +5,8 @@
     {"id": "d2", "text": "Error tracking uses Sentry instead of Datadog", "keywords": ["sentry"]}
   ],
   "action_items": [
-    {"id": "a1", "text": "Ayu fixes the login bug on Android", "keywords": ["android"], "owner": "Ayu"},
-    {"id": "a2", "text": "Fajar updates the API docs", "keywords": ["api"], "owner": "Fajar"},
-    {"id": "a3", "text": "Someone renews the SSL certificate (no owner named)", "keywords": ["ssl"], "owner": null}
+    {"id": "a1", "text": "Ayu fixes the login bug on Android", "keywords": ["android"], "assignee": "Ayu"},
+    {"id": "a2", "text": "Fajar updates the API docs", "keywords": ["api"], "assignee": "Fajar"},
+    {"id": "a3", "text": "Someone renews the SSL certificate (no assignee named)", "keywords": ["ssl"], "assignee": null}
   ]
 }

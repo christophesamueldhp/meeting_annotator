@@ -44,7 +44,8 @@ pub struct Notes {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionItem {
     pub task: String,
-    pub owner: Option<String>,
+    #[serde(alias = "owner")]
+    pub assignee: Option<String>,
     pub due: Option<String>,
 }
 
@@ -134,14 +135,14 @@ fn system_prompt(lang: NotesLang) -> String {
     format!(
         "You write meeting notes from a transcript. Reply with one JSON object and nothing else:\n\
          {{\"summary\": string, \"decisions\": [string], \
-         \"action_items\": [{{\"task\": string, \"owner\": string or null, \"due\": string or null}}], \
+         \"action_items\": [{{\"task\": string, \"assignee\": string or null, \"due\": string or null}}], \
          \"topics\": [{{\"title\": string, \"points\": [string]}}]}}\n\
          Rules:\n\
          - Write in {}. Keep English terms as the speakers used them.\n\
          - Use only what the transcript says. Do not invent facts, names or dates.\n\
          - summary: 3 to 5 sentences.\n\
          - decisions: what the meeting agreed on. If a decision was changed later, give only the final one.\n\
-         - action_items: owner only if that person is named in the transcript, else null; \
+         - action_items: assignee only if that person is named in the transcript, else null; \
          due only if a deadline is stated, else null.\n\
          - topics: the main subjects in the order discussed, each with its key points.\n\
          - Use empty lists when there is nothing to report.",
@@ -202,9 +203,9 @@ impl Notes {
 }
 
 impl ActionItem {
-    /// "task — owner, due" with only the known parts.
+    /// "task — assignee, due" with only the known parts.
     pub fn line(&self) -> String {
-        let who_when: Vec<&str> = [self.owner.as_deref(), self.due.as_deref()]
+        let who_when: Vec<&str> = [self.assignee.as_deref(), self.due.as_deref()]
             .into_iter()
             .flatten()
             .collect();
@@ -267,7 +268,7 @@ mod tests {
 
     const REPLY: &str = r#"{"summary": "Tim membahas promo.",
         "decisions": ["Promo mulai 1 November"],
-        "action_items": [{"task": "Kirim deck", "owner": "Budi", "due": "Jumat"}],
+        "action_items": [{"task": "Kirim deck", "assignee": "Budi", "due": "Jumat"}],
         "topics": [{"title": "Promo", "points": ["Paket Hemat"]}]}"#;
 
     #[test]
@@ -306,7 +307,7 @@ mod tests {
         .unwrap();
         assert_eq!(notes.lang, NotesLang::Id);
         assert_eq!(notes.decisions, ["Promo mulai 1 November"]);
-        assert_eq!(notes.action_items[0].owner.as_deref(), Some("Budi"));
+        assert_eq!(notes.action_items[0].assignee.as_deref(), Some("Budi"));
         let calls = llm.calls();
         assert_eq!(calls.len(), 1);
         assert!(calls[0].0.contains("Indonesian"), "{}", calls[0].0);
@@ -342,7 +343,7 @@ mod tests {
     #[test]
     fn missing_lists_and_nulls_become_defaults() {
         let llm = FakeLlm::new(&[
-            r#"{"summary": "S", "action_items": [{"task": "T", "owner": null}], "topics": [{"title": "X"}]}"#,
+            r#"{"summary": "S", "action_items": [{"task": "T", "assignee": null}], "topics": [{"title": "X"}]}"#,
         ]);
         let notes = generate(&[seg("Rina", 0.0, "Halo.")], NotesLang::Id, &llm).unwrap();
         assert!(notes.decisions.is_empty());
@@ -350,11 +351,18 @@ mod tests {
             notes.action_items[0],
             ActionItem {
                 task: "T".into(),
-                owner: None,
+                assignee: None,
                 due: None
             }
         );
         assert!(notes.topics[0].points.is_empty());
+    }
+
+    #[test]
+    fn action_items_saved_with_an_owner_key_still_load() {
+        let item: ActionItem =
+            serde_json::from_str(r#"{"task": "T", "owner": "Budi", "due": null}"#).unwrap();
+        assert_eq!(item.assignee.as_deref(), Some("Budi"));
     }
 
     #[test]
@@ -377,12 +385,12 @@ mod tests {
             action_items: vec![
                 ActionItem {
                     task: "Kirim deck".into(),
-                    owner: Some("Budi".into()),
+                    assignee: Some("Budi".into()),
                     due: Some("Jumat".into()),
                 },
                 ActionItem {
                     task: "Cek SSL".into(),
-                    owner: None,
+                    assignee: None,
                     due: None,
                 },
             ],

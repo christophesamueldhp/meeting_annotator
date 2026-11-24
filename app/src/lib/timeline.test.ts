@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { currentIndex, lanes, meetingLength, ownerIndex, speakerColor, speakerInk, stripRuns, ticks } from "./timeline.ts";
+import { currentIndex, lanes, meetingLength, assigneeIndex, speakerColor, speakerInk, stripRuns, ticks } from "./timeline.ts";
 
 const segs = [
   { speaker: "a", start: 0, end: 10 },
@@ -47,10 +47,10 @@ test("strip runs merge equal neighbours", () => {
   assert.deepEqual(stripRuns([]), []);
 });
 
-test("owners match speaker names without case or spaces", () => {
-  assert.equal(ownerIndex("  rina ", ["Saya", "Rina"]), 1);
-  assert.equal(ownerIndex("Tono", ["Saya", "Rina"]), null);
-  assert.equal(ownerIndex(null, ["Saya"]), null);
+test("assignees match speaker names without case or spaces", () => {
+  assert.equal(assigneeIndex("  rina ", ["Saya", "Rina"]), 1);
+  assert.equal(assigneeIndex("Tono", ["Saya", "Rina"]), null);
+  assert.equal(assigneeIndex(null, ["Saya"]), null);
 });
 
 test("speaker colours cycle through eight", () => {

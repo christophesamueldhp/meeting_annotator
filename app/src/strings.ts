@@ -125,7 +125,7 @@ export const S = {
   waitForNotes: "Wait for the notes to finish.",
   confirmRegenerateTitle: "Regenerate notes?",
   confirmRegenerateBody: "Your edits to the notes will be replaced.",
-  notesOwner: "owner",
+  notesAssignee: "assignee",
   notesDue: "due",
   notesHeadings: {
     id: { summary: "Ringkasan", decisions: "Keputusan", actions: "Action item", topics: "Topik" },
