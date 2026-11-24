@@ -253,15 +253,15 @@ def build_report(results_dir: Path = RESULTS_DIR, data_dir: Path = DATA_DIR) -> 
     out += ["## Limitations", "",
             *([f"- results for sets not present in data/ were skipped: {', '.join(skipped_sets)}"]
               if skipped_sets else []),
-            "- FLEURS is read speech; spontaneous meeting speech typically scores about 1.5× worse.",
+            "- FLEURS is read speech; spontaneous meeting speech scores about 1.5× worse.",
             "- AMI is English only; no public Indonesian–English code-switching set exists."
             + ("" if "internal" in sets else " **No internal recordings were evaluated, so these decisions are "
                                              "provisional.**"),
-            "- Auto speaker counting (threshold clustering) over-splits AMI into dozens of clusters; `-oracle` configs need the true speaker count as input. Oracle DER is roughly 2× published pyannote results on AMI.",
+            "- Auto speaker counting (threshold clustering) over-splits AMI into dozens of clusters; `-oracle` configs need the true speaker count as input. Oracle DER is about 2× published pyannote results on AMI.",
             "- AMI WER is speaker-agnostic (time-ordered concatenation); cpWER is the speaker-attributed metric.",
             "- Qwen3-ASR (sherpa-onnx) always auto-detects the language; Whisper candidates force the recording "
-            "language (mix → id).",
-            "- Live RTF is measured on FLEURS utterances (≈10–12 s average), not streaming chunks.",
+            "language (`id` for a mixed recording).",
+            "- Live RTF is measured on FLEURS utterances (10 to 12 s on average), not streaming chunks.",
             "- Qwen3-ASR segments are VAD chunks of up to 15 s, so each gets one speaker; this inflates Qwen "
             "cpWER relative to Whisper's shorter segments.",
             "- Whisper glossary variants carry a small rolling context (--carry-initial-prompt with a "

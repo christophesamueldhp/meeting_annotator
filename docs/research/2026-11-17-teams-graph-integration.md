@@ -352,7 +352,7 @@ Each participant is a `meetingParticipantInfo` with `identity` ("Identity inform
 
 Caveats:
 
-- `participants` describes who is associated with the meeting object, not who actually joined.
+- `participants` describes who is associated with the meeting object, not who joined.
 - The documented response for lookup by `joinWebUrl` shows `"subject": null`, `"attendees": []`, and the organizer with a `upn` but `"displayName": null`. The docs do not say when these are populated. Plan for a UPN-only result. Resolving display names would be a separate directory lookup with its own permission; that was not researched. Source: [Get onlineMeeting, example 3](https://learn.microsoft.com/en-us/graph/api/onlinemeeting-get?view=graph-rest-1.0#example-3-retrieve-an-online-meeting-by-joinweburl)
 
 ### Attendance reports (not covered by the consented permissions)
