@@ -1,4 +1,4 @@
-# Echo Cancellation Implementation Plan
+# Echo cancellation implementation plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -730,7 +730,7 @@ cd app && npx tauri build --debug --bundles app && cd ..
 cargo build --release -p annotator-cli
 ```
 
-Rebuilding resets the system-audio permission because the app has an ad-hoc signature. The user quits the app, removes "Meeting Annotator" with "−" under Settings → Screen & System Audio Recording, reopens it and allows the prompt on the first Online Record.
+Rebuilding resets the system-audio permission because the app has an ad-hoc signature. The user quits the app, removes "Meeting Annotator" with "−" in System Settings, under Privacy & Security, Screen & System Audio Recording, reopens it and allows the prompt on the first Online Record.
 
 - [ ] **Step 2: The user records the script**
 

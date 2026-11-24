@@ -3485,7 +3485,7 @@ if __name__ == "__main__":
 Run: `cd eval && uv run pytest tests/test_parity.py -q`
 Expected: 1 passed.
 
-- [ ] **Step 4: Run the parity check (about 20–30 min)**
+- [ ] **Step 4: Run the parity check (about 20 to 30 min)**
 
 Run:
 ```bash

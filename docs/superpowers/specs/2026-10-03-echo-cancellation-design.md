@@ -67,7 +67,7 @@ pub fn cancel_echo(mic: &[f32], reference: &[f32], mode: EchoCancel, cancel: &Ca
 | Case | Handling |
 |---|---|
 | Empty or all-zero system track | Already dropped at Stop and in crash recovery (2b fix of 2026-10-03), so the meeting is single-track and AEC doesn't run |
-| Headphones (no echo in the mic) | AEC must leave the mic essentially unchanged; covered by a test with an unrelated reference (§7) |
+| Headphones (no echo in the mic) | AEC must keep the mic within 1 dB of its input; covered by a test with an unrelated reference (§7) |
 | Long meetings | AEC must take at most 1 % of the audio duration (about 36 s per hour) |
 | Clock drift between microphone and output device | AEC3's delay estimator follows small drift. Risk: this is not yet checked on a recording longer than a few minutes. It is checked on a 10-minute recording before the work is merged (§7 step 5) |
 | Recovered recordings | Same dual-track path; nothing special |
