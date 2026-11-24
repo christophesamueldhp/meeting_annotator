@@ -79,8 +79,8 @@ export function stripRuns(strip: Strip): Run[] {
   return counts.map(({ index, count }) => ({ index, width: (100 * count) / strip.length }));
 }
 
-export function ownerIndex(owner: string | null, names: string[]): number | null {
-  const wanted = owner?.trim().toLowerCase();
+export function assigneeIndex(assignee: string | null, names: string[]): number | null {
+  const wanted = assignee?.trim().toLowerCase();
   if (!wanted) return null;
   const i = names.findIndex((n) => n.trim().toLowerCase() === wanted);
   return i < 0 ? null : i;

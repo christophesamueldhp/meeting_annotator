@@ -46,7 +46,7 @@ export type NotesLang = "id" | "en";
 
 export interface ActionItem {
   task: string;
-  owner: string | null;
+  assignee: string | null;
   due: string | null;
 }
 

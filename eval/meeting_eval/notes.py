@@ -28,7 +28,7 @@ def found(keywords: list[str], text: str) -> bool:
 
 
 def action_text(item: dict) -> str:
-    return " ".join(filter(None, [item["task"], item.get("owner"), item.get("due")]))
+    return " ".join(filter(None, [item["task"], item.get("assignee"), item.get("due")]))
 
 
 def recall(notes: dict, expected: dict) -> dict:
@@ -41,10 +41,10 @@ def recall(notes: dict, expected: dict) -> dict:
     }
 
 
-def invented_owners(notes: dict, transcript: dict) -> list[str]:
+def invented_assignees(notes: dict, transcript: dict) -> list[str]:
     corpus = set(normalize_text(" ".join(f"{s['speaker']} {s['text']}" for s in transcript["segments"])).split())
-    owners = [a["owner"] for a in notes["action_items"] if a.get("owner")]
-    return [o for o in owners if not set(normalize_text(o).split()) <= corpus]
+    assignees = [a["assignee"] for a in notes["action_items"] if a.get("assignee")]
+    return [o for o in assignees if not set(normalize_text(o).split()) <= corpus]
 
 
 def parse_usage(stderr: str) -> tuple[int, int, float]:
@@ -79,7 +79,7 @@ def to_markdown(notes: dict) -> str:
     lines = [notes["summary"], "", "**Decisions**"]
     lines += [f"- {d}" for d in notes["decisions"]]
     lines += ["", "**Action items**"]
-    lines += [f"- {a['task']} — {a.get('owner') or '?'}, {a.get('due') or '?'}" for a in notes["action_items"]]
+    lines += [f"- {a['task']} — {a.get('assignee') or '?'}, {a.get('due') or '?'}" for a in notes["action_items"]]
     lines += ["", "**Topics**"]
     for t in notes["topics"]:
         lines.append(f"- {t['title']}: " + "; ".join(t["points"]))
@@ -124,7 +124,7 @@ def main() -> None:
                 seconds = time.monotonic() - started
                 results.setdefault((name, lang), {})[model] = notes
                 r = recall(notes, expected)
-                inv = len(invented_owners(notes, transcript))
+                inv = len(invented_assignees(notes, transcript))
                 pin, pout = price.get(model, (0.0, 0.0))
                 print(
                     f"{name:<13} {lang:<4} {model:<28} {r['decisions'][0]}/{r['decisions'][1]:<3} "

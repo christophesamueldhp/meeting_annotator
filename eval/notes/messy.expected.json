@@ -5,8 +5,8 @@
     {"id": "d2", "text": "Cleaning is outsourced to PT Bersih Prima", "keywords": ["bersih prima"]}
   ],
   "action_items": [
-    {"id": "a1", "text": "Lusi negotiates the lease extension with building management by the end of the month", "keywords": ["sewa"], "owner": "Lusi"},
-    {"id": "a2", "text": "Wawan collects quotes from three cleaning vendors", "keywords": ["vendor"], "owner": "Wawan"},
-    {"id": "a3", "text": "Tika surveys employees about parking", "keywords": ["parkir"], "owner": "Tika"}
+    {"id": "a1", "text": "Lusi negotiates the lease extension with building management by the end of the month", "keywords": ["sewa"], "assignee": "Lusi"},
+    {"id": "a2", "text": "Wawan collects quotes from three cleaning vendors", "keywords": ["vendor"], "assignee": "Wawan"},
+    {"id": "a3", "text": "Tika surveys employees about parking", "keywords": ["parkir"], "assignee": "Tika"}
   ]
 }

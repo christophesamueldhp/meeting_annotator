@@ -234,7 +234,7 @@ mod tests {
             decisions: vec!["Mulai November".into()],
             action_items: vec![ActionItem {
                 task: "Kirim deck".into(),
-                owner: Some("Budi".into()),
+                assignee: Some("Budi".into()),
                 due: None,
             }],
             topics: vec![],

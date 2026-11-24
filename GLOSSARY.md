@@ -24,8 +24,12 @@ A meeting recorded with one track, the microphone, in a room where everyone spea
 _Avoid_: Single-track meeting, offline meeting
 
 **Owner**:
-The person whose laptop records the meeting. In an online meeting the microphone track is theirs and is labelled "Saya". An action item's owner, the person a task is for, is a different thing.
+The person whose laptop records the meeting. In an online meeting the microphone track is theirs and is labelled "Saya".
 _Avoid_: Me, user, local speaker
+
+**Assignee**:
+The person an action item in the notes is for, named only when the transcript names them.
+_Avoid_: Owner (that is the person whose laptop records)
 
 **Speaker**:
 One voice in a meeting's transcript, labelled by the final pass and renamed by hand per meeting.

@@ -1,13 +1,13 @@
-from meeting_eval.notes import blind, found, invented_owners, parse_usage, recall
+from meeting_eval.notes import blind, found, invented_assignees, parse_usage, recall
 
 NOTES = {
     "lang": "id",
     "summary": "S",
     "decisions": ["Paket Hemat diluncurkan 1 November.", "Laporan pakai Looker."],
     "action_items": [
-        {"task": "Kirim deck harga ke CV Sinar Abadi", "owner": "Budi", "due": "Jumat"},
-        {"task": "Cek stok Surabaya", "owner": "Pak Joko", "due": None},
-        {"task": "Perpanjang SSL", "owner": None, "due": None},
+        {"task": "Kirim deck harga ke CV Sinar Abadi", "assignee": "Budi", "due": "Jumat"},
+        {"task": "Cek stok Surabaya", "assignee": "Pak Joko", "due": None},
+        {"task": "Perpanjang SSL", "assignee": None, "due": None},
     ],
     "topics": [],
 }
@@ -18,8 +18,8 @@ EXPECTED = {
         {"id": "d3", "keywords": ["looker"]},
     ],
     "action_items": [
-        {"id": "a1", "keywords": ["deck", "sinar"], "owner": "Budi"},
-        {"id": "a2", "keywords": ["maju jaya"], "owner": "Sari"},
+        {"id": "a1", "keywords": ["deck", "sinar"], "assignee": "Budi"},
+        {"id": "a2", "keywords": ["maju jaya"], "assignee": "Sari"},
     ],
 }
 TRANSCRIPT = {"segments": [
@@ -44,7 +44,7 @@ def test_recall_does_not_join_keywords_across_entries():
 
 
 def test_invented_owners_are_names_not_in_the_transcript():
-    assert invented_owners(NOTES, TRANSCRIPT) == ["Pak Joko"]
+    assert invented_assignees(NOTES, TRANSCRIPT) == ["Pak Joko"]
 
 
 def test_parse_usage_reads_the_cli_line():

@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { api, type Notes, type NotesLang, type Speaker, type StoredNotes } from "../api";
-import { ownerIndex, speakerColor, speakerInk } from "../lib/timeline";
+import { assigneeIndex, speakerColor, speakerInk } from "../lib/timeline";
 import { S } from "../strings";
 import { Confirm } from "./Confirm";
 import { Icon } from "./Icon";
@@ -96,7 +96,7 @@ function replaced<T>(list: T[], i: number, value: T | null): T[] {
   return value === null ? list.filter((_, j) => j !== i) : list.map((x, j) => (j === i ? value : x));
 }
 
-const initial = (owner: string | null) => (owner?.trim()[0] ?? "").toUpperCase();
+const initial = (assignee: string | null) => (assignee?.trim()[0] ?? "").toUpperCase();
 
 function NotesBody({ notes, names, onSave }: { notes: Notes; names: string[]; onSave: (notes: Notes) => void }) {
   const h = S.notesHeadings[notes.lang];
@@ -125,7 +125,7 @@ function NotesBody({ notes, names, onSave }: { notes: Notes; names: string[]; on
           <ul className="action-items">
             {notes.action_items.map((a, i) => {
               const set = (item: typeof a | null) => onSave({ ...notes, action_items: replaced(notes.action_items, i, item) });
-              const who = ownerIndex(a.owner, names);
+              const who = assigneeIndex(a.assignee, names);
               return (
                 <li key={i} className="action-item">
                   <span
@@ -133,12 +133,12 @@ function NotesBody({ notes, names, onSave }: { notes: Notes; names: string[]; on
                     style={who === null ? undefined : { background: speakerColor(who), color: speakerInk(who) }}
                     aria-hidden="true"
                   >
-                    {initial(a.owner)}
+                    {initial(a.assignee)}
                   </span>
                   <span className="action-body">
                     <Editable text={a.task} onSave={(task) => set(task ? { ...a, task } : null)} />
                     <span className="action-meta">
-                      <Editable text={a.owner ?? ""} placeholder={S.notesOwner} onSave={(owner) => set({ ...a, owner: owner || null })} />
+                      <Editable text={a.assignee ?? ""} placeholder={S.notesAssignee} onSave={(assignee) => set({ ...a, assignee: assignee || null })} />
                       {", "}
                       <Editable text={a.due ?? ""} placeholder={S.notesDue} onSave={(due) => set({ ...a, due: due || null })} />
                     </span>
