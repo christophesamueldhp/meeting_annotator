@@ -19,6 +19,34 @@ _Avoid_: Channel, stream
 A meeting recorded with two tracks: the microphone for the owner and the system audio for the remote participants.
 _Avoid_: Dual-track meeting, remote meeting
 
+**In-person meeting**:
+A meeting recorded with one track, the microphone, in a room where everyone speaks into the same laptop.
+_Avoid_: Single-track meeting, offline meeting
+
+**Owner**:
+The person whose laptop records the meeting. In an online meeting the microphone track is theirs and is labelled "Saya". An action item's owner, the person a task is for, is a different thing.
+_Avoid_: Me, user, local speaker
+
+**Speaker**:
+One voice in a meeting's transcript, labelled by the final pass and renamed by hand per meeting.
+_Avoid_: Participant (for a transcript label), voice
+
+**Segment**:
+One stretch of a transcript spoken by one speaker, with a start and end time.
+_Avoid_: Line, utterance, turn
+
+**Transcript**:
+The per-speaker text of a meeting, made by the final pass and edited by hand.
+_Avoid_: Draft (for the final text)
+
+**Live draft**:
+Provisional text shown while recording, without speaker labels. It is never saved as the transcript.
+_Avoid_: Live transcript, preview
+
+**Notes**:
+The summary, decisions, action items and topics written from a meeting's transcript by a language model.
+_Avoid_: Summary (for the whole), minutes
+
 **Final pass**:
 The full transcription of a meeting's audio that produces its transcript. Running it again replaces the transcript.
 _Avoid_: Job, transcription run

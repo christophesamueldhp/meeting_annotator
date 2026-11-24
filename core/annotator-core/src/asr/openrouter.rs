@@ -30,7 +30,7 @@ pub struct OpenRouterEngine {
     audio_samples_sent: AtomicUsize,
 }
 
-/// Accumulated usage of an `OpenRouterEngine`, for reporting (see spec §4.3).
+/// Accumulated usage of an `OpenRouterEngine`, for reporting.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Usage {
     pub audio_seconds: f64,

@@ -8,8 +8,8 @@ use crate::pipeline::CancelToken;
 use crate::{Error, Result};
 
 /// Open-weight chat models allowed for notes (checked 2026-10-03): the two with the highest
-/// Artificial Analysis Intelligence Index of the compared four (spec §8). Changing this list is a
-/// code change.
+/// Artificial Analysis Intelligence Index of the four compared by `eval/meeting_eval/notes.py`.
+/// Changing this list is a code change.
 pub const NOTES_MODELS: &[&str] = &["deepseek/deepseek-v3.2", "google/gemma-4-31b-it"];
 pub const NOTES_MODEL: &str = "deepseek/deepseek-v3.2";
 pub const NOTES_REASONING: bool = true;
