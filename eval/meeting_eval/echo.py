@@ -1,4 +1,4 @@
-"""Scores the owner's ("Saya") words of a scripted dual-track recording (echo-cancellation spec §6)."""
+"""Scores the owner's ("Saya") words of a scripted dual-track recording (see docs/adr/0006)."""
 import argparse
 import json
 import subprocess

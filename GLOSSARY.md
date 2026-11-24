@@ -24,7 +24,7 @@ A meeting recorded with one track, the microphone, in a room where everyone spea
 _Avoid_: Single-track meeting, offline meeting
 
 **Owner**:
-The person whose laptop records the meeting. In an online meeting the microphone track is theirs and is labelled "Saya".
+The person whose laptop records the meeting. In an online meeting the microphone track is theirs and is labelled "Saya". An action item's owner, the person a task is for, is a different thing.
 _Avoid_: Me, user, local speaker
 
 **Speaker**:

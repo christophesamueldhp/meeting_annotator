@@ -1,4 +1,4 @@
-"""Compares notes models on the synthetic transcripts in eval/notes (meeting-notes spec §6)."""
+"""Compares notes models on the synthetic transcripts in eval/notes."""
 import argparse
 import json
 import random
