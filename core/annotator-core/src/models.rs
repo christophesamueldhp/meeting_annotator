@@ -1,12 +1,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use std::time::Duration;
 
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 
+use crate::pipeline::{CANCEL_POLL, CancelToken};
 use crate::{Error, Result};
 
 pub struct ModelFile {
@@ -69,24 +70,39 @@ pub struct ModelStore {
     dir: PathBuf,
     client: reqwest::blocking::Client,
     attempts: u32,
+    backoff: Duration,
 }
+
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_BACKOFF: Duration = Duration::from_secs(16);
 
 impl ModelStore {
     pub fn new(dir: impl Into<PathBuf>) -> Result<Self> {
+        Self::new_with_read_timeout(dir, READ_TIMEOUT)
+    }
+
+    fn new_with_read_timeout(dir: impl Into<PathBuf>, read_timeout: Duration) -> Result<Self> {
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(60)) // per-read stall timeout; stalls are retried and resumed
+            // Reqwest's blocking builder uses this timeout for headers and each body read.
+            .timeout(read_timeout)
             .build()
             .map_err(|e| Error::Model(e.to_string()))?;
         Ok(Self {
             dir: dir.into(),
             client,
             attempts: 5,
+            backoff: Duration::from_secs(1),
         })
     }
 
     pub fn with_attempts(mut self, attempts: u32) -> Self {
         self.attempts = attempts.max(1);
+        self
+    }
+
+    pub fn with_backoff(mut self, backoff: Duration) -> Self {
+        self.backoff = backoff.min(MAX_BACKOFF);
         self
     }
 
@@ -125,13 +141,34 @@ impl ModelStore {
             && fs::read_to_string(marker).ok().as_deref() == Some(m.sha256)
     }
 
+    pub fn ready_path(&self, key: &str) -> Result<Option<PathBuf>> {
+        let model = Self::find(key)?;
+        Ok(self.is_ready(model).then(|| self.dir.join(model.file)))
+    }
+
     pub fn ensure(&self, m: &ModelFile) -> Result<PathBuf> {
         self.ensure_with_progress(m, &|_, _| {})
     }
 
     pub fn ensure_with_progress(&self, m: &ModelFile, progress: Progress) -> Result<PathBuf> {
+        self.ensure_with_progress_cancel(m, &CancelToken::default(), progress)
+    }
+
+    pub fn ensure_with_progress_cancel(
+        &self,
+        m: &ModelFile,
+        cancel: &CancelToken,
+        progress: Progress,
+    ) -> Result<PathBuf> {
         static ENSURE_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = ENSURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = loop {
+            cancel.check()?;
+            match ENSURE_LOCK.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(TryLockError::WouldBlock) => cancel.sleep(CANCEL_POLL)?,
+            }
+        };
 
         let dest = self.dir.join(m.file);
         if self.is_ready(m) {
@@ -140,9 +177,9 @@ impl ModelStore {
         fs::create_dir_all(&self.dir)?;
         if !dest.exists() {
             eprintln!("downloading {} ...", m.file);
-            self.download(m.url, &dest, progress)?;
+            self.download(m.url, &dest, cancel, progress)?;
         }
-        let digest = sha256_file(&dest)?;
+        let digest = sha256_file_cancel(&dest, cancel)?;
         if digest != m.sha256 {
             fs::remove_file(&dest)?;
             return Err(Error::Model(format!(
@@ -154,14 +191,24 @@ impl ModelStore {
         Ok(dest)
     }
 
-    fn download(&self, url: &str, dest: &Path, progress: Progress) -> Result<()> {
+    fn download(
+        &self,
+        url: &str,
+        dest: &Path,
+        cancel: &CancelToken,
+        progress: Progress,
+    ) -> Result<()> {
         let part = dest.with_file_name(format!(
             "{}.part",
             dest.file_name().and_then(|n| n.to_str()).unwrap_or("model")
         ));
         let mut last = String::new();
+        let mut backoff = self.backoff;
         for attempt in 1..=self.attempts {
-            match self.download_once(url, &part, progress) {
+            cancel.check()?;
+            let result = self.download_once(url, &part, cancel, progress);
+            cancel.check()?;
+            match result {
                 Ok(()) => {
                     fs::rename(&part, dest)?;
                     return Ok(());
@@ -174,6 +221,10 @@ impl ModelStore {
                     );
                 }
             }
+            if attempt < self.attempts {
+                cancel.sleep(backoff)?;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
         }
         Err(Error::Model(format!(
             "download failed after {} attempts: {url}: {last}",
@@ -181,13 +232,20 @@ impl ModelStore {
         )))
     }
 
-    fn download_once(&self, url: &str, part: &Path, progress: Progress) -> Result<()> {
+    fn download_once(
+        &self,
+        url: &str,
+        part: &Path,
+        cancel: &CancelToken,
+        progress: Progress,
+    ) -> Result<()> {
         let have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
         let mut request = self.client.get(url);
         if have > 0 {
             request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
         }
         let mut response = request.send().map_err(|e| Error::Model(e.to_string()))?;
+        cancel.check()?;
         let status = response.status();
         if status == StatusCode::RANGE_NOT_SATISFIABLE {
             return Ok(());
@@ -206,6 +264,7 @@ impl ModelStore {
         progress(done, total);
         let mut buf = vec![0u8; 1 << 16];
         loop {
+            cancel.check()?;
             let n = response.read(&mut buf)?;
             if n == 0 {
                 break;
@@ -220,10 +279,15 @@ impl ModelStore {
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
+    sha256_file_cancel(path, &CancelToken::default())
+}
+
+fn sha256_file_cancel(path: &Path, cancel: &CancelToken) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
+        cancel.check()?;
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
@@ -235,6 +299,9 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
+    use std::time::Instant;
+
     use super::*;
     use httpmock::prelude::*;
 
@@ -348,5 +415,110 @@ mod tests {
         assert_eq!(seen.last(), Some(&(11, Some(11))));
         assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0));
         assert!(store.is_ready(&mf));
+    }
+
+    #[test]
+    fn steadily_streaming_a_model_can_take_longer_than_the_read_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let model = ModelFile {
+            key: "test",
+            file: "m.bin",
+            url: leak(format!("http://{}/m.bin", listener.local_addr().unwrap())),
+            sha256: leak(sha(b"abcd")),
+        };
+        let server = std::thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                connection.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            connection
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na")
+                .unwrap();
+            for byte in b"bcd" {
+                std::thread::sleep(Duration::from_millis(200));
+                connection.write_all(&[*byte]).unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new_with_read_timeout(dir.path(), Duration::from_millis(500))
+            .unwrap()
+            .with_attempts(1);
+        let path = store.ensure(&model).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"abcd");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancelling_after_a_chunk_leaves_a_resumable_partial_file() {
+        let server = MockServer::start();
+        let request = server.mock(|when, then| {
+            when.method(GET).path("/m.bin");
+            then.status(200).body("hello world");
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path())
+            .unwrap()
+            .with_backoff(Duration::ZERO);
+        let model = file(&server, sha(b"hello world"));
+        let cancel = CancelToken::default();
+        let result = store.ensure_with_progress_cancel(&model, &cancel, &|done, _| {
+            if done > 0 {
+                cancel.cancel();
+            }
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(dir.path().join("m.bin.part").metadata().unwrap().len() > 0);
+        assert!(!dir.path().join(model.file).exists());
+        assert!(!store.is_ready(&model));
+        request.assert_calls(1);
+    }
+
+    #[test]
+    fn a_failed_download_retries_up_to_the_attempt_limit() {
+        let server = MockServer::start();
+        let request = server.mock(|when, then| {
+            when.method(GET).path("/m.bin");
+            then.status(503);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path())
+            .unwrap()
+            .with_attempts(3)
+            .with_backoff(Duration::ZERO);
+        let result = store.ensure(&file(&server, sha(b"hello world")));
+        assert!(matches!(result, Err(Error::Model(e)) if e.contains("after 3 attempts")));
+        request.assert_calls(3);
+    }
+
+    #[test]
+    fn cancelling_during_backoff_prevents_another_request() {
+        let server = MockServer::start();
+        let request = server.mock(|when, then| {
+            when.method(GET).path("/m.bin");
+            then.status(503);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancelToken::default();
+        let store = ModelStore::new(dir.path())
+            .unwrap()
+            .with_backoff(Duration::from_secs(16));
+        let model = file(&server, sha(b"hello world"));
+        std::thread::scope(|scope| {
+            let worker =
+                scope.spawn(|| store.ensure_with_progress_cancel(&model, &cancel, &|_, _| {}));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while request.calls() == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let cancelled_at = Instant::now();
+            cancel.cancel();
+            assert!(matches!(worker.join().unwrap(), Err(Error::Cancelled)));
+            assert!(cancelled_at.elapsed() < Duration::from_secs(3));
+        });
+        request.assert_calls(1);
     }
 }

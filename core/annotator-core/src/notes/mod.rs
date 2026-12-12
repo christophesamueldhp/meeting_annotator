@@ -1,12 +1,16 @@
 pub mod openrouter;
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
+use crate::pipeline::CancelToken;
 use crate::transcript::{Segment, format_timestamp};
 use crate::{Error, Result};
 
-/// Prompts above this many estimated tokens are refused; map-reduce comes with the local engine.
+/// Transcripts above this many estimated tokens are split before notes generation.
 pub const MAX_PROMPT_TOKENS: usize = 100_000;
+const MAX_CHUNKS: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -41,7 +45,7 @@ pub struct Notes {
     pub topics: Vec<Topic>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ActionItem {
     pub task: String,
     #[serde(alias = "owner")]
@@ -58,6 +62,9 @@ pub struct Topic {
 
 pub trait LlmEngine: Send + Sync {
     fn complete(&self, system: &str, user: &str) -> Result<String>;
+    fn complete_cancel(&self, system: &str, user: &str, _cancel: &CancelToken) -> Result<String> {
+        self.complete(system, user)
+    }
     fn name(&self) -> String;
 }
 
@@ -75,25 +82,166 @@ struct Reply {
 /// Writes notes for `segments`, whose `speaker` holds the display name. Asks once more when
 /// the first reply is not valid JSON.
 pub fn generate(segments: &[Segment], lang: NotesLang, llm: &dyn LlmEngine) -> Result<Notes> {
+    generate_cancel(segments, lang, llm, &CancelToken::default())
+}
+
+pub fn generate_cancel(
+    segments: &[Segment],
+    lang: NotesLang,
+    llm: &dyn LlmEngine,
+    cancel: &CancelToken,
+) -> Result<Notes> {
+    generate_with_budget(segments, lang, llm, cancel, MAX_PROMPT_TOKENS)
+}
+
+pub fn generate_with_budget(
+    segments: &[Segment],
+    lang: NotesLang,
+    llm: &dyn LlmEngine,
+    cancel: &CancelToken,
+    max_prompt_tokens: usize,
+) -> Result<Notes> {
+    cancel.check()?;
     let text = transcript_text(segments);
     if text.is_empty() {
         return Err(Error::Notes("the transcript is empty".into()));
     }
-    let tokens = text.chars().count() / 3;
-    if tokens > MAX_PROMPT_TOKENS {
-        return Err(Error::Notes(format!(
-            "the transcript is too long for notes (about {tokens} tokens, limit {MAX_PROMPT_TOKENS})"
-        )));
-    }
     let system = system_prompt(lang);
-    let user = format!("Transcript:\n{text}");
-    let reply = match parse_reply(&llm.complete(&system, &user)?) {
+    if text.chars().count() / 3 <= max_prompt_tokens {
+        return complete_notes(&system, &format!("Transcript:\n{text}"), lang, llm, cancel);
+    }
+
+    let chunks = transcript_chunks(&text, max_prompt_tokens.saturating_mul(3))?;
+    let map_system = format!(
+        "{system}\nThis transcript is one part of a longer meeting. Keep these notes concise. \
+         Record any decisions or action items that the speakers revise or cancel so the final notes can reconcile them."
+    );
+    let mut mapped = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        mapped.push(complete_notes(
+            &map_system,
+            &format!("Transcript:\n{chunk}"),
+            lang,
+            llm,
+            cancel,
+        )?);
+    }
+    let combined = serde_json::to_string(&mapped).expect("notes are always serializable");
+    if combined.chars().count() / 3 > MAX_PROMPT_TOKENS {
+        return Err(Error::Notes(
+            "the partial notes are too long to merge in one request".into(),
+        ));
+    }
+    let reduce_system = format!(
+        "{system}\nUse the partial notes as your source. Merge them into one set of meeting notes. \
+         The parts are in transcript order. Deduplicate decisions and action items. \
+         Keep only final decisions and remove superseded or cancelled action items. \
+         Merge related topics and order them by first mention."
+    );
+    let mut notes = complete_notes(
+        &reduce_system,
+        &format!("Partial notes in transcript order:\n{combined}"),
+        lang,
+        llm,
+        cancel,
+    )?;
+    let mut decisions = HashSet::new();
+    notes
+        .decisions
+        .retain(|decision| decisions.insert(decision.clone()));
+    let mut action_items = HashSet::new();
+    notes
+        .action_items
+        .retain(|item| action_items.insert(item.clone()));
+    Ok(notes)
+}
+
+fn transcript_chunks(text: &str, max_chars: usize) -> Result<Vec<String>> {
+    let too_long = || {
+        Error::Notes(format!(
+            "the transcript is too long for notes (limit {MAX_CHUNKS} chunks)"
+        ))
+    };
+    if max_chars == 0 {
+        return Err(too_long());
+    }
+    let mut chunks: Vec<String> = Vec::new();
+    let mut last_chars = 0;
+    let mut push = |line: &str, chars: usize| {
+        if let Some(last) = chunks.last_mut()
+            && last_chars + 1 + chars <= max_chars
+        {
+            last.push('\n');
+            last.push_str(line);
+            last_chars += 1 + chars;
+        } else {
+            if chunks.len() == MAX_CHUNKS {
+                return Err(too_long());
+            }
+            chunks.push(line.to_owned());
+            last_chars = chars;
+        }
+        Ok(())
+    };
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let chars = line.chars().count();
+        if chars <= max_chars {
+            push(line, chars)?;
+            continue;
+        }
+        let label = line
+            .strip_prefix('[')
+            .and_then(|line| line.split_once(": "))
+            .map_or("", |(label, _)| &line[..label.len() + 3]);
+        let label_chars = label.chars().count();
+        let (label, label_chars) = if label_chars <= max_chars / 2 {
+            (label, label_chars)
+        } else {
+            ("", 0)
+        };
+        let mut rest = &line[label.len()..];
+        while !rest.is_empty() {
+            let Some((end, next)) = rest.char_indices().nth(max_chars - label_chars) else {
+                let fragment = format!("{label}{rest}");
+                push(&fragment, fragment.chars().count())?;
+                break;
+            };
+            let end = if next.is_whitespace() {
+                end
+            } else {
+                rest[..end]
+                    .rfind(char::is_whitespace)
+                    .filter(|&i| i != 0)
+                    .unwrap_or(end)
+            };
+            let fragment = format!("{label}{}", rest[..end].trim_end());
+            push(&fragment, fragment.chars().count())?;
+            rest = rest[end..].trim_start();
+        }
+    }
+    Ok(chunks)
+}
+
+fn complete_notes(
+    system: &str,
+    user: &str,
+    lang: NotesLang,
+    llm: &dyn LlmEngine,
+    cancel: &CancelToken,
+) -> Result<Notes> {
+    let complete = |user: &str| {
+        cancel.check()?;
+        let result = llm.complete_cancel(system, user, cancel);
+        cancel.check()?;
+        result
+    };
+    let reply = match parse_reply(&complete(user)?) {
         Ok(reply) => reply,
         Err(e) => {
             let again = format!(
                 "{user}\n\nYour previous reply could not be read as JSON ({e}). Reply with the JSON object only."
             );
-            parse_reply(&llm.complete(&system, &again)?).map_err(Error::NotesFormat)?
+            parse_reply(&complete(&again)?).map_err(Error::NotesFormat)?
         }
     };
     Ok(Notes {
@@ -341,6 +489,37 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_during_the_first_reply_prevents_a_format_retry() {
+        struct Cancels;
+        impl LlmEngine for Cancels {
+            fn complete(&self, _: &str, _: &str) -> Result<String> {
+                panic!("expected the cancellable call");
+            }
+
+            fn complete_cancel(&self, _: &str, _: &str, cancel: &CancelToken) -> Result<String> {
+                assert!(
+                    !cancel.is_cancelled(),
+                    "cancelled calls must not be retried"
+                );
+                cancel.cancel();
+                Ok("invalid JSON".into())
+            }
+
+            fn name(&self) -> String {
+                "cancels".into()
+            }
+        }
+        let cancel = CancelToken::default();
+        let segments = [seg("A", 0.0, "Start the meeting")];
+        for _ in 0..2 {
+            assert!(matches!(
+                generate_cancel(&segments, NotesLang::En, &Cancels, &cancel),
+                Err(Error::Cancelled)
+            ));
+        }
+    }
+
+    #[test]
     fn missing_lists_and_nulls_become_defaults() {
         let llm = FakeLlm::new(&[
             r#"{"summary": "S", "action_items": [{"task": "T", "assignee": null}], "topics": [{"title": "X"}]}"#,
@@ -366,14 +545,140 @@ mod tests {
     }
 
     #[test]
-    fn empty_and_too_long_transcripts_are_refused_without_a_call() {
+    fn empty_transcripts_and_more_than_fifty_chunks_are_refused_without_a_call() {
         let llm = FakeLlm::new(&[REPLY]);
         let err = generate(&[seg("Rina", 0.0, "  ")], NotesLang::Id, &llm).unwrap_err();
         assert!(err.to_string().contains("empty"), "{err}");
-        let long = "kata ".repeat(70_000);
-        let err = generate(&[seg("Rina", 0.0, &long)], NotesLang::Id, &llm).unwrap_err();
-        assert!(err.to_string().contains("too long"), "{err}");
+        let long = "kata ".repeat(25);
+        let segments: Vec<_> = (0..=MAX_CHUNKS)
+            .map(|i| seg(if i % 2 == 0 { "Rina" } else { "Budi" }, i as f64, &long))
+            .collect();
+        let err = generate_with_budget(&segments, NotesLang::Id, &llm, &CancelToken::default(), 50)
+            .unwrap_err();
+        assert!(err.to_string().contains("50 chunks"), "{err}");
         assert!(llm.calls().is_empty());
+    }
+
+    #[test]
+    fn a_transcript_at_the_budget_uses_the_original_prompt_and_json_retry() {
+        let segments = [seg("Rina", 0.0, &"kata ".repeat(25))];
+        let transcript = transcript_text(&segments);
+        let budget = transcript.chars().count() / 3;
+        let llm = FakeLlm::new(&["not JSON", REPLY]);
+        generate_with_budget(
+            &segments,
+            NotesLang::Id,
+            &llm,
+            &CancelToken::default(),
+            budget,
+        )
+        .unwrap();
+        let calls = llm.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            (
+                system_prompt(NotesLang::Id),
+                format!("Transcript:\n{transcript}")
+            )
+        );
+        assert!(calls[1].1.contains("could not be read as JSON"));
+    }
+
+    #[test]
+    fn maps_whole_transcript_lines_then_reduces_partial_notes_in_order() {
+        let segments = [
+            seg("Rina", 0.0, &"Plan for Friday. ".repeat(7)),
+            seg("Budi", 50.0, &"Move it to Monday. ".repeat(6)),
+        ];
+        let llm = FakeLlm::new(&[
+            r#"{"summary":"Part one","decisions":["Ship Friday"]}"#,
+            r#"{"summary":"Part two","decisions":["Ship Monday"]}"#,
+            r#"{"summary":"Combined","decisions":["Ship Monday","Ship Monday"],"action_items":[{"task":"Notify the team"},{"task":"Notify the team"}],"topics":[{"title":"Release"}]}"#,
+        ]);
+        let notes =
+            generate_with_budget(&segments, NotesLang::En, &llm, &CancelToken::default(), 50)
+                .unwrap();
+        let calls = llm.calls();
+        assert_eq!(calls.len(), 3);
+        for ((system, user), segment) in calls[..2].iter().zip(&segments) {
+            assert_eq!(
+                user,
+                &format!(
+                    "Transcript:\n{}",
+                    transcript_text(std::slice::from_ref(segment))
+                )
+            );
+            assert!(system.contains("one part of a longer meeting"));
+        }
+        let (system, user) = &calls[2];
+        assert!(system.contains("English"));
+        assert!(system.contains("Deduplicate decisions and action items"));
+        assert!(system.contains("Keep only final decisions"));
+        assert!(system.contains("order them by first mention"));
+        let partial: Vec<Notes> = serde_json::from_str(user.split_once('\n').unwrap().1).unwrap();
+        assert_eq!(partial[0].decisions, ["Ship Friday"]);
+        assert_eq!(partial[1].decisions, ["Ship Monday"]);
+        assert_eq!(notes.lang, NotesLang::En);
+        assert_eq!(notes.summary, "Combined");
+        assert_eq!(notes.decisions, ["Ship Monday"]);
+        assert_eq!(notes.action_items.len(), 1);
+        assert_eq!(notes.action_items[0].task, "Notify the team");
+        assert_eq!(notes.topics[0].title, "Release");
+    }
+
+    #[test]
+    fn splits_long_speaker_segments_on_words_and_preserves_unicode() {
+        let chunks = transcript_chunks("[00:11] Rina: café שלום selamat pagi", 28).unwrap();
+        assert_eq!(
+            chunks,
+            ["[00:11] Rina: café שלום", "[00:11] Rina: selamat pagi"]
+        );
+        assert_eq!(
+            transcript_chunks("こんにちは", 3).unwrap(),
+            ["こんに", "ちは"]
+        );
+    }
+
+    #[test]
+    fn cancelling_during_a_map_call_skips_the_remaining_maps_and_reduce() {
+        struct Cancels(FakeLlm);
+        impl LlmEngine for Cancels {
+            fn complete(&self, system: &str, user: &str) -> Result<String> {
+                self.0.complete(system, user)
+            }
+
+            fn complete_cancel(
+                &self,
+                system: &str,
+                user: &str,
+                cancel: &CancelToken,
+            ) -> Result<String> {
+                let result = self.complete(system, user);
+                if self.0.calls.lock().unwrap().len() == 2 {
+                    cancel.cancel();
+                }
+                result
+            }
+
+            fn name(&self) -> String {
+                "cancel-on-second-map".into()
+            }
+        }
+        let llm = Cancels(FakeLlm::new(&[REPLY, REPLY]));
+        let segments = [seg("Rina", 0.0, &"kata ".repeat(100))];
+        let cancel = CancelToken::default();
+        assert!(matches!(
+            generate_with_budget(&segments, NotesLang::Id, &llm, &cancel, 50),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(llm.0.calls().len(), 2);
+        assert!(
+            llm.0
+                .calls()
+                .iter()
+                .all(|(system, _)| system.contains("one part of a longer meeting"))
+        );
     }
 
     #[test]

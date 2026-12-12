@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
 use annotator_core::aec::EchoCancel;
@@ -16,6 +16,7 @@ use annotator_core::live::{LiveEvent, LiveSession};
 use annotator_core::models::{MODELS, ModelStore};
 use annotator_core::notes::openrouter::{NOTES_MODEL, NOTES_REASONING, OpenRouterLlm};
 use annotator_core::notes::{self, LlmEngine, NotesLang};
+use annotator_core::openrouter::{API_BASE_URL_ENV, ApiBaseUrl};
 use annotator_core::pipeline::{self, CancelToken, Engines, Event, Inputs, Options};
 use annotator_core::transcript::{Transcript, format_timestamp};
 use annotator_core::turns::ClipConfig;
@@ -25,7 +26,7 @@ use annotator_core::vad::{SileroStream, SileroVad};
 #[command(
     name = "annotator",
     version,
-    about = "Meeting transcription with speaker separation, with local Whisper or OpenRouter"
+    about = "Meeting transcription with speaker separation, with local Whisper or an OpenAI-compatible server"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -47,10 +48,10 @@ enum EchoArg {
 
 #[derive(Args)]
 struct AsrArgs {
-    /// Speech-recognition engine
-    #[arg(long, value_enum, default_value = "local")]
-    engine: EngineKind,
-    /// Local model key (see `annotator models list`) or OpenRouter model id
+    /// Speech-recognition engine (defaults to local unless a base URL is configured)
+    #[arg(long, value_enum)]
+    engine: Option<EngineKind>,
+    /// Local model key (see `annotator models list`) or allowlisted API model ID
     #[arg(long)]
     model: Option<String>,
     /// Spoken language: id, en or auto
@@ -59,7 +60,10 @@ struct AsrArgs {
     /// File with one name/term per line to bias recognition (not used by OpenRouter Whisper models)
     #[arg(long)]
     glossary: Option<PathBuf>,
-    /// Parallel requests (OpenRouter engine only)
+    /// OpenAI-compatible API base URL [env: ANNOTATOR_API_BASE_URL]
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Parallel requests when using an API
     #[arg(long, default_value_t = config::OPENROUTER_CONCURRENCY)]
     concurrency: usize,
 }
@@ -95,17 +99,20 @@ enum Command {
         #[arg(long, default_value_t = 1.0, value_parser = parse_speed)]
         speed: f64,
     },
-    /// Write meeting notes from a transcript JSON through OpenRouter
+    /// Write meeting notes from a transcript JSON using an OpenAI-compatible API
     Notes {
         /// Transcript JSON written by `transcribe`
         transcript: PathBuf,
         /// Language of the notes: id or en
         #[arg(long, default_value = "id")]
         lang: String,
-        /// OpenRouter model id (open-weight notes allowlist)
+        /// API model ID (open-weight notes allowlist)
         #[arg(long)]
         model: Option<String>,
-        /// Let the model reason before answering: true or false
+        /// OpenAI-compatible API base URL [env: ANNOTATOR_API_BASE_URL]
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Let the model reason before answering on OpenRouter: true or false
         #[arg(long, default_value_t = NOTES_REASONING, action = ArgAction::Set)]
         reasoning: bool,
         /// Output directory
@@ -152,7 +159,7 @@ impl EngineHandle {
                 String::new()
             };
             eprintln!(
-                "OpenRouter usage: {:.0} s audio sent{tokens} ({})",
+                "API usage: {:.0} s audio sent{tokens} ({})",
                 usage.audio_seconds,
                 self.asr().name()
             );
@@ -191,9 +198,17 @@ fn main() -> Result<()> {
             transcript,
             lang,
             model,
+            base_url,
             reasoning,
             out,
-        } => write_notes(&transcript, &lang, model.as_deref(), reasoning, &out),
+        } => write_notes(
+            &transcript,
+            &lang,
+            model.as_deref(),
+            endpoint(base_url.as_deref())?.unwrap_or_default(),
+            reasoning,
+            &out,
+        ),
         Command::Models { action } => models(&store, action),
     }
 }
@@ -222,22 +237,46 @@ fn asr_options(args: &AsrArgs) -> Result<AsrOptions> {
     Ok(AsrOptions { lang, glossary })
 }
 
-fn asr_engine(store: &ModelStore, args: &AsrArgs, default_local: &str) -> Result<EngineHandle> {
+fn endpoint(explicit: Option<&str>) -> Result<Option<ApiBaseUrl>> {
+    if let Some(url) = explicit {
+        return Ok(Some(ApiBaseUrl::parse(url)?));
+    }
+    Ok(std::env::var(API_BASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| ApiBaseUrl::parse(&value))
+        .transpose()?)
+}
+
+fn asr_endpoint(args: &AsrArgs) -> Result<Option<ApiBaseUrl>> {
+    if matches!(args.engine, Some(EngineKind::Local)) {
+        ensure!(
+            args.base_url.is_none(),
+            "--base-url cannot be combined with --engine local"
+        );
+        return Ok(None);
+    }
+    let base_url = endpoint(args.base_url.as_deref())?;
     Ok(match args.engine {
-        EngineKind::Local => {
-            let key = args.model.as_deref().unwrap_or(default_local);
-            EngineHandle::Local(WhisperEngine::load(
-                &store.path(key)?,
-                key,
-                config::default_threads(),
-            )?)
-        }
-        EngineKind::Openrouter => {
-            let model = args.model.as_deref().unwrap_or(FINAL_MODEL);
-            let key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
-            EngineHandle::Openrouter(OpenRouterEngine::new(model, &key)?)
-        }
+        Some(EngineKind::Openrouter) => Some(base_url.unwrap_or_default()),
+        _ => base_url,
     })
+}
+
+fn asr_engine(store: &ModelStore, args: &AsrArgs, default_local: &str) -> Result<EngineHandle> {
+    if let Some(base_url) = asr_endpoint(args)? {
+        let model = args.model.as_deref().unwrap_or(FINAL_MODEL);
+        let key = std::env::var(base_url.key_env()).unwrap_or_default();
+        return Ok(EngineHandle::Openrouter(OpenRouterEngine::for_endpoint(
+            model, &base_url, &key,
+        )?));
+    }
+    let key = args.model.as_deref().unwrap_or(default_local);
+    Ok(EngineHandle::Local(WhisperEngine::load(
+        &store.path(key)?,
+        key,
+        config::default_threads(),
+    )?))
 }
 
 fn transcribe(
@@ -249,12 +288,14 @@ fn transcribe(
     args: &AsrArgs,
     out: &Path,
 ) -> Result<()> {
+    let asr = asr_options(args)?;
+    let engine = asr_engine(store, args, config::default_final_model())?;
     let opts = Options {
-        asr: asr_options(args)?,
+        asr,
         num_speakers: speakers,
-        concurrency: match args.engine {
-            EngineKind::Local => 1,
-            EngineKind::Openrouter => args.concurrency,
+        concurrency: match &engine {
+            EngineHandle::Local(_) => 1,
+            EngineHandle::Openrouter(_) => args.concurrency,
         },
         clips: ClipConfig::default(),
         echo: match echo {
@@ -264,7 +305,6 @@ fn transcribe(
             None => Options::default().echo,
         },
     };
-    let engine = asr_engine(store, args, config::default_final_model())?;
     let diarizer = SherpaDiarizer::from_store(store)?;
     let vad = SileroVad::new(&store.path(config::VAD_MODEL)?)?;
     let engines = Engines {
@@ -331,6 +371,7 @@ fn write_notes(
     path: &Path,
     lang: &str,
     model: Option<&str>,
+    base_url: ApiBaseUrl,
     reasoning: bool,
     out: &Path,
 ) -> Result<()> {
@@ -340,13 +381,14 @@ fn write_notes(
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let transcript =
         Transcript::from_json(&text).with_context(|| format!("parsing {}", path.display()))?;
-    let key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
-    let llm = OpenRouterLlm::new(model.unwrap_or(NOTES_MODEL), &key)?.with_reasoning(reasoning);
+    let key = std::env::var(base_url.key_env()).unwrap_or_default();
+    let llm = OpenRouterLlm::for_endpoint(model.unwrap_or(NOTES_MODEL), &base_url, &key)?
+        .with_reasoning(reasoning);
     let started = Instant::now();
     let result = notes::generate(&transcript.segments, lang, &llm);
     let (prompt, completion) = llm.tokens();
     eprintln!(
-        "OpenRouter usage: {prompt} prompt + {completion} completion tokens ({}) in {:.1} s",
+        "API usage: {prompt} prompt + {completion} completion tokens ({}) in {:.1} s",
         llm.name(),
         started.elapsed().as_secs_f64()
     );
@@ -440,5 +482,30 @@ mod tests {
         assert!(parse_speed("inf").is_err());
         assert_eq!(parse_speed("0"), Ok(0.0));
         assert_eq!(parse_speed("1.5"), Ok(1.5));
+    }
+
+    #[test]
+    fn base_url_selects_the_api_engine_for_transcribe_and_live() {
+        let custom = "http://localhost:8000/v1";
+        for name in ["transcribe", "live"] {
+            let cli = Cli::try_parse_from(["annotator", name, "meeting.wav", "--base-url", custom])
+                .unwrap();
+            let asr = match cli.command {
+                Command::Transcribe { asr, .. } | Command::Live { asr, .. } => asr,
+                _ => unreachable!(),
+            };
+            assert_eq!(asr_endpoint(&asr).unwrap().unwrap().as_str(), custom);
+        }
+        let cli = Cli::try_parse_from(["annotator", "notes", "meeting.json", "--base-url", custom])
+            .unwrap();
+        let Command::Notes { base_url, .. } = cli.command else {
+            unreachable!()
+        };
+        assert_eq!(
+            endpoint(base_url.as_deref()).unwrap().unwrap().as_str(),
+            custom
+        );
+        let error = endpoint(Some("https://user:secret@localhost/v1")).unwrap_err();
+        assert!(!error.to_string().contains("secret"));
     }
 }

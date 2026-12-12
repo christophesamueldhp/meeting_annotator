@@ -38,7 +38,8 @@ impl WhisperEngine {
 }
 
 impl AsrEngine for WhisperEngine {
-    fn transcribe(&self, clip: &[f32], opts: &AsrOptions, _cancel: &CancelToken) -> Result<String> {
+    fn transcribe(&self, clip: &[f32], opts: &AsrOptions, cancel: &CancelToken) -> Result<String> {
+        cancel.check()?;
         let mut params = FullParams::new(SamplingStrategy::BeamSearch {
             beam_size: 5,
             patience: -1.0,
@@ -59,9 +60,10 @@ impl AsrEngine for WhisperEngine {
             .state
             .lock()
             .map_err(|_| Error::Asr("whisper state lock poisoned".into()))?;
-        state
-            .full(params, clip)
-            .map_err(|e| Error::Asr(e.to_string()))?;
+        cancel.check()?;
+        let decoded = state.full(params, clip);
+        cancel.check()?;
+        decoded.map_err(|e| Error::Asr(e.to_string()))?;
         let mut parts = Vec::new();
         for segment in state.as_iter() {
             parts.push(

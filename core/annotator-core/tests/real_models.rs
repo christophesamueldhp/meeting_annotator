@@ -60,6 +60,43 @@ fn diarizer_separates_two_speakers_in_auto_mode() {
     assert_eq!(speakers.len(), 2, "{turns:?}");
 }
 
+#[test]
+#[ignore]
+fn repeated_onnx_runs_reuse_models_and_reset_vad_timestamps() {
+    let pcm = audio::load_16k(&fixture("two_speakers.wav")).unwrap();
+    let store = store();
+    let dir = tempfile::tempdir().unwrap();
+    let model_copy = |key: &str| {
+        let model = store
+            .ready_path(key)
+            .unwrap()
+            .expect("verified local model");
+        let path = dir.path().join(format!("{key}.onnx"));
+        std::fs::copy(model, &path).unwrap();
+        path
+    };
+    let vad_path = model_copy("silero-vad");
+    let vad = SileroVad::new(&vad_path).unwrap();
+    let expected = vad.regions(&pcm).unwrap();
+    assert!(!expected.is_empty());
+    std::fs::rename(vad_path, dir.path().join("used-vad.onnx")).unwrap();
+    assert!(vad.regions(&vec![0.0; 17_001]).unwrap().is_empty());
+    assert_eq!(vad.regions(&pcm).unwrap(), expected);
+
+    let segmentation = model_copy("pyannote-seg-3.0");
+    let embedding = model_copy("campplus-zh-en");
+    let diarizer = SherpaDiarizer::new(&segmentation, &embedding, 2, 0.9, 5.0);
+    let expected = diarizer.diarize(&pcm, Some(2)).unwrap();
+    assert!(!expected.is_empty());
+    let moved = dir.path().join("used-segmentation.onnx");
+    std::fs::rename(&segmentation, &moved).unwrap();
+    assert_eq!(diarizer.diarize(&pcm, Some(2)).unwrap(), expected);
+    std::fs::rename(moved, segmentation).unwrap();
+    let single_speaker = diarizer.diarize(&pcm, Some(1)).unwrap();
+    assert!(!single_speaker.is_empty());
+    assert!(single_speaker.iter().all(|turn| turn.speaker == 0));
+}
+
 use annotator_core::asr::whisper::WhisperEngine;
 use annotator_core::asr::{AsrEngine, AsrOptions};
 

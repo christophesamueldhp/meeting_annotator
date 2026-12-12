@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use sherpa_onnx::{
     FastClusteringConfig, OfflineSpeakerDiarization, OfflineSpeakerDiarizationConfig,
@@ -81,6 +82,7 @@ pub struct SherpaDiarizer {
     threads: i32,
     threshold: f32,
     min_cluster_s: f64,
+    cached: Mutex<Option<(i32, OfflineSpeakerDiarization)>>,
 }
 
 impl SherpaDiarizer {
@@ -108,6 +110,7 @@ impl SherpaDiarizer {
             threads: threads as i32,
             threshold,
             min_cluster_s,
+            cached: Mutex::new(None),
         }
     }
 
@@ -148,10 +151,19 @@ impl Diarizer for SherpaDiarizer {
     fn diarize(&self, pcm: &[f32], num_speakers: Option<usize>) -> Result<Vec<Turn>> {
         let num_speakers = num_speakers.filter(|&n| n > 0);
         let clusters = num_speakers.map(|n| n as i32).unwrap_or(-1);
-        let result = self
-            .build(clusters)?
-            .process(pcm)
-            .ok_or_else(|| Error::Diarization("processing failed".into()))?;
+        let result = {
+            let mut cached = self
+                .cached
+                .lock()
+                .map_err(|_| Error::Diarization("diarizer lock poisoned".into()))?;
+            if cached.as_ref().is_none_or(|(count, _)| *count != clusters) {
+                *cached = Some((clusters, self.build(clusters)?));
+            }
+            let (_, diarizer) = cached.as_ref().expect("diarizer cached above");
+            diarizer
+                .process(pcm)
+                .ok_or_else(|| Error::Diarization("processing failed".into()))?
+        };
         let raw: Vec<(i32, f64, f64)> = result
             .sort_by_start_time()
             .into_iter()

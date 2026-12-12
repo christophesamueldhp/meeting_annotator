@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::LlmEngine;
-use crate::openrouter::Client;
+use crate::openrouter::{ApiBaseUrl, Client};
 use crate::pipeline::CancelToken;
 use crate::{Error, Result};
 
@@ -23,6 +23,10 @@ pub struct OpenRouterLlm {
 
 impl OpenRouterLlm {
     pub fn new(model: &str, api_key: &str) -> Result<Self> {
+        Self::for_endpoint(model, &ApiBaseUrl::default(), api_key)
+    }
+
+    pub fn for_endpoint(model: &str, base_url: &ApiBaseUrl, api_key: &str) -> Result<Self> {
         if !NOTES_MODELS.contains(&model) {
             return Err(Error::OpenRouter(format!(
                 "model '{model}' is not on the open-weight notes allowlist: {}",
@@ -30,14 +34,14 @@ impl OpenRouterLlm {
             )));
         }
         Ok(Self {
-            client: Client::new(api_key, TIMEOUT)?.without_timeout_retries(),
+            client: Client::new(base_url, api_key, TIMEOUT)?.without_timeout_retries(),
             model: model.into(),
             reasoning: false,
         })
     }
 
-    /// Overrides the API base URL; only meant for pointing tests at a mock server.
-    pub fn with_base_url(mut self, url: &str) -> Self {
+    #[cfg(test)]
+    fn with_base_url(mut self, url: &str) -> Self {
         self.client = self.client.with_base_url(url);
         self
     }
@@ -82,16 +86,25 @@ pub fn chat_body(model: &str, system: &str, user: &str, reasoning: bool) -> Valu
 
 impl LlmEngine for OpenRouterLlm {
     fn complete(&self, system: &str, user: &str) -> Result<String> {
+        self.complete_cancel(system, user, &CancelToken::default())
+    }
+
+    fn complete_cancel(&self, system: &str, user: &str, cancel: &CancelToken) -> Result<String> {
         self.client.call(
             "chat/completions",
             "/choices/0/message/content",
-            &chat_body(&self.model, system, user, self.reasoning),
-            &CancelToken::default(),
+            &chat_body(
+                &self.model,
+                system,
+                user,
+                self.reasoning && self.client.is_openrouter(),
+            ),
+            cancel,
         )
     }
 
     fn name(&self) -> String {
-        format!("openrouter:{}", self.model)
+        self.client.model_name(&self.model)
     }
 }
 
@@ -136,6 +149,57 @@ mod tests {
         assert_eq!(llm.tokens(), (100, 20));
         assert_eq!(llm.name(), "openrouter:deepseek/deepseek-v3.2");
         m.assert();
+    }
+
+    #[test]
+    fn self_hosted_chat_omits_openrouter_extensions_and_accepts_an_optional_key() {
+        let server = MockServer::start();
+        let anon = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/chat/completions")
+                .header_missing("authorization")
+                .body_excludes("reasoning");
+            then.status(200)
+                .json_body(json!({"choices": [{"message": {"content": "anonymous"}}]}));
+        });
+        let with_key = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/chat/completions")
+                .header("authorization", "Bearer custom-key");
+            then.status(200)
+                .json_body(json!({"choices": [{"message": {"content": "authenticated"}}]}));
+        });
+        let base = ApiBaseUrl::parse(&format!("{}/v1", server.base_url())).unwrap();
+        for (key, expected) in [("", "anonymous"), (" custom-key ", "authenticated")] {
+            let llm = OpenRouterLlm::for_endpoint(NOTES_MODEL, &base, key)
+                .unwrap()
+                .with_reasoning(true);
+            assert_eq!(llm.complete("SYS", "USER").unwrap(), expected);
+        }
+        assert!(OpenRouterLlm::for_endpoint("unlisted-model", &base, "").is_err());
+        assert!(OpenRouterLlm::for_endpoint(NOTES_MODEL, &ApiBaseUrl::default(), "").is_err());
+        anon.assert();
+        with_key.assert();
+    }
+
+    #[test]
+    fn a_cancelled_completion_does_not_send_a_request() {
+        let server = MockServer::start();
+        let request = server.mock(|when, then| {
+            when.method(POST).path("/chat/completions");
+            then.status(200)
+                .json_body(json!({"choices": [{"message": {"content": "late"}}]}));
+        });
+        let llm = OpenRouterLlm::new(NOTES_MODEL, "test-key")
+            .unwrap()
+            .with_base_url(&server.base_url());
+        let cancel = CancelToken::default();
+        cancel.cancel();
+        assert!(matches!(
+            llm.complete_cancel("SYS", "USER", &cancel),
+            Err(crate::Error::Cancelled)
+        ));
+        request.assert_calls(0);
     }
 
     #[test]

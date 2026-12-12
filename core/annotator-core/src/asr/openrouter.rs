@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::{AsrEngine, AsrOptions, Lang};
 use crate::audio::{SAMPLE_RATE, wav_bytes_16k};
-use crate::openrouter::Client;
+use crate::openrouter::{ApiBaseUrl, Client};
 pub use crate::openrouter::{DEFAULT_BASE_URL, MAX_ATTEMPTS};
 use crate::pipeline::CancelToken;
 use crate::{Error, Result};
@@ -40,6 +40,10 @@ pub struct Usage {
 
 impl OpenRouterEngine {
     pub fn new(model: &str, api_key: &str) -> Result<Self> {
+        Self::for_endpoint(model, &ApiBaseUrl::default(), api_key)
+    }
+
+    pub fn for_endpoint(model: &str, base_url: &ApiBaseUrl, api_key: &str) -> Result<Self> {
         if !ALLOWED_MODELS.contains(&model) && !TRANSCRIPTION_MODELS.contains(&model) {
             return Err(Error::OpenRouter(format!(
                 "model '{model}' is not on the open-weight allowlist: {}, {}",
@@ -48,14 +52,14 @@ impl OpenRouterEngine {
             )));
         }
         Ok(Self {
-            client: Client::new(api_key, Duration::from_secs(60))?,
+            client: Client::new(base_url, api_key, Duration::from_secs(60))?,
             model: model.into(),
             audio_samples_sent: AtomicUsize::new(0),
         })
     }
 
-    /// Overrides the API base URL; only meant for pointing tests at a mock server.
-    pub fn with_base_url(mut self, url: &str) -> Self {
+    #[cfg(test)]
+    fn with_base_url(mut self, url: &str) -> Self {
         self.client = self.client.with_base_url(url);
         self
     }
@@ -126,6 +130,35 @@ pub fn transcription_body(model: &str, opts: &AsrOptions, wav: &[u8]) -> Value {
     body
 }
 
+fn multipart_transcription(model: &str, lang: Lang, wav: &[u8]) -> (String, Vec<u8>) {
+    let boundary = (0..)
+        .map(|n| format!("meeting-annotator-audio-boundary-{n}"))
+        .find(|candidate| {
+            !wav.windows(candidate.len())
+                .any(|w| w == candidate.as_bytes())
+        })
+        .expect("finite audio with an unused boundary");
+    let mut fields = vec![("model", model), ("temperature", "0")];
+    if lang != Lang::Auto {
+        fields.push(("language", lang.code()));
+    }
+    let mut body = Vec::with_capacity(wav.len() + 512);
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes(),
+    );
+    body.extend_from_slice(wav);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
 /// Strip a leading `<think>...</think>` block (reasoning models), then wrapping quotes and a
 /// leading "Transcript:" label that chat models sometimes add.
 pub fn clean_output(text: &str) -> String {
@@ -151,14 +184,27 @@ impl AsrEngine for OpenRouterEngine {
             .fetch_add(clip.len(), Ordering::Relaxed);
         let wav = wav_bytes_16k(clip);
         if self.is_transcription() {
-            let body = transcription_body(&self.model, opts, &wav);
-            Ok(self
-                .client
-                .call("audio/transcriptions", "/text", &body, cancel)?
-                .trim()
-                .to_owned())
+            let text = if self.client.is_openrouter() {
+                let body = transcription_body(&self.model, opts, &wav);
+                self.client
+                    .call("audio/transcriptions", "/text", &body, cancel)?
+            } else {
+                let (content_type, body) = multipart_transcription(&self.model, opts.lang, &wav);
+                self.client
+                    .call_with("audio/transcriptions", "/text", cancel, |request| {
+                        request
+                            .header("Content-Type", &content_type)
+                            .body(body.clone())
+                    })?
+            };
+            Ok(text.trim().to_owned())
         } else {
-            let body = request_body(&self.model, &instruction(opts), &wav);
+            let mut body = request_body(&self.model, &instruction(opts), &wav);
+            if !self.client.is_openrouter()
+                && let Some(fields) = body.as_object_mut()
+            {
+                fields.remove("reasoning");
+            }
             Ok(clean_output(&self.client.call(
                 "chat/completions",
                 "/choices/0/message/content",
@@ -169,7 +215,7 @@ impl AsrEngine for OpenRouterEngine {
     }
 
     fn name(&self) -> String {
-        format!("openrouter:{}", self.model)
+        self.client.model_name(&self.model)
     }
 }
 
@@ -203,6 +249,27 @@ mod tests {
     }
 
     #[test]
+    fn provider_errors_do_not_echo_the_bearer_key() {
+        let server = MockServer::start();
+        let rejected = server.mock(|when, then| {
+            when.method(POST).header("authorization", "Bearer test-key");
+            then.status(401).json_body(serde_json::json!({
+                "error": {"message": "Rejected bearer credential test-key"}
+            }));
+        });
+        let error = engine(&server)
+            .transcribe(
+                &[0.0; 1600],
+                &AsrOptions::default(),
+                &CancelToken::default(),
+            )
+            .unwrap_err();
+        rejected.assert();
+        assert!(error.to_string().contains("401"));
+        assert!(!error.to_string().contains("test-key"));
+    }
+
+    #[test]
     fn whisper_models_use_the_transcription_endpoint() {
         let server = MockServer::start();
         let m = server.mock(|when, then| {
@@ -230,6 +297,38 @@ mod tests {
         assert_eq!(engine.usage().prompt_tokens, 12);
         assert_eq!(engine.usage().completion_tokens, 3);
         m.assert();
+    }
+
+    #[test]
+    fn self_hosted_whisper_uses_multipart_without_a_key_when_none_is_set() {
+        let server = MockServer::start();
+        let request = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/audio/transcriptions")
+                .header_missing("authorization")
+                .header_includes("content-type", "multipart/form-data; boundary=")
+                .body_includes("name=\"model\"\r\n\r\nopenai/whisper-large-v3")
+                .body_includes(
+                    "name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF",
+                );
+            then.status(200).json_body(json!({"text": "Hello"}));
+        });
+        let base = ApiBaseUrl::parse(&format!("{}/v1/", server.base_url())).unwrap();
+        let engine = OpenRouterEngine::for_endpoint(FINAL_MODEL, &base, " ").unwrap();
+        assert_eq!(
+            engine
+                .transcribe(
+                    &[0.0; 1600],
+                    &AsrOptions::default(),
+                    &CancelToken::default()
+                )
+                .unwrap(),
+            "Hello"
+        );
+        assert_eq!(engine.name(), format!("self-hosted:{FINAL_MODEL}"));
+        assert!(OpenRouterEngine::for_endpoint("unlisted-model", &base, "").is_err());
+        assert!(OpenRouterEngine::for_endpoint(FINAL_MODEL, &ApiBaseUrl::default(), "").is_err());
+        request.assert();
     }
 
     #[test]

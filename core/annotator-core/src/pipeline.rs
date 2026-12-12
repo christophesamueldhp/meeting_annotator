@@ -126,8 +126,19 @@ pub fn run(
         None => {
             let duration = audio::seconds(main.len());
             warn_if_too_long(duration, on_event);
+            let clips = diarized_clips(&main, engines, opts, cancel, on_event)?;
+            let progress = ClipProgress::new(clips.len(), on_event);
             (
-                diarized_segments(&main, engines, opts, cancel, &tally, on_event)?,
+                transcribe(
+                    &main,
+                    &clips,
+                    system_label,
+                    engines.asr,
+                    opts,
+                    cancel,
+                    &tally,
+                    &progress,
+                )?,
                 duration,
             )
         }
@@ -156,9 +167,29 @@ pub fn run(
                 engines.vad.regions(cleaned.as_deref().unwrap_or(&mic))?
             };
             cancel.check()?;
-            let from_system = diarized_segments(&system, engines, opts, cancel, &tally, on_event)?;
-            let from_mic =
-                owner_segments(&owner_speech, &mic, engines, opts, cancel, &tally, on_event)?;
+            let system_clips = diarized_clips(&system, engines, opts, cancel, on_event)?;
+            let mic_clips = owner_clips(&owner_speech, &mic, opts);
+            let progress = ClipProgress::new(system_clips.len() + mic_clips.len(), on_event);
+            let from_system = transcribe(
+                &system,
+                &system_clips,
+                system_label,
+                engines.asr,
+                opts,
+                cancel,
+                &tally,
+                &progress,
+            )?;
+            let from_mic = transcribe(
+                &mic,
+                &mic_clips,
+                |_| OWNER_LABEL.to_owned(),
+                engines.asr,
+                opts,
+                cancel,
+                &tally,
+                &progress,
+            )?;
             (
                 dual::merge(dual::remove_echo(from_mic, &from_system), from_system),
                 audio::seconds(len),
@@ -188,14 +219,13 @@ pub fn run(
     })
 }
 
-fn diarized_segments(
+fn diarized_clips(
     pcm: &[f32],
     engines: &Engines,
     opts: &Options,
     cancel: &CancelToken,
-    tally: &Tally,
     on_event: OnEvent,
-) -> Result<Vec<Segment>> {
+) -> Result<Vec<Clip>> {
     on_event(Event::Stage("vad"));
     let speech = engines.vad.regions(pcm)?;
     cancel.check()?;
@@ -212,28 +242,19 @@ fn diarized_segments(
             .collect();
     }
     cancel.check()?;
-    let clips = build_clips(&turns, &speech, audio::seconds(pcm.len()), &opts.clips);
-    transcribe(
-        pcm,
-        &clips,
-        |c| format!("spk{}", c.speaker),
-        engines.asr,
-        opts,
-        cancel,
-        tally,
-        on_event,
-    )
+    Ok(build_clips(
+        &turns,
+        &speech,
+        audio::seconds(pcm.len()),
+        &opts.clips,
+    ))
 }
 
-fn owner_segments(
-    speech: &[Speech],
-    asr_pcm: &[f32],
-    engines: &Engines,
-    opts: &Options,
-    cancel: &CancelToken,
-    tally: &Tally,
-    on_event: OnEvent,
-) -> Result<Vec<Segment>> {
+fn system_label(clip: &Clip) -> String {
+    format!("spk{}", clip.speaker)
+}
+
+fn owner_clips(speech: &[Speech], pcm: &[f32], opts: &Options) -> Vec<Clip> {
     let turns: Vec<Turn> = speech
         .iter()
         .map(|s| Turn {
@@ -242,17 +263,24 @@ fn owner_segments(
             end: s.end,
         })
         .collect();
-    let clips = build_clips(&turns, speech, audio::seconds(asr_pcm.len()), &opts.clips);
-    transcribe(
-        asr_pcm,
-        &clips,
-        |_| OWNER_LABEL.to_owned(),
-        engines.asr,
-        opts,
-        cancel,
-        tally,
-        on_event,
-    )
+    build_clips(&turns, speech, audio::seconds(pcm.len()), &opts.clips)
+}
+
+struct ClipProgress<'a> {
+    total: usize,
+    done: AtomicUsize,
+    emit: OnEvent<'a>,
+}
+
+impl<'a> ClipProgress<'a> {
+    fn new(total: usize, emit: OnEvent<'a>) -> Self {
+        emit(Event::Stage("transcribe"));
+        Self {
+            total,
+            done: AtomicUsize::new(0),
+            emit,
+        }
+    }
 }
 
 const GIVE_UP_AFTER: usize = 3;
@@ -293,13 +321,11 @@ fn transcribe(
     opts: &Options,
     cancel: &CancelToken,
     tally: &Tally,
-    on_event: OnEvent,
+    progress: &ClipProgress<'_>,
 ) -> Result<Vec<Segment>> {
-    on_event(Event::Stage("transcribe"));
     let run_clip =
         |clip: &Clip| asr.transcribe(audio::slice(pcm, clip.start, clip.end), &opts.asr, cancel);
     let next = AtomicUsize::new(0);
-    let done = AtomicUsize::new(0);
     let texts: Mutex<Vec<Option<String>>> = Mutex::new(vec![None; clips.len()]);
     let stop: Mutex<Option<Error>> = Mutex::new(None);
     let workers = opts.concurrency.clamp(1, clips.len().max(1));
@@ -334,10 +360,10 @@ fn transcribe(
                     };
                     let mut slots = texts.lock().unwrap();
                     slots[i] = text;
-                    let finished = done.fetch_add(1, Ordering::SeqCst) + 1;
-                    on_event(Event::Clips {
+                    let finished = progress.done.fetch_add(1, Ordering::SeqCst) + 1;
+                    (progress.emit)(Event::Clips {
                         done: finished,
-                        total: clips.len(),
+                        total: progress.total,
                     });
                 }
             });
@@ -550,6 +576,40 @@ mod tests {
         let labels: Vec<&str> = t.segments.iter().map(|s| s.speaker.as_str()).collect();
         assert_eq!(labels, vec!["Saya", "spk0", "Saya"]);
         assert_eq!(t.audio.inputs.len(), 2);
+    }
+
+    #[test]
+    fn dual_track_reports_one_strictly_increasing_clip_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = Inputs {
+            main: wav(dir.path(), "mic.wav", 0.1, 10),
+            system: Some(wav(dir.path(), "sys.wav", 0.3, 10)),
+        };
+        let engines = Engines {
+            asr: &FakeAsr(by_amplitude),
+            vad: &FakeVad(vec![sp(1.0, 3.0), sp(5.0, 8.0)]),
+            diarizer: &FakeDiarizer(vec![turn(0, 1.0, 3.0), turn(1, 5.0, 8.0)]),
+        };
+        let events = Mutex::new(Vec::new());
+        run(
+            &inputs,
+            &engines,
+            &Options {
+                concurrency: 2,
+                echo: EchoCancel::Off,
+                ..Options::default()
+            },
+            &CancelToken::default(),
+            &|event| {
+                if matches!(event, Event::Clips { .. } | Event::Stage("transcribe")) {
+                    events.lock().unwrap().push(event);
+                }
+            },
+        )
+        .unwrap();
+        let mut expected = vec![Event::Stage("transcribe")];
+        expected.extend((1..=4).map(|done| Event::Clips { done, total: 4 }));
+        assert_eq!(events.into_inner().unwrap(), expected);
     }
 
     #[test]

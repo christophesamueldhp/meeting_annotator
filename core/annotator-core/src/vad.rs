@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use sherpa_onnx::{SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 
@@ -102,6 +103,7 @@ impl StreamingVad for SileroStream {
 /// Offline speech detection for a whole recording.
 pub struct SileroVad {
     model: PathBuf,
+    stream: Mutex<Option<SileroStream>>,
 }
 
 impl SileroVad {
@@ -111,13 +113,23 @@ impl SileroVad {
         }
         Ok(Self {
             model: model.to_path_buf(),
+            stream: Mutex::new(None),
         })
     }
 }
 
 impl VoiceDetector for SileroVad {
     fn regions(&self, pcm: &[f32]) -> Result<Vec<Speech>> {
-        let mut stream = SileroStream::new(&self.model, 0.25, 30.0)?;
+        let mut cached = self
+            .stream
+            .lock()
+            .map_err(|_| Error::Vad("detector lock poisoned".into()))?;
+        let stream = match cached.as_mut() {
+            Some(stream) => stream,
+            None => cached.insert(SileroStream::new(&self.model, 0.25, 30.0)?),
+        };
+        stream.vad.reset();
+        stream.pending.clear();
         let mut regions = Vec::new();
         let mut keep = |utterances: Vec<Utterance>| {
             regions.extend(utterances.into_iter().map(|(start, s)| Speech {

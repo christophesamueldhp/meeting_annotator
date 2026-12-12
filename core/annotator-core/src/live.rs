@@ -20,23 +20,40 @@ pub struct LiveSession<'a> {
     asr: &'a dyn AsrEngine,
     vad: Box<dyn StreamingVad + 'a>,
     opts: AsrOptions,
+    cancel: CancelToken,
 }
 
 impl<'a> LiveSession<'a> {
     pub fn new(asr: &'a dyn AsrEngine, vad: Box<dyn StreamingVad + 'a>, opts: AsrOptions) -> Self {
-        Self { asr, vad, opts }
+        Self {
+            asr,
+            vad,
+            opts,
+            cancel: CancelToken::default(),
+        }
+    }
+
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     /// Feed 16 kHz mono audio of any chunk size; returns one result per utterance that ended.
     /// Each utterance is transcribed independently, so one ASR error doesn't drop the others
     /// in the same batch, and the session stays usable afterwards.
     pub fn push(&mut self, pcm: &[f32]) -> Vec<Result<LiveEvent>> {
+        if self.cancel.is_cancelled() {
+            return Vec::new();
+        }
         let utterances = self.vad.push(pcm);
         self.transcribe(utterances)
     }
 
     /// Flush the last utterance.
     pub fn finish(mut self) -> Vec<Result<LiveEvent>> {
+        if self.cancel.is_cancelled() {
+            return Vec::new();
+        }
         let utterances = self.vad.flush();
         self.transcribe(utterances)
     }
@@ -44,10 +61,14 @@ impl<'a> LiveSession<'a> {
     fn transcribe(&self, utterances: Vec<Utterance>) -> Vec<Result<LiveEvent>> {
         let mut events = Vec::new();
         for (start, samples) in utterances {
-            match self
-                .asr
-                .transcribe(&samples, &self.opts, &CancelToken::default())
-            {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            let result = self.asr.transcribe(&samples, &self.opts, &self.cancel);
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            match result {
                 Ok(text) => {
                     let text = text.trim().to_owned();
                     if !is_hallucination(&text) {
@@ -216,5 +237,42 @@ mod tests {
                 text: "kata".into()
             }]
         );
+    }
+
+    #[test]
+    fn cancelling_in_asr_skips_remaining_utterances_and_the_tail() {
+        struct Cancels(AtomicUsize);
+        impl AsrEngine for Cancels {
+            fn transcribe(
+                &self,
+                _clip: &[f32],
+                _opts: &AsrOptions,
+                cancel: &CancelToken,
+            ) -> Result<String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                cancel.cancel();
+                Ok("late text".into())
+            }
+
+            fn name(&self) -> String {
+                "cancels".into()
+            }
+        }
+        let asr = Cancels(AtomicUsize::new(0));
+        let cancel = CancelToken::default();
+        let mut session = LiveSession::new(
+            &asr,
+            Box::new(EverySecond {
+                buf: Vec::new(),
+                t: 0.0,
+            }),
+            AsrOptions::default(),
+        )
+        .with_cancel(cancel.clone());
+        assert!(session.push(&vec![0.0; 40_000]).is_empty());
+        assert!(cancel.is_cancelled());
+        assert!(session.push(&vec![0.0; 16_000]).is_empty());
+        assert!(session.finish().is_empty());
+        assert_eq!(asr.0.load(Ordering::SeqCst), 1);
     }
 }

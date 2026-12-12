@@ -3,18 +3,93 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
+use reqwest::Url;
+use reqwest::blocking::RequestBuilder;
 use serde_json::Value;
 
 use crate::pipeline::{CANCEL_POLL, CancelToken};
 use crate::{Error, Result};
 
 pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
+pub const API_BASE_URL_ENV: &str = "ANNOTATOR_API_BASE_URL";
 pub const MAX_ATTEMPTS: u32 = 4;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiBaseUrl(Url);
+
+impl Default for ApiBaseUrl {
+    fn default() -> Self {
+        Self(Url::parse(DEFAULT_BASE_URL).expect("valid default API base URL"))
+    }
+}
+
+impl ApiBaseUrl {
+    pub fn parse(value: &str) -> Result<Self> {
+        let value = value.trim();
+        let invalid = || {
+            Error::OpenRouter(
+                "API base URL must be an HTTP or HTTPS URL without credentials, a query, or a fragment".into(),
+            )
+        };
+        let mut url = Url::parse(value).map_err(|_| invalid())?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !value
+                .split_once("://")
+                .is_some_and(|(_, rest)| !rest.is_empty() && !rest.starts_with(['/', '\\']))
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        let path = url.path().trim_end_matches('/').to_owned();
+        url.set_path(&path);
+        let base = Self(url);
+        if base
+            .0
+            .host_str()
+            .is_some_and(|host| host.trim_end_matches('.') == "openrouter.ai")
+            && !base.is_openrouter()
+        {
+            return Err(Error::OpenRouter(format!(
+                "use {DEFAULT_BASE_URL} for OpenRouter"
+            )));
+        }
+        Ok(base)
+    }
+
+    pub fn is_openrouter(&self) -> bool {
+        self.as_str() == DEFAULT_BASE_URL
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str().trim_end_matches('/')
+    }
+
+    pub fn host(&self) -> String {
+        let host = self.0.host_str().expect("validated API host");
+        match self.0.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.into(),
+        }
+    }
+
+    pub fn key_env(&self) -> &'static str {
+        if self.is_openrouter() {
+            "OPENROUTER_API_KEY"
+        } else {
+            "ANNOTATOR_API_KEY"
+        }
+    }
+}
 
 pub(crate) struct Client {
     http: reqwest::blocking::Client,
     base_url: String,
+    is_openrouter: bool,
     api_key: String,
     backoff: Duration,
     retry_timeouts: bool,
@@ -29,15 +104,17 @@ type Reply = (
 );
 
 impl Client {
-    pub(crate) fn new(api_key: &str, timeout: Duration) -> Result<Self> {
-        if api_key.trim().is_empty() {
+    pub(crate) fn new(base_url: &ApiBaseUrl, api_key: &str, timeout: Duration) -> Result<Self> {
+        let is_openrouter = base_url.is_openrouter();
+        if is_openrouter && api_key.trim().is_empty() {
             return Err(Error::OpenRouter(
                 "OPENROUTER_API_KEY is not set (see .env.example)".into(),
             ));
         }
         Ok(Self {
-            http: http_client(timeout)?,
-            base_url: DEFAULT_BASE_URL.into(),
+            http: http_client(timeout, is_openrouter)?,
+            base_url: base_url.as_str().into(),
+            is_openrouter,
             api_key: api_key.trim().into(),
             backoff: Duration::from_secs(2),
             retry_timeouts: true,
@@ -48,7 +125,7 @@ impl Client {
 
     #[cfg(test)]
     pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.http = http_client(timeout).unwrap();
+        self.http = http_client(timeout, self.is_openrouter).unwrap();
         self
     }
 
@@ -57,6 +134,7 @@ impl Client {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_base_url(mut self, url: &str) -> Self {
         self.base_url = url.trim_end_matches('/').into();
         self
@@ -74,6 +152,19 @@ impl Client {
         )
     }
 
+    pub(crate) fn is_openrouter(&self) -> bool {
+        self.is_openrouter
+    }
+
+    pub(crate) fn model_name(&self, model: &str) -> String {
+        let provider = if self.is_openrouter {
+            "openrouter"
+        } else {
+            "self-hosted"
+        };
+        format!("{provider}:{model}")
+    }
+
     pub(crate) fn call(
         &self,
         path: &str,
@@ -81,13 +172,34 @@ impl Client {
         body: &Value,
         cancel: &CancelToken,
     ) -> Result<String> {
+        self.call_with(path, text_at, cancel, |request| request.json(body))
+    }
+
+    pub(crate) fn call_with(
+        &self,
+        path: &str,
+        text_at: &str,
+        cancel: &CancelToken,
+        body: impl Fn(RequestBuilder) -> RequestBuilder,
+    ) -> Result<String> {
         let mut last = String::new();
         let mut wait = None;
         for attempt in 0..MAX_ATTEMPTS {
             if attempt > 0 {
                 cancel.sleep(wait.take().unwrap_or(self.backoff * 2u32.pow(attempt - 1)))?;
             }
-            match self.attempt(path, text_at, body, cancel)? {
+            let request = self.http.post(format!("{}/{path}", self.base_url));
+            let request = if self.api_key.is_empty() {
+                request
+            } else {
+                request.bearer_auth(&self.api_key)
+            };
+            let request = if self.is_openrouter {
+                request.header("X-Title", "meeting-annotator")
+            } else {
+                request
+            };
+            match self.attempt(body(request), text_at, cancel)? {
                 Attempt::Done {
                     text,
                     prompt_tokens,
@@ -115,17 +227,10 @@ impl Client {
 
     fn attempt(
         &self,
-        path: &str,
+        request: RequestBuilder,
         text_at: &str,
-        body: &Value,
         cancel: &CancelToken,
     ) -> Result<Attempt> {
-        let request = self
-            .http
-            .post(format!("{}/{path}", self.base_url))
-            .bearer_auth(&self.api_key)
-            .header("X-Title", "meeting-annotator")
-            .json(body);
         let (status, retry_after, read) = match send(request, cancel)? {
             Ok(reply) => reply,
             Err(e) => return self.transport_error(e),
@@ -147,10 +252,9 @@ impl Client {
             };
             // OpenRouter can return HTTP 200 with only an `error` object when a provider fails
             // after it already sent response headers.
-            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-                let message = err["message"].as_str().unwrap_or("unknown error");
+            if v.get("error").is_some_and(|error| !error.is_null()) {
                 return Ok(Attempt::Retry {
-                    message: format!("200 with error body: {message}"),
+                    message: "HTTP 200 included an API error".into(),
                     retry_after,
                 });
             }
@@ -171,16 +275,9 @@ impl Client {
                     prompt_tokens,
                     completion_tokens,
                 })
-                .ok_or_else(|| {
-                    let body: String = v.to_string().chars().take(200).collect();
-                    Error::OpenRouter(format!("response without text: {body}"))
-                });
+                .ok_or_else(|| Error::OpenRouter("response without text".into()));
         }
-        let v = parsed.unwrap_or(Value::Null);
-        let message = format!(
-            "HTTP {status}: {}",
-            v["error"]["message"].as_str().unwrap_or("")
-        );
+        let message = format!("HTTP {status}");
         if status.as_u16() == 429 || status.as_u16() == 408 || status.is_server_error() {
             Ok(Attempt::Retry {
                 message,
@@ -207,9 +304,14 @@ impl Client {
     }
 }
 
-fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
-        .timeout(timeout)
+fn http_client(timeout: Duration, is_openrouter: bool) -> Result<reqwest::blocking::Client> {
+    let builder = reqwest::blocking::Client::builder().timeout(timeout);
+    let builder = if is_openrouter {
+        builder
+    } else {
+        builder.redirect(reqwest::redirect::Policy::none())
+    };
+    builder
         .build()
         .map_err(|e| Error::OpenRouter(e.to_string()))
 }
@@ -218,8 +320,13 @@ fn send(
     request: reqwest::blocking::RequestBuilder,
     cancel: &CancelToken,
 ) -> Result<reqwest::Result<Reply>> {
+    cancel.check()?;
     let (tx, rx) = mpsc::channel();
+    let worker_cancel = cancel.clone();
     thread::spawn(move || {
+        if worker_cancel.is_cancelled() {
+            return;
+        }
         let reply = request.send().map(|response| {
             let status = response.status();
             let retry_after = retry_after_header(&response, status);
@@ -228,9 +335,11 @@ fn send(
         let _ = tx.send(reply);
     });
     loop {
-        match rx.recv_timeout(CANCEL_POLL) {
+        let result = rx.recv_timeout(CANCEL_POLL);
+        cancel.check()?;
+        match result {
             Ok(reply) => return Ok(reply),
-            Err(RecvTimeoutError::Timeout) => cancel.check()?,
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(Error::OpenRouter(
                     "the request ended without a reply".into(),
@@ -267,4 +376,36 @@ enum Attempt {
         message: String,
         retry_after: Option<Duration>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_api_base_urls_and_displays_only_the_host_and_port() {
+        let custom = ApiBaseUrl::parse("  http://[::1]:8080/private/v1/  ").unwrap();
+        assert_eq!(custom.as_str(), "http://[::1]:8080/private/v1");
+        assert_eq!(custom.host(), "[::1]:8080");
+        assert!(!custom.is_openrouter());
+        assert!(
+            ApiBaseUrl::parse("https://OpenRouter.ai:443/api/v1///")
+                .unwrap()
+                .is_openrouter()
+        );
+        for invalid in [
+            "",
+            "internal/v1",
+            "https:///v1",
+            "file:///v1",
+            "https://user:secret@internal/v1",
+            "https://internal/v1?key=secret",
+            "https://internal/v1#secret",
+            "http://openrouter.ai/api/v1",
+            "https://openrouter.ai./api/v1",
+        ] {
+            let error = ApiBaseUrl::parse(invalid).unwrap_err();
+            assert!(!error.to_string().contains("secret"), "{error}");
+        }
+    }
 }
