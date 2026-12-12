@@ -1,7 +1,9 @@
 # The Rust-TypeScript contract is mirrored by hand
 
-Command names, event names and the types sent to the frontend are written once in Rust and once in `app/src/api.ts`, with no generator (ts-rs, specta) and no test comparing the two. We decided this on 2026-11-18. The contract is small (about 25 commands, 10 events, 8 types), a mismatch shows on first use, and a generator adds a dependency to every build.
+Command names, event names, and payload types are declared in Rust and in [`app/src/api.ts`](../../app/src/api.ts). We chose to maintain both declarations by hand on 2026-11-18 to keep code generation out of the build.
 
-What must not be duplicated is a rule. When both sides would compute the same answer from raw fields, the backend computes it and sends the answer. Examples are whether the meeting is online, whether it can be transcribed again, and when its audio will be deleted.
+[`app/src-tauri/tests/contract.rs`](../../app/src-tauri/tests/contract.rs) compares the registered command and declared event names with the TypeScript calls. It also compares JSON keys and tagged variants from representative Rust payloads with their TypeScript declarations. The checks run in `cargo test --workspace`.
+
+The backend computes shared rules and sends the answers. It decides whether a meeting is online, whether it can be transcribed again, and when its audio will be deleted.
 
 Reopen this if the contract grows well past its current size or a mismatch reaches a user.

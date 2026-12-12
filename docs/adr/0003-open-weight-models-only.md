@@ -1,5 +1,11 @@
 # Only open-weight models, enforced by allowlists
 
-Every model the app calls, for ASR or for notes, must be open-weight, so any workload can move from OpenRouter to self-hosted serving later. The allowlists in code reject any other model ID, and a model is added only by a code change. They are `TRANSCRIPTION_MODELS` and `ALLOWED_MODELS` for ASR and `NOTES_MODELS` for notes. We decided this on 2026-09-26, when OpenRouter was approved as the one Model-as-a-Service option next to fully local processing.
+The app uses open-weight models for transcription and notes so the same models can be served on a self-hosted endpoint. On 2026-09-26 we chose OpenRouter as the hosted provider alongside local transcription.
 
-Sending audio or transcripts to OpenRouter moves personal data off the device, which UU PDP treats as a cross-border transfer. It needs a configured API key and must be disclosed in the consent notice.
+Both OpenRouter and self-hosted requests use the same model allowlists. `TRANSCRIPTION_MODELS` and `ALLOWED_MODELS` govern transcription. `NOTES_MODELS` governs notes. Adding a model ID requires a code change.
+
+The recording consent notice describes the off-device processing, names the provider or self-hosted server, and includes the cross-border transfer disclosure for OpenRouter. OpenRouter requires an API key. Self-hosted servers can use an optional bearer token.
+
+The desktop app keeps API keys in the operating system credential store. It has separate entries for OpenRouter and for self-hosted processing. Stored keys take precedence over `OPENROUTER_API_KEY` and `ANNOTATOR_API_KEY` for their respective providers. Settings persists the base URL and reports the source of the active key.
+
+Saving the endpoint or changing its stored key refreshes the active configuration. Running requests keep the configuration they started with. The next final pass reloads cached engines when the effective configuration has changed.

@@ -20,16 +20,16 @@ A meeting recorded with two tracks: the microphone for the owner and the system 
 _Avoid_: Dual-track meeting, remote meeting
 
 **In-person meeting**:
-A meeting recorded with one track, the microphone, in a room where everyone speaks into the same laptop.
+A meeting recorded with one track, using a microphone shared by the people in the room.
 _Avoid_: Single-track meeting, offline meeting
 
 **Owner**:
-The person whose laptop records the meeting. In an online meeting the microphone track is theirs and is labelled "Saya".
+The person whose computer records the meeting. In an online meeting the microphone track is theirs and is labelled "Saya".
 _Avoid_: Me, user, local speaker
 
 **Assignee**:
 The person an action item in the notes is for, named only when the transcript names them.
-_Avoid_: Owner (that is the person whose laptop records)
+_Avoid_: Owner (that is the person whose computer records)
 
 **Speaker**:
 One voice in a meeting's transcript, labelled by the final pass and renamed by hand per meeting.

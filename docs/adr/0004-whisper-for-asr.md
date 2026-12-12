@@ -1,7 +1,9 @@
-# ASR is Whisper, through OpenRouter until a self-hosted server exists
+# Whisper for speech recognition
 
-The final pass uses Whisper large-v3 and the live draft Whisper large-v3-turbo. In the app both go through OpenRouter's transcription endpoint whenever `OPENROUTER_API_KEY` is set, and local whisper.cpp is the fallback and the CLI default. The language is forced to `id`.
+The desktop app uses Whisper large-v3 for the API final pass and large-v3-turbo for the API live draft. It uses a configured OpenAI-compatible server first. With the default endpoint, an `OPENROUTER_API_KEY` selects OpenRouter. Without that key at the default endpoint, the app uses local whisper.cpp. The CLI defaults to local Whisper unless an API base URL or `--engine openrouter` selects a server.
 
-We chose Whisper on the numbers in `eval/results/REPORT.md`. On Indonesian it had a CER of 2.0 %, against 6.5 to 7.1 % for the Qwen3-ASR sherpa-onnx exports, and the community 1.7B export leaked prompt markers and mis-detected Malay. It also beat the open-weight audio chat models on OpenRouter, where MiMo-v2.5 scored a fleurs-id WER of 7.2 % and Voxtral-small 31 %. Parakeet, Canary, SenseVoice, Moonshine and Kyutai do not support Indonesian. Auto language detection flips to Malay, and on the scripted echo recording it never lowered the code-switched WER, so `id` stays forced.
+The local final pass uses large-v3 on Apple Silicon and large-v3-turbo elsewhere. If the local live draft is enabled, it tries the verified live model, then the verified final pass model. The default language is Indonesian (`id`). Desktop Settings and CLI `--lang` also support English and automatic detection.
 
-OpenRouter is for the developer phase. Which ASR path ships to employees is still open. Reopen this when the self-hosted server exists or a new open-weight model beats Whisper on Indonesian in `eval/`.
+In the [model evaluation](../../eval/results/REPORT.md), Whisper had an Indonesian CER of 2.0% and the Qwen3-ASR sherpa-onnx exports had 6.5% to 7.1%. The community 1.7B export leaked prompt markers and sometimes chose Malay. Whisper also beat the open-weight audio chat models on OpenRouter. MiMo-v2.5 scored a FLEURS Indonesian WER of 7.2% and Voxtral-small scored 31%. Parakeet, Canary, SenseVoice, Moonshine, and Kyutai did not support Indonesian in the evaluation. Automatic detection sometimes chose Malay and did not lower code-switched WER on the scripted echo recording. Indonesian remains the default.
+
+Which transcription endpoint ships to employees is still open. Reopen the model decision if another open-weight model beats Whisper on Indonesian in `eval/`.
