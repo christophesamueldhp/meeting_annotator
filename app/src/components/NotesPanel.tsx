@@ -10,8 +10,15 @@ import { Icon } from "./Icon";
 import { InlineInput } from "./InlineInput";
 
 interface Props {
+  panelId: string;
   id: string;
   stored: StoredNotes | null;
+  draft: Notes | null;
+  saving: boolean;
+  initialLang: NotesLang;
+  completedActions: string[];
+  onActionToggle: (key: string) => void;
+  onSave: (edit: NotesEdit) => void;
   speakers: Speaker[];
   busy: boolean;
   onGenerating: (generating: boolean) => void;
@@ -20,21 +27,12 @@ interface Props {
   onChange: (stored: StoredNotes) => void;
 }
 
-export function NotesPanel({ id, stored, speakers, busy, onGenerating, onError, onNotice, onChange }: Props) {
-  const [lang, setLang] = useState<NotesLang>(stored?.notes.lang ?? "id");
+export function NotesPanel({ panelId, id, stored, draft, saving, initialLang, completedActions, onActionToggle, onSave, speakers, busy, onGenerating, onError, onNotice, onChange }: Props) {
+  const [selectedLang, setLang] = useState<NotesLang | null>(null);
+  const lang = selectedLang ?? draft?.lang ?? initialLang;
   const [confirming, setConfirming] = useState(false);
   const [cancelling, setCancelling] = useState(false);
-  const [draft, setDraft] = useState<Notes | null>(stored?.notes ?? null);
-  const currentDraft = useRef(draft);
-  const saving = useRef(0);
   const generation = useRef<{ cancelled: boolean; sent: boolean } | null>(null);
-
-  useEffect(() => {
-    if (saving.current > 0) return;
-    const notes = stored?.notes ?? null;
-    currentDraft.current = notes;
-    setDraft(notes);
-  }, [stored]);
 
   useEffect(() => {
     if (!busy) setCancelling(false);
@@ -78,30 +76,12 @@ export function NotesPanel({ id, stored, speakers, busy, onGenerating, onError, 
     }
   }
 
-  const regenerate = () => (stored?.edited || saving.current > 0 ? setConfirming(true) : generate());
-
-  const save = (edit: NotesEdit) => {
-    if (!currentDraft.current) return;
-    const notes = edit(currentDraft.current);
-    if (notes === currentDraft.current) return;
-    currentDraft.current = notes;
-    setDraft(notes);
-    saving.current += 1;
-    void notesSaves.enqueue(id, async () => {
-      try {
-        onChange(await api.saveNotes(id, notes));
-      } catch (e) {
-        onError(e);
-      } finally {
-        saving.current -= 1;
-      }
-    });
-  };
+  const regenerate = () => (stored?.edited || saving ? setConfirming(true) : generate());
 
   async function copyNotes() {
-    if (!currentDraft.current) return;
+    if (!draft) return;
     try {
-      await copyMarkdown(notesToMarkdown(currentDraft.current));
+      await copyMarkdown(notesToMarkdown(draft));
       onNotice(S.notesCopied);
     } catch {
       onNotice(S.copyFailed);
@@ -109,9 +89,9 @@ export function NotesPanel({ id, stored, speakers, busy, onGenerating, onError, 
   }
 
   return (
-    <section className="notes" aria-label={S.notes}>
+    <section className="notes" id={panelId} aria-labelledby={`${panelId}-heading`}>
       <div className="section-head">
-        <h2 className="section-title">{S.notes}</h2>
+        <h2 className="section-title" id={`${panelId}-heading`}>{S.notes}</h2>
         <div className="section-tools">
           <select aria-label={S.notesLanguage} value={lang} disabled={busy} onChange={(e) => {
             const value = e.target.value;
@@ -120,20 +100,21 @@ export function NotesPanel({ id, stored, speakers, busy, onGenerating, onError, 
             <option value="id">{S.notesLangs.id}</option>
             <option value="en">{S.notesLangs.en}</option>
           </select>
-          {draft && !busy && <button className="btn btn-secondary compact" onClick={copyNotes}>{S.copyNotes}</button>}
-          {stored ? (
+          {draft && !busy && <button className="btn btn-secondary compact" onClick={copyNotes}><Icon name="copy" size={14} />{S.copyNotes}</button>}
+          {draft ? (
             <button
-              className="icon-btn small"
+              className="btn btn-secondary compact"
               aria-label={S.regenerateNotesLabel}
               title={S.regenerateNotesLabel}
               disabled={busy}
               onClick={regenerate}
             >
               <Icon name="regenerate" size={14} />
+              {S.regenerateNotes}
             </button>
           ) : (
             <button className="btn btn-primary" disabled={busy} onClick={generate}>
-              {busy ? S.generatingNotes : S.generateNotes}
+              {S.generateNotes}
             </button>
           )}
           {busy && (
@@ -143,17 +124,23 @@ export function NotesPanel({ id, stored, speakers, busy, onGenerating, onError, 
           )}
         </div>
       </div>
-      {!stored && !busy && <p className="notes-hint">{S.notesEmpty}</p>}
-      {stored && busy && <p className="notes-hint">{S.generatingNotes}</p>}
+      {!draft && !busy && <p className="notes-hint empty-notes">{S.notesEmpty}</p>}
+      {busy && (
+        <div className="note-loading" role="status">
+          <p>{S.generatingNotes}</p>
+          <div className="note-skeleton" aria-hidden="true"><span /><span /><span /><span /><span /></div>
+        </div>
+      )}
       {stored?.outdated && !busy && (
         <div className="notes-outdated" role="status">
-          <p className="notes-hint">{S.notesOutdated}</p>
+          <p className="notes-hint"><Icon name="alert" size={15} />{S.notesOutdated}</p>
           <button className="btn btn-secondary" onClick={regenerate}>
             {S.regenerateNotes}
           </button>
         </div>
       )}
-      {draft && !busy && <NotesBody notes={draft} names={speakers.map((s) => s.name)} onSave={save} />}
+      {draft && !busy && <NotesBody notes={draft} names={speakers.map((s) => s.name)} onSave={onSave}
+        completedActions={completedActions} onActionToggle={onActionToggle} />}
       {confirming && (
         <Confirm
           title={S.confirmRegenerateTitle}
@@ -178,24 +165,38 @@ function replaced<T>(list: T[], i: number, edit: (item: T) => T | null): T[] {
 
 const initial = (assignee: string | null) => (assignee?.trim()[0] ?? "").toUpperCase();
 
-function NotesBody({ notes, names, onSave }: { notes: Notes; names: string[]; onSave: (edit: NotesEdit) => void }) {
-  const h = S.notesHeadings[notes.lang];
+function NotesBody({ notes, names, onSave, completedActions, onActionToggle }: {
+  notes: Notes;
+  names: string[];
+  onSave: (edit: NotesEdit) => void;
+  completedActions: string[];
+  onActionToggle: (key: string) => void;
+}) {
+  const h = S.notesHeadings.en;
+  const [collapsed, setCollapsed] = useState<Set<number>>(() => new Set());
+  const occurrences = new Map<string, number>();
   return (
     <>
-      <p className="notes-lead">
-        <Editable text={notes.summary} placeholder={h.summary} onSave={(summary) => onSave((current) => ({ ...current, summary }))} />
-      </p>
+      <div className="notes-block notes-summary">
+        <h3>{h.summary}</h3>
+        <p className="notes-lead">
+          <Editable text={notes.summary} placeholder="Add a summary" onSave={(summary) => onSave((current) => ({ ...current, summary }))} />
+          <Icon name="edit" size={14} />
+        </p>
+      </div>
 
       <div className="notes-block">
         <div className="notes-block-head">
-          <h3>{h.decisions}</h3>
+          <h3>{h.decisions} <Count value={notes.decisions.length} /></h3>
           <AddNote label={S.addDecision} onAdd={(text) => onSave((current) => addNoteItem(current, { kind: "decision", text }))} />
         </div>
         {notes.decisions.length > 0 && (
-          <ul>
+          <ul className="decisions-list">
             {notes.decisions.map((d, i) => (
-              <li key={i}>
+              <li key={i} className="note-row">
+                <Icon name="check" size={14} />
                 <Editable text={d} onSave={(text) => onSave((current) => ({ ...current, decisions: replaced(current.decisions, i, () => text || null) }))} />
+                <DeleteNote label="Delete decision" onDelete={() => onSave((current) => ({ ...current, decisions: replaced(current.decisions, i, () => null) }))} />
               </li>
             ))}
           </ul>
@@ -204,7 +205,7 @@ function NotesBody({ notes, names, onSave }: { notes: Notes; names: string[]; on
 
       <div className="notes-block">
         <div className="notes-block-head">
-          <h3>{h.actions}</h3>
+          <h3>{h.actions} <Count value={notes.action_items.length} /></h3>
           <AddNote label={S.addAction} onAdd={(text) => onSave((current) => addNoteItem(current, { kind: "action", text }))} />
         </div>
         {notes.action_items.length > 0 && (
@@ -213,23 +214,32 @@ function NotesBody({ notes, names, onSave }: { notes: Notes; names: string[]; on
               const set = (edit: (item: typeof a) => typeof a | null) =>
                 onSave((current) => ({ ...current, action_items: replaced(current.action_items, i, edit) }));
               const who = assigneeIndex(a.assignee, names);
+              const occurrence = occurrences.get(a.task) ?? 0;
+              occurrences.set(a.task, occurrence + 1);
+              const key = JSON.stringify([a.task, occurrence]);
+              const checked = completedActions.includes(key);
               return (
-                <li key={i} className="action-item">
-                  <span
-                    className={who === null ? "avatar unknown" : "avatar"}
-                    style={who === null ? undefined : { background: speakerColor(who), color: speakerInk(who) }}
-                    aria-hidden="true"
-                  >
-                    {initial(a.assignee)}
-                  </span>
+                <li key={key} className="action-item note-row" data-completed={checked || undefined}>
+                  <input type="checkbox" checked={checked} aria-label={`Complete: ${a.task}`} onChange={() => onActionToggle(key)} />
                   <span className="action-body">
-                    <Editable text={a.task} onSave={(task) => set((item) => task ? { ...item, task } : null)} />
+                    <Editable className="action-task" text={a.task} onSave={(task) => set((item) => task ? { ...item, task } : null)} />
                     <span className="action-meta">
+                      <span
+                        className={who === null ? "avatar unknown" : "avatar"}
+                        style={who === null ? undefined : { background: speakerColor(who), color: speakerInk(who) }}
+                        aria-hidden="true"
+                      >
+                        {initial(a.assignee)}
+                      </span>
                       <Editable text={a.assignee ?? ""} placeholder={S.notesAssignee} onSave={(assignee) => set((item) => ({ ...item, assignee: assignee || null }))} />
-                      {", "}
+                      <span className="meta-divider" />
                       <Editable text={a.due ?? ""} placeholder={S.notesDue} onSave={(due) => set((item) => ({ ...item, due: due || null }))} />
                     </span>
                   </span>
+                  <DeleteNote label="Delete action item" onDelete={() => {
+                    if (checked) onActionToggle(key);
+                    set(() => null);
+                  }} />
                 </li>
               );
             })}
@@ -239,26 +249,42 @@ function NotesBody({ notes, names, onSave }: { notes: Notes; names: string[]; on
 
       <div className="notes-block">
         <div className="notes-block-head">
-          <h3>{h.topics}</h3>
+          <h3>{h.topics} <Count value={notes.topics.length} /></h3>
           <AddNote label={S.addTopic} onAdd={(text) => onSave((current) => addNoteItem(current, { kind: "topic", text }))} />
         </div>
         {notes.topics.map((t, i) => {
           const set = (edit: (topic: typeof t) => typeof t | null) =>
             onSave((current) => ({ ...current, topics: replaced(current.topics, i, edit) }));
+          const expanded = !collapsed.has(i);
           return (
             <div key={i} className="notes-topic">
-              <div className="notes-block-head">
+              <div className="topic-head note-row">
+                <button className="icon-btn small" aria-label={`${expanded ? "Collapse" : "Expand"} ${t.title}`} aria-expanded={expanded}
+                  onClick={() => setCollapsed((current) => {
+                    const next = new Set(current);
+                    if (next.has(i)) next.delete(i);
+                    else next.add(i);
+                    return next;
+                  })}><Icon name={expanded ? "down" : "right"} size={14} /></button>
                 <Editable className="topic-title" text={t.title} onSave={(title) => set((topic) => title ? { ...topic, title } : null)} />
-                <AddNote label={S.addTopicPoint} onAdd={(text) => onSave((current) => addNoteItem(current, { kind: "point", topicIndex: i, text }))} />
+                <Count value={t.points.length} />
+                <DeleteNote label="Delete topic" onDelete={() => {
+                  setCollapsed((current) => new Set([...current].filter((index) => index !== i).map((index) => index > i ? index - 1 : index)));
+                  set(() => null);
+                }} />
               </div>
-              {t.points.length > 0 && (
-                <ul>
-                  {t.points.map((p, j) => (
-                    <li key={j}>
-                      <Editable text={p} onSave={(point) => set((topic) => ({ ...topic, points: replaced(topic.points, j, () => point || null) }))} />
-                    </li>
-                  ))}
-                </ul>
+              {expanded && (
+                <div className="topic-content">
+                  <ul>
+                    {t.points.map((p, j) => (
+                      <li key={j} className="note-row">
+                        <Editable text={p} onSave={(point) => set((topic) => ({ ...topic, points: replaced(topic.points, j, () => point || null) }))} />
+                        <DeleteNote label="Delete topic point" onDelete={() => set((topic) => ({ ...topic, points: replaced(topic.points, j, () => null) }))} />
+                      </li>
+                    ))}
+                  </ul>
+                  <AddNote label={S.addTopicPoint} onAdd={(text) => onSave((current) => addNoteItem(current, { kind: "point", topicIndex: i, text }))} />
+                </div>
               )}
             </div>
           );
@@ -266,6 +292,14 @@ function NotesBody({ notes, names, onSave }: { notes: Notes; names: string[]; on
       </div>
     </>
   );
+}
+
+function Count({ value }: { value: number }) {
+  return <span className="note-count">{value}</span>;
+}
+
+function DeleteNote({ label, onDelete }: { label: string; onDelete: () => void }) {
+  return <button className="icon-btn small note-delete" aria-label={label} title={label} onClick={onDelete}><Icon name="close" size={13} /></button>;
 }
 
 function AddNote({ label, onAdd }: { label: string; onAdd: (text: string) => void }) {
@@ -291,6 +325,8 @@ function Editable({ text, placeholder, className, onSave }: { text: string; plac
       key={text}
       className={className ? `editable ${className}` : "editable"}
       contentEditable="plaintext-only"
+      role="textbox"
+      aria-label={placeholder ?? "Edit note"}
       suppressContentEditableWarning
       spellCheck={false}
       data-placeholder={placeholder}

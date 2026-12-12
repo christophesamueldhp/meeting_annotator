@@ -26,6 +26,7 @@ export interface Run {
 const PALETTE_SIZE = 8;
 const TICK_STEPS_S = [60, 300, 600, 1800, 3600];
 const MAX_TICK_GAPS = 5;
+export const MARK_SPACING_PX = 24;
 
 export const speakerColor = (index: number) => `var(--spk-${index % PALETTE_SIZE})`;
 export const speakerInk = (index: number) => `var(--on-spk-${index % PALETTE_SIZE})`;
@@ -60,6 +61,18 @@ export function ticks(duration: number): number[] {
   if (duration <= 0) return [];
   const step = TICK_STEPS_S.find((s) => Math.floor(duration / s) <= MAX_TICK_GAPS) ?? TICK_STEPS_S[TICK_STEPS_S.length - 1];
   return Array.from({ length: Math.floor(duration / step) + 1 }, (_, i) => i * step);
+}
+
+/** Pack sorted marker centers into rows with enough space for each button. */
+export function markerRows(positions: readonly number[]): { rows: number[]; count: number } {
+  const availableFrom: number[] = [];
+  const rows = positions.map((center) => {
+    const available = availableFrom.findIndex((position) => position <= center);
+    const row = available === -1 ? availableFrom.length : available;
+    availableFrom[row] = center + MARK_SPACING_PX;
+    return row;
+  });
+  return { rows, count: availableFrom.length };
 }
 
 export function currentIndex(segments: { start: number }[], t: number): number {

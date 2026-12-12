@@ -3,6 +3,7 @@ import type { Meta } from "../api";
 import { formatLongDate } from "../format";
 import { S } from "../strings";
 import { Confirm } from "./Confirm";
+import { Icon } from "./Icon";
 import { PaneHeader } from "./PaneHeader";
 import { SpeakersSelect } from "./SpeakersSelect";
 
@@ -24,7 +25,7 @@ export function StatusPane({ meta, transcriptError, onTranscribe, onDelete }: Pr
     <div className="pane-body">
       <PaneHeader meta={meta} />
       <div className="status">
-        <h2 className="section-title">{title}</h2>
+        <h2 className="section-title"><Icon name={isError ? "alert" : "lanes"} size={19} />{title}</h2>
         {body && <p className={isError ? "error-text" : "muted"}>{body}</p>}
         {meta.audio_deleted_at !== null && <p className="muted">{S.audioDeleted(formatLongDate(meta.audio_deleted_at))}</p>}
         <div className="actions-row">

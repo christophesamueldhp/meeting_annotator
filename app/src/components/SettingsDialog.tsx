@@ -69,102 +69,114 @@ export function SettingsDialog({
   return (
     <Confirm
       title={S.settings}
+      wide
       confirmLabel={S.save}
       confirmDisabled={busy}
       onConfirm={() => change(() => onSave(settingsForSave({ draft, glossary })))}
       onCancel={() => { if (!busy) onCancel(); }}
     >
-      <label className="stacked-label">
-        {S.retentionLabel}
-        <select value={draft.retention} onChange={(e) => {
-          const retention = RETENTIONS.find((r) => r === e.target.value);
-          if (retention) setDraft((current) => ({ ...current, retention }));
-        }}>
-          {RETENTIONS.map((r) => (
-            <option key={r} value={r}>
-              {S.retentions[r]}
-            </option>
-          ))}
-        </select>
-      </label>
-      <p className="hint">{S.retentionBody}</p>
-      <div className="settings-devices">
-        <DevicePicker
-          label={S.microphoneDevice}
-          devices={devices.inputs}
-          value={draft.mic_device}
-          loading={deviceStatus === "loading"}
-          onChange={(mic_device) => setDraft((current) => ({ ...current, mic_device }))}
-        />
-        <DevicePicker
-          label={S.systemAudioDevice}
-          devices={devices.outputs}
-          value={draft.system_device}
-          loading={deviceStatus === "loading"}
-          onChange={(system_device) => setDraft((current) => ({ ...current, system_device }))}
-        />
-        {deviceStatus === "failed" && <p className="hint" role="status">{S.audioDevicesUnavailable}</p>}
-      </div>
-      <label className="stacked-label">
-        {S.transcriptionLanguage}
-        <select value={draft.asr_lang} onChange={(e) => {
-          const asr_lang = LANGUAGES.find((lang) => lang === e.target.value);
-          if (asr_lang) setDraft((current) => ({ ...current, asr_lang }));
-        }}>
-          {LANGUAGES.map((lang) => <option key={lang} value={lang}>{S.transcriptionLanguages[lang]}</option>)}
-        </select>
-      </label>
-      <label className="stacked-label">
-        {S.glossary}
-        <textarea rows={3} value={glossary} placeholder={S.glossaryHint} onChange={(e) => setGlossary(e.target.value)} />
-      </label>
-      <label className="stacked-label">
-        {S.apiBaseUrl}
-        <input
-          type="url"
-          value={draft.api_base_url ?? ""}
-          onChange={(e) => {
-            setKey("");
-            setDraft((current) => ({ ...current, api_base_url: e.target.value }));
-          }}
-          aria-describedby="api-base-url-hint"
-        />
-      </label>
-      <p id="api-base-url-hint" className="hint">{S.apiBaseUrlHint}</p>
-      <label className="stacked-label">
-        {processing ? S.apiKey(target) : S.apiKeyLabel}
-        <input
-          type="password"
-          autoComplete="new-password"
-          value={key}
-          disabled={busy || !keys.canEdit}
-          onChange={(e) => setKey(e.target.value)}
-          aria-describedby="api-key-status"
-        />
-      </label>
-      <p id="api-key-status" className="hint" role="status">
-        {keys.needsSave ? S.apiKeySaveEndpoint : processing ? S.apiKeyStatus[processing.api_key_source] : processingError ?? S.waiting}
-      </p>
-      <div className="actions-row">
-        <button className="btn btn-secondary" disabled={busy || !keys.canEdit || key.trim() === ""} onClick={() => updateKey(key)}>
-          {S.saveApiKey}
-        </button>
-        <button className="btn btn-secondary" disabled={busy || !keys.canClear} onClick={() => updateKey(null)}>
-          {S.clearApiKey}
-        </button>
-      </div>
-      <label className="settings-toggle">
-        <input
-          type="checkbox"
-          checked={draft.local_live_draft}
-          onChange={(e) => setDraft((current) => ({ ...current, local_live_draft: e.target.checked }))}
-          aria-describedby="local-live-draft-hint"
-        />
-        {S.localLiveDraft}
-      </label>
-      <p id="local-live-draft-hint" className="hint">{S.localLiveDraftHint}</p>
-      {missingModels.length > 0 && <SetupScreen embedded missing={missingModels} onDone={onModelsDownloaded} />}
-      <button className="btn btn-secondary settings-logs" disabled={busy} onClick={() => change(onOpenLogs)}>{S.openLogs}</button>
+      <section className="settings-section">
+        <h3>Audio capture</h3>
+        <div className="settings-devices">
+          <DevicePicker
+            label={S.microphoneDevice}
+            devices={devices.inputs}
+            value={draft.mic_device}
+            loading={deviceStatus === "loading"}
+            onChange={(mic_device) => setDraft((current) => ({ ...current, mic_device }))}
+          />
+          <DevicePicker
+            label={S.systemAudioDevice}
+            devices={devices.outputs}
+            value={draft.system_device}
+            loading={deviceStatus === "loading"}
+            onChange={(system_device) => setDraft((current) => ({ ...current, system_device }))}
+          />
+          {deviceStatus === "failed" && <p className="hint" role="status">{S.audioDevicesUnavailable}</p>}
+        </div>
+        <label className="settings-toggle">
+          <input
+            type="checkbox"
+            checked={draft.local_live_draft}
+            onChange={(e) => setDraft((current) => ({ ...current, local_live_draft: e.target.checked }))}
+            aria-describedby="local-live-draft-hint"
+          />
+          {S.localLiveDraft}
+        </label>
+        <p id="local-live-draft-hint" className="hint">{S.localLiveDraftHint}</p>
+      </section>
+      <section className="settings-section">
+        <h3>Transcription &amp; glossary</h3>
+        <label className="stacked-label">
+          {S.transcriptionLanguage}
+          <select value={draft.asr_lang} onChange={(e) => {
+            const asr_lang = LANGUAGES.find((lang) => lang === e.target.value);
+            if (asr_lang) setDraft((current) => ({ ...current, asr_lang }));
+          }}>
+            {LANGUAGES.map((lang) => <option key={lang} value={lang}>{S.transcriptionLanguages[lang]}</option>)}
+          </select>
+        </label>
+        <label className="stacked-label">
+          {S.glossary}
+          <textarea rows={3} value={glossary} placeholder={S.glossaryHint} onChange={(e) => setGlossary(e.target.value)} />
+        </label>
+        {missingModels.length > 0 && <SetupScreen embedded missing={missingModels} onDone={onModelsDownloaded} />}
+      </section>
+      <section className="settings-section">
+        <div className="section-head">
+          <h3>Processing &amp; credentials</h3>
+          {processing && <span className="settings-provider">{processing.provider}</span>}
+        </div>
+        <label className="stacked-label">
+          {S.apiBaseUrl}
+          <input
+            type="url"
+            value={draft.api_base_url ?? ""}
+            onChange={(e) => {
+              setKey("");
+              setDraft((current) => ({ ...current, api_base_url: e.target.value }));
+            }}
+            aria-describedby="api-base-url-hint"
+          />
+        </label>
+        <p id="api-base-url-hint" className="hint">{S.apiBaseUrlHint}</p>
+        <label className="stacked-label">
+          {processing ? S.apiKey(target) : S.apiKeyLabel}
+          <input
+            type="password"
+            autoComplete="new-password"
+            value={key}
+            disabled={busy || !keys.canEdit}
+            onChange={(e) => setKey(e.target.value)}
+            aria-describedby="api-key-status"
+          />
+        </label>
+        <p id="api-key-status" className="hint" role="status">
+          {keys.needsSave ? S.apiKeySaveEndpoint : processing ? S.apiKeyStatus[processing.api_key_source] : processingError ?? S.waiting}
+        </p>
+        <div className="actions-row">
+          <button className="btn btn-secondary" disabled={busy || !keys.canEdit || key.trim() === ""} onClick={() => updateKey(key)}>
+            {S.saveApiKey}
+          </button>
+          <button className="btn btn-secondary" disabled={busy || !keys.canClear} onClick={() => updateKey(null)}>
+            {S.clearApiKey}
+          </button>
+        </div>
+      </section>
+      <section className="settings-section">
+        <h3>Storage &amp; logs</h3>
+        <label className="stacked-label">
+          {S.retentionLabel}
+          <select value={draft.retention} onChange={(e) => {
+            const retention = RETENTIONS.find((r) => r === e.currentTarget.value);
+            if (retention) setDraft((current) => ({ ...current, retention }));
+          }}>
+            {RETENTIONS.map((r) => <option key={r} value={r}>{S.retentions[r]}</option>)}
+          </select>
+        </label>
+        <p className="hint">{S.retentionBody}</p>
+        <button className="btn btn-secondary settings-logs" disabled={busy} onClick={() => change(onOpenLogs)}>{S.openLogs}</button>
+      </section>
       {error && <p className="error-text" role="alert">{error}</p>}
     </Confirm>
   );
@@ -183,7 +195,8 @@ function DevicePicker({ label, devices, value, loading, onChange }: DevicePicker
   return (
     <label className="stacked-label">
       {label}
-      <select disabled={loading} value={value ?? ""} onChange={(e) => onChange(e.target.value || null)}>
+      <select data-initial-focus={label === S.microphoneDevice || undefined}
+        disabled={loading} value={value ?? ""} onChange={(e) => onChange(e.target.value || null)}>
         <option value="">{choices.defaultDevice ? S.namedDefaultDevice(choices.defaultDevice.name) : S.defaultDevice}</option>
         {value && !choices.selectedDevice && <option value={value}>{loading ? value : S.unavailableDevice(value)}</option>}
         {choices.devices.map((device) => (

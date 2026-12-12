@@ -1,5 +1,6 @@
 import type { JobProgress, Meta } from "../api";
 import { S } from "../strings";
+import { Icon } from "./Icon";
 import { PaneHeader } from "./PaneHeader";
 
 interface Props {
@@ -8,36 +9,53 @@ interface Props {
   onCancel: () => void;
 }
 
+const STAGES = [
+  { id: "load", label: "Load", description: S.stages.load },
+  { id: "decode", label: "Decode", description: S.stages.decode },
+  { id: "vad", label: "VAD", description: S.stages.vad },
+  { id: "diarize", label: "Diarize", description: S.stages.diarize },
+  { id: "echo", label: "Echo", description: S.stages.echo },
+  { id: "transcribe", label: "Transcribe", description: S.stages.transcribe },
+];
+
 export function ProgressPane({ meta, progress, onCancel }: Props) {
   const queued = meta.status === "queued";
+  const stage = progress?.stage ?? "load";
+  const position = queued ? -1 : STAGES.findIndex((item) => item.id === stage);
   const clips = !queued && progress && progress.total > 0 ? progress : null;
+  const percent = clips ? Math.max(0, Math.min(100, (100 * clips.done) / clips.total)) : undefined;
   return (
     <div className="pane-body">
       <PaneHeader meta={meta} />
-      <div className="progress">
-        {queued ? (
-          <p>{S.queued}</p>
-        ) : (
-          <div className="progress-row">
-            <span className="stage">{S.stages[progress?.stage ?? "load"] ?? progress?.stage}</span>
-            {clips && <span className="muted num">{S.clips(clips.done, clips.total)}</span>}
-          </div>
-        )}
-        <div
-          className={clips ? "track" : "track indeterminate"}
-          role="progressbar"
-          aria-label={S.transcriptionProgress}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={clips ? Math.round((100 * clips.done) / clips.total) : undefined}
-        >
-          <div style={clips ? { width: `${(100 * clips.done) / clips.total}%` } : undefined} />
+      <section className="progress" aria-label={S.transcriptionProgress}>
+        <div className="progress-row">
+          <h2 className="section-title"><Icon name="lanes" size={18} />{S.transcriptionProgress}</h2>
+          {clips && <span className="mono muted">{S.clips(clips.done, clips.total)}</span>}
         </div>
-        {!queued && <p className="muted">{S.keepWorking}</p>}
-        <button className="btn btn-secondary" onClick={onCancel}>
-          {S.cancel}
-        </button>
-      </div>
+        <ol className="stage-stepper">
+          {STAGES.map(({ id, label }, index) => {
+            const skipped = id === "echo" && !meta.online && index < position;
+            const state = index === position ? "active" : index < position && !skipped ? "done" : "pending";
+            return (
+              <li key={id} data-state={state} aria-current={state === "active" ? "step" : undefined}
+                aria-label={skipped ? `${label}, skipped` : state === "done" ? `${label}, complete` : label}>
+                <span className="stage-indicator">{state === "done" ? <Icon name="check" size={14} /> : <span />}</span>
+                {label}
+              </li>
+            );
+          })}
+        </ol>
+        <p className="stage" role="status">{queued ? S.queued : STAGES[position]?.description ?? stage}</p>
+        <div className={queued ? "track" : clips ? "track" : "track indeterminate"}
+          role="progressbar" aria-label={S.transcriptionProgress} aria-valuemin={0} aria-valuemax={100}
+          aria-valuenow={percent === undefined ? undefined : Math.round(percent)}>
+          <div style={percent !== undefined ? { width: `${percent}%` } : undefined} />
+        </div>
+        <div className="progress-footer">
+          {!queued && <p className="muted">{S.keepWorking}</p>}
+          <button className="btn btn-secondary" onClick={onCancel}>{S.cancel}</button>
+        </div>
+      </section>
     </div>
   );
 }

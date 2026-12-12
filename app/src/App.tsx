@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   api,
   errorText,
   events,
+  initialPreview,
+  openAudioFile,
   type JobProgress,
   type Meta,
   type MissingModel,
@@ -13,6 +14,7 @@ import {
   type Settings,
 } from "./api";
 import { Confirm } from "./components/Confirm";
+import { Icon, type IconName } from "./components/Icon";
 import { MicBlocked, RecordingElsewhere, RecordingPane, SystemAudioBlocked } from "./components/RecordingPane";
 import { ProgressPane } from "./components/ProgressPane";
 import { RetentionNotice } from "./components/RetentionNotice";
@@ -24,15 +26,32 @@ import { Toast } from "./components/Toast";
 import { TranscriptPane } from "./components/TranscriptPane";
 import { meetingTitle } from "./format";
 import { consentText } from "./lib/consent";
+import { clearAnnotations, loadAnnotations, saveAnnotations, type MeetingAnnotations } from "./lib/annotations";
 import { createLatestRequest } from "./lib/latestRequest";
 import { choosePane } from "./lib/pane";
 import { isProblem, reactTo, recordingStartReaction, type Reaction } from "./lib/recording";
+import { notesSaves } from "./lib/saveQueue";
 import type { Strip } from "./lib/timeline";
 import { S } from "./strings";
 import { useEvent } from "./useEvent";
 
 const AUDIO_EXTENSIONS = ["wav", "mp3", "m4a", "aac", "mp4", "flac", "ogg"];
 const MODE_KEY = "recording-mode";
+const THEME_KEY = "meeting-annotator:theme";
+
+type Theme = "light" | "dark";
+
+function loadTheme(): Theme {
+  if (typeof window === "undefined") return "light";
+  const query = new URLSearchParams(window.location.search).get("theme");
+  if (query === "light" || query === "dark") return query;
+  try {
+    const saved = localStorage.getItem(THEME_KEY);
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+  }
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
 
 function loadMode(): RecordingMode {
   try {
@@ -47,10 +66,24 @@ export default function App() {
   const [ready, setReady] = useState(false);
   const [setupError, setSetupError] = useState<string | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(initialPreview?.settingsOpen ?? false);
+  const [theme, setTheme] = useState<Theme>(loadTheme);
   const [processing, setProcessing] = useState<ProcessingInfo | null>(null);
   const [processingError, setProcessingError] = useState<string | null>(null);
   const processingRequest = useRef(createLatestRequest());
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+  function toggleTheme() {
+    setTheme((current) => {
+      const next: Theme = current === "dark" ? "light" : "dark";
+      try {
+        localStorage.setItem(THEME_KEY, next);
+      } catch {
+      }
+      return next;
+    });
+  }
   const check = useCallback(() => {
     return api.setupStatus().then((models) => {
       setMissing(models);
@@ -61,6 +94,7 @@ export default function App() {
   useEffect(() => {
     void check();
     api.getSettings().then(setSettings).catch((e) => setSetupError(errorText(e)));
+    void refreshProcessing();
   }, [check]);
 
   async function refreshProcessing() {
@@ -93,7 +127,7 @@ export default function App() {
   return (
     <>
       {ready ? (
-        <Main settings={settings} onSettings={openSettings} onSettingsChange={setSettings} />
+        <Main settings={settings} provider={processing?.provider} theme={theme} onThemeToggle={toggleTheme} onSettings={openSettings} onSettingsChange={setSettings} />
       ) : (
         <SetupScreen missing={missing} onDone={check} onSettings={openSettings} />
       )}
@@ -129,15 +163,18 @@ interface RecordingConsent {
   info: ProcessingInfo;
 }
 
-function Main({ settings, onSettings, onSettingsChange }: {
+function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettingsChange }: {
   settings: Settings | null;
+  provider: ProcessingInfo["provider"] | undefined;
+  theme: Theme;
+  onThemeToggle: () => void;
   onSettings: () => void;
   onSettingsChange: (settings: Settings) => void;
 }) {
   const [meetings, setMeetings] = useState<Meta[]>([]);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [recording, setRecording] = useState<Recording | null>(null);
-  const activeRecording = useRef<Recording | null>(null);
+  const [selected, setSelected] = useState(initialPreview?.selected ?? null);
+  const [recording, setRecording] = useState<Recording | null>(initialPreview?.recording ?? null);
+  const activeRecording = useRef(recording);
   const starting = useRef<RecordingError[] | null>(null);
   const [startingRecording, setStartingRecording] = useState(false);
   const consentRequest = useRef(false);
@@ -150,6 +187,31 @@ function Main({ settings, onSettings, onSettingsChange }: {
   const [systemBlocked, setSystemBlocked] = useState(false);
   const [mode, setMode] = useState<RecordingMode>(loadMode);
   const [legacyStrips, setLegacyStrips] = useState<Record<string, Strip>>({});
+  const annotationCache = useRef(new Map<string, MeetingAnnotations>());
+  const paneRef = useRef<HTMLElement>(null);
+  const [, renderAnnotations] = useState(0);
+
+  useEffect(() => { paneRef.current?.scrollTo(0, 0); }, [selected]);
+
+  function readAnnotations(id: string) {
+    const cached = annotationCache.current.get(id);
+    if (cached) return cached;
+    const loaded = loadAnnotations(id);
+    annotationCache.current.set(id, loaded);
+    return loaded;
+  }
+
+  function editAnnotations(id: string, edit: (data: MeetingAnnotations) => MeetingAnnotations) {
+    const next = edit(readAnnotations(id));
+    annotationCache.current.set(id, next);
+    saveAnnotations(id, next);
+    renderAnnotations((revision) => revision + 1);
+  }
+
+  function forgetAnnotations(id: string) {
+    annotationCache.current.delete(id);
+    clearAnnotations(id);
+  }
   function changeMode(next: RecordingMode) {
     setMode(next);
     try {
@@ -255,6 +317,7 @@ function Main({ settings, onSettings, onSettingsChange }: {
     try {
       const meta = await api.stopRecording(numSpeakers);
       if (meta === null && stoppedId) {
+        forgetAnnotations(stoppedId);
         setMeetings((list) => list.filter((m) => m.id !== stoppedId));
         setSelected((id) => (id === stoppedId ? null : id));
       }
@@ -272,7 +335,7 @@ function Main({ settings, onSettings, onSettingsChange }: {
 
   async function importFile() {
     try {
-      const path = await open({ multiple: false, directory: false, filters: [{ name: S.audioFiles, extensions: AUDIO_EXTENSIONS }] });
+      const path = await openAudioFile({ multiple: false, directory: false, filters: [{ name: S.audioFiles, extensions: AUDIO_EXTENSIONS }] });
       if (typeof path !== "string") return;
       setSelected((await api.importAudio(path)).id);
     } catch (e) {
@@ -290,18 +353,22 @@ function Main({ settings, onSettings, onSettingsChange }: {
 
   async function remove(id: string) {
     try {
+      await notesSaves.settled(id);
       await api.deleteMeeting(id);
+      forgetAnnotations(id);
       setMeetings((list) => list.filter((m) => m.id !== id));
       setLegacyStrips(({ [id]: _gone, ...rest }) => rest);
-      setSelected(null);
+      setSelected((current) => current === id ? null : current);
     } catch (e) {
       fail(e);
     }
   }
 
   const meta = meetings.find((m) => m.id === selected);
-  let pane;
-  switch (choosePane({ micBlocked, systemBlocked, meta, recordingId: recording?.id ?? null })) {
+  const recordingMeta = recording && meetings.find((meeting) => meeting.id === recording.id);
+  const paneKind = choosePane({ micBlocked, systemBlocked, meta, recordingId: recording?.id ?? null });
+  let pane: ReactNode;
+  switch (paneKind) {
     case "mic-blocked":
       pane = <MicBlocked onOpen={() => api.openMicSettings().catch(fail)} onDismiss={() => setMicBlocked(false)} />;
       break;
@@ -315,23 +382,10 @@ function Main({ settings, onSettings, onSettingsChange }: {
       );
       break;
     case "empty":
-      pane = <p className="empty lead">{S.empty}</p>;
+      pane = <EmptyWorkspace mode={mode} onRecord={requestConsent} onImport={importFile} recording={recording !== null || startingRecording || stopping} />;
       break;
     case "recording":
-      pane = recording && meta && (
-        <RecordingPane
-          title={meta.title}
-          device={recording.device}
-          systemDevice={recording.systemDevice}
-          live={recording.live}
-          startedAt={recording.startedAt}
-          speakers={recording.speakers}
-          onSpeakersChange={(n) => updateRecording({ ...recording, speakers: n })}
-          onStop={stopRecording}
-          stopping={stopping}
-          onOpenSystemSettings={() => api.openSystemAudioSettings().catch(fail)}
-        />
-      );
+      pane = null;
       break;
     case "recording-elsewhere":
       pane = meta && <RecordingElsewhere key={meta.id} meta={meta} stopping={stopping} onStop={() => stopRecording(null)} />;
@@ -345,6 +399,8 @@ function Main({ settings, onSettings, onSettingsChange }: {
           key={meta.id}
           meta={meta}
           settings={settings}
+          annotations={readAnnotations(meta.id)}
+          onAnnotationsChange={(edit) => editAnnotations(meta.id, edit)}
           onError={fail}
           onNotice={setToast}
           onTranscribe={(n) => transcribe(meta.id, n)}
@@ -356,25 +412,65 @@ function Main({ settings, onSettings, onSettingsChange }: {
     case "status":
       pane = meta && <StatusPane key={meta.id} meta={meta} onTranscribe={(n) => transcribe(meta.id, n)} onDelete={() => remove(meta.id)} />;
       break;
+    default: {
+      const _exhaustive: never = paneKind;
+      pane = _exhaustive;
+    }
   }
 
+  const needsRetentionNotice = settings !== null && !settings.retention_notice_answered;
   return (
-    <div className="app">
-      <Sidebar
-        meetings={meetings}
-        selected={selected}
-        recording={recording !== null}
-        starting={startingRecording || stopping || consent !== null}
-        mode={mode}
-        progress={progress}
-        legacyStrips={legacyStrips}
-        onSelect={setSelected}
-        onModeChange={changeMode}
-        onRecord={() => requestConsent(mode)}
-        onImport={importFile}
-        onSettings={onSettings}
-      />
-      <main className="pane">{pane}</main>
+    <>
+      <div className="app" inert={needsRetentionNotice || undefined}>
+        <Sidebar
+          meetings={meetings}
+          selected={selected}
+          recording={recording !== null}
+          starting={startingRecording || stopping}
+          mode={recording ? (recording.systemDevice ? "online" : "in-person") : mode}
+          progress={progress}
+          legacyStrips={legacyStrips}
+          provider={provider}
+          theme={theme}
+          onThemeToggle={onThemeToggle}
+          markCounts={new Map(meetings.map(({ id }) => {
+            const data = readAnnotations(id);
+            return [id, data.bookmarks.length + data.liveMarkers.length];
+          }))}
+          onSelect={({ id, fromDrawer }) => {
+            setSelected(id);
+            if (fromDrawer) paneRef.current?.focus({ preventScroll: true });
+          }}
+          onModeChange={changeMode}
+          onRecord={() => requestConsent(mode)}
+          onImport={importFile}
+          onSettings={onSettings}
+        />
+        <main className="pane" ref={paneRef} tabIndex={-1}>
+          {recording && recordingMeta && (
+            <div hidden={paneKind !== "recording"}>
+              <RecordingPane
+                key={recordingMeta.id}
+                meetingId={recordingMeta.id}
+                visible={paneKind === "recording"}
+                annotations={readAnnotations(recordingMeta.id)}
+                onAnnotationsChange={editAnnotations}
+                title={recordingMeta.title}
+                device={recording.device}
+                systemDevice={recording.systemDevice}
+                live={recording.live}
+                startedAt={recording.startedAt}
+                speakers={recording.speakers}
+                onSpeakersChange={(n) => updateRecording({ ...recording, speakers: n })}
+                onStop={stopRecording}
+                stopping={stopping}
+                onOpenSystemSettings={() => api.openSystemAudioSettings().catch(fail)}
+              />
+            </div>
+          )}
+          {pane}
+        </main>
+      </div>
       {consent && (
         <Confirm
           title={S.consentTitle}
@@ -385,10 +481,48 @@ function Main({ settings, onSettings, onSettingsChange }: {
           onCancel={() => setConsent(null)}
         />
       )}
-      {settings && !settings.retention_notice_answered && (
+      {settings && needsRetentionNotice && (
         <RetentionNotice retention={settings.retention} onAnswered={onSettingsChange} onError={fail} />
       )}
       {toast && <Toast message={toast} onClose={() => setToast(null)} />}
+    </>
+  );
+}
+
+const WORKFLOW_ICONS: IconName[] = ["flag", "lanes", "arrow"];
+
+function EmptyWorkspace({ mode, onRecord, onImport, recording }: {
+  mode: RecordingMode;
+  onRecord: (mode: RecordingMode) => void;
+  onImport: () => void;
+  recording: boolean;
+}) {
+  const alternateMode: RecordingMode = mode === "online" ? "in-person" : "online";
+  return (
+    <div className="pane-body empty-workspace">
+      <div className="empty-intro">
+        <span className="empty-symbol"><Icon name="brand" size={24} /></span>
+        <h1>{S.emptyTitle}</h1>
+        <p>{S.empty}</p>
+        <div className="actions-row">
+          {[mode, alternateMode].map((option) => (
+            <button key={option} className={option === mode ? "btn btn-danger" : "btn btn-secondary"}
+              disabled={recording} onClick={() => onRecord(option)}>
+              <Icon name={option === "online" ? "online" : "mic"} />{option === "online" ? S.recordOnline : S.recordInPerson}
+            </button>
+          ))}
+          <button className="btn btn-secondary" onClick={onImport}><Icon name="import" />{S.importAudio}</button>
+        </div>
+      </div>
+      <ol className="empty-workflow">
+        {S.workflow.map(({ title, body }, index) => (
+          <li key={title}>
+            <Icon name={WORKFLOW_ICONS[index]} size={19} />
+            <h2>{title}</h2>
+            <p>{body}</p>
+          </li>
+        ))}
+      </ol>
     </div>
   );
 }
@@ -397,4 +531,4 @@ function upsert(list: Meta[], meta: Meta): Meta[] {
   return [meta, ...list.filter((m) => m.id !== meta.id)].sort(newestFirst);
 }
 
-const newestFirst = (a: Meta, b: Meta) => Number(b.id) - Number(a.id);
+const newestFirst = (a: Meta, b: Meta) => b.created_at - a.created_at || b.id.localeCompare(a.id, "en", { numeric: true });

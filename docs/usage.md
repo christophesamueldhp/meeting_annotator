@@ -30,6 +30,8 @@ Configure the server to accept the allowlisted model IDs. Whisper requests to a 
 
 Search the sidebar by meeting title or renamed speaker. With a meeting open, press Cmd+F or Ctrl+F to search its transcript. Enter moves to the next matching segment, Shift+Enter goes back, and Escape clears the search.
 
+In a narrow window, use **Transcript** and **Notes** to switch between panels. Searching the transcript, selecting a speaker in the timeline, or jumping to a mark opens the transcript panel. Select **Live markers** to see the marks you added while recording.
+
 Choose 1×, 1.25×, 1.5×, or 2× next to the playback time. Press Space to play or pause when focus is outside an editing or button control.
 
 ## Editing and copying notes

@@ -3,6 +3,7 @@ import { api, errorText, events, type DownloadProgress, type MissingModel } from
 import { formatMegabytes } from "../format";
 import { S } from "../strings";
 import { useEvent } from "../useEvent";
+import { Icon } from "./Icon";
 
 export function SetupScreen({ missing, onDone, onSettings, embedded = false }: {
   missing: MissingModel[];
@@ -49,6 +50,7 @@ export function SetupScreen({ missing, onDone, onSettings, embedded = false }: {
 
   return (
     <div className={embedded ? "settings-setup" : "setup"}>
+      {!embedded && <span className="empty-symbol"><Icon name="import" size={24} /></span>}
       {embedded ? <h3>{S.setupTitle}</h3> : <h1>{S.setupTitle}</h1>}
       {!embedded && <p className="lead">{S.setupBody}</p>}
       <ul className="downloads">
@@ -58,7 +60,7 @@ export function SetupScreen({ missing, onDone, onSettings, embedded = false }: {
             <li key={m.key}>
               <div className="download-row">
                 <span>{m.label}</span>
-                <span className="muted num">{describe(p)}</span>
+                <span className="muted">{describe(p)}</span>
               </div>
               <div
                 className="track"

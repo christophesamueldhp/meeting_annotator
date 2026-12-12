@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { currentIndex, lanes, meetingLength, assigneeIndex, speakerColor, speakerInk, stripRuns, ticks } from "./timeline.ts";
+import { currentIndex, lanes, markerRows, meetingLength, assigneeIndex, speakerColor, speakerInk, stripRuns, ticks } from "./timeline.ts";
 
 const segs = [
   { speaker: "a", start: 0, end: 10 },
@@ -36,6 +36,12 @@ test("the current segment is the last one that started", () => {
   assert.equal(currentIndex(starts, 6), 1);
   assert.equal(currentIndex(starts, 9), 2);
   assert.equal(currentIndex(starts, 1), -1);
+});
+
+test("nearby and identical marker centers each get a free row", () => {
+  assert.deepEqual(markerRows([43, 46, 46, 67, 91]), { rows: [0, 1, 2, 0, 0], count: 3 });
+  assert.deepEqual(markerRows([0, 24, 48]), { rows: [0, 0, 0], count: 1 });
+  assert.deepEqual(markerRows([]), { rows: [], count: 0 });
 });
 
 test("strip runs merge equal neighbours", () => {

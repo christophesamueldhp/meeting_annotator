@@ -1,5 +1,6 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { open, save, type OpenDialogOptions } from "@tauri-apps/plugin-dialog";
 
 export type Status = "recording" | "recovered" | "queued" | "transcribing" | "ready" | "failed" | "cancelled";
 
@@ -177,7 +178,7 @@ export function errorText(e: unknown): string {
   return String(e);
 }
 
-export const api = {
+const nativeApi = {
   setupStatus: () => invoke<MissingModel[]>("setup_status"),
   downloadModels: () => invoke<void>("download_models"),
   cancelDownload: () => invoke<void>("cancel_download"),
@@ -220,7 +221,7 @@ export const api = {
 
 type Handler<T> = (value: T) => void;
 
-export const events = {
+const nativeEvents = {
   meetingUpdated: (cb: Handler<Meta>) => listen<Meta>("meeting-updated", (e) => cb(e.payload)),
   jobProgress: (cb: Handler<JobProgress>) => listen<JobProgress>("job-progress", (e) => cb(e.payload)),
   recordingLevel: (cb: Handler<Level>) => listen<Level>("recording-level", (e) => cb(e.payload)),
@@ -234,3 +235,18 @@ export const events = {
   setupCancelled: (cb: Handler<null>) => listen<null>("setup-cancelled", (e) => cb(e.payload)),
   notesDone: (cb: Handler<string>) => listen<string>("notes-done", (e) => cb(e.payload)),
 };
+
+export type PreviewAPI = typeof nativeApi;
+export type PreviewEvents = typeof nativeEvents;
+
+const preview = import.meta.env.DEV && typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window)
+  ? await import("./lib/devPreview")
+  : undefined;
+
+export const api = preview?.demoApi ?? nativeApi;
+export const events = preview?.demoEvents ?? nativeEvents;
+export const initialPreview = preview?.initialPreview;
+export const openAudioFile = (options: OpenDialogOptions & { multiple: false; directory: false }) =>
+  preview ? preview.openDemoAudioFile(options) : open(options);
+export const saveExportFile: typeof save = preview ? async (options) => options?.defaultPath ?? null : save;
+export const audioSource = preview ? (path: string) => path : convertFileSrc;
