@@ -1,6 +1,8 @@
 use std::any::Any;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::panic::{self, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -12,7 +14,8 @@ use annotator_core::vad::VoiceDetector;
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 
-use crate::library::{Library, Meta, PLAYBACK, PassEnd};
+use crate::library::{Library, Meta, PLAYBACK, PassEnd, StoredNotes};
+use crate::settings::Settings;
 
 pub struct LoadedEngines {
     pub asr: Box<dyn AsrEngine>,
@@ -42,17 +45,32 @@ pub enum JobEvent {
 struct Shared {
     pending: HashSet<String>,
     running: Option<(String, CancelToken)>,
-    notes: HashSet<String>,
+    notes: HashMap<String, CancelToken>,
 }
 
 pub struct NotesClaim {
     shared: Arc<Mutex<Shared>>,
     id: String,
+    cancel: CancelToken,
+}
+
+impl NotesClaim {
+    pub fn cancel_token(&self) -> &CancelToken {
+        &self.cancel
+    }
+
+    pub fn save(&self, library: &Library, notes: &StoredNotes) -> Result<()> {
+        let _shared = crate::lock(&self.shared);
+        if self.cancel.is_cancelled() {
+            return Err(annotator_core::Error::Cancelled.into());
+        }
+        library.save_notes(&self.id, notes)
+    }
 }
 
 impl Drop for NotesClaim {
     fn drop(&mut self) {
-        self.shared.lock().unwrap().notes.remove(&self.id);
+        crate::lock(&self.shared).notes.remove(&self.id);
     }
 }
 
@@ -61,18 +79,22 @@ pub struct Jobs {
     shared: Arc<Mutex<Shared>>,
     library: Library,
     notify: Notify,
+    reload: Arc<AtomicBool>,
 }
 
 impl Jobs {
-    pub fn start(library: Library, loader: Loader, notify: Notify) -> Self {
+    pub fn start(library: Library, settings_path: PathBuf, loader: Loader, notify: Notify) -> Self {
         let (tx, rx) = mpsc::channel::<String>();
         let shared = Arc::new(Mutex::new(Shared::default()));
+        let reload = Arc::new(AtomicBool::new(false));
         let mut worker = Worker {
             library: library.clone(),
+            settings_path,
             loader,
             engines: None,
             shared: shared.clone(),
             notify: notify.clone(),
+            reload: reload.clone(),
         };
         thread::spawn(move || {
             for id in rx {
@@ -84,16 +106,21 @@ impl Jobs {
             shared,
             library,
             notify,
+            reload,
         }
+    }
+
+    pub fn reload_engines(&self) {
+        self.reload.store(true, Ordering::Release);
     }
 
     pub fn enqueue(&self, id: &str, num_speakers: Option<usize>) -> Result<Meta> {
         let meta = {
-            let mut shared = self.shared.lock().unwrap();
+            let mut shared = crate::lock(&self.shared);
             if shared.pending.contains(id) || is_running(&shared, id) {
                 bail!("This meeting is already being transcribed.");
             }
-            if shared.notes.contains(id) {
+            if shared.notes.contains_key(id) {
                 bail!("Notes for this meeting are being generated. Wait for them to finish.");
             }
             let meta = self.library.queue_final_pass(id, num_speakers)?;
@@ -110,7 +137,7 @@ impl Jobs {
 
     pub fn cancel(&self, id: &str) -> Result<()> {
         let meta = {
-            let mut shared = self.shared.lock().unwrap();
+            let mut shared = crate::lock(&self.shared);
             if let Some((running, token)) = &shared.running
                 && running == id
             {
@@ -127,26 +154,35 @@ impl Jobs {
     }
 
     pub fn is_busy(&self, id: &str) -> bool {
-        let shared = self.shared.lock().unwrap();
+        let shared = crate::lock(&self.shared);
         shared.pending.contains(id) || is_running(&shared, id)
     }
 
     pub fn begin_notes(&self, id: &str) -> Result<NotesClaim> {
-        let mut shared = self.shared.lock().unwrap();
+        let mut shared = crate::lock(&self.shared);
         if shared.pending.contains(id) || is_running(&shared, id) {
             bail!("This meeting is being transcribed. Wait for it to finish.");
         }
-        if !shared.notes.insert(id.to_string()) {
+        if shared.notes.contains_key(id) {
             bail!("Notes for this meeting are already being generated.");
         }
+        let cancel = CancelToken::default();
+        shared.notes.insert(id.to_string(), cancel.clone());
         Ok(NotesClaim {
             shared: self.shared.clone(),
             id: id.to_string(),
+            cancel,
         })
     }
 
+    pub fn cancel_notes(&self, id: &str) {
+        if let Some(cancel) = crate::lock(&self.shared).notes.get(id) {
+            cancel.cancel();
+        }
+    }
+
     pub fn notes_busy(&self, id: &str) -> bool {
-        self.shared.lock().unwrap().notes.contains(id)
+        crate::lock(&self.shared).notes.contains_key(id)
     }
 }
 
@@ -167,17 +203,19 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
 
 struct Worker {
     library: Library,
+    settings_path: PathBuf,
     loader: Loader,
     engines: Option<LoadedEngines>,
     shared: Arc<Mutex<Shared>>,
     notify: Notify,
+    reload: Arc<AtomicBool>,
 }
 
 impl Worker {
     fn run(&mut self, id: &str) {
         let token = CancelToken::default();
         {
-            let mut shared = self.shared.lock().unwrap();
+            let mut shared = crate::lock(&self.shared);
             if !shared.pending.remove(id) {
                 return;
             }
@@ -194,7 +232,7 @@ impl Worker {
             }
         };
         let updated = {
-            let mut shared = self.shared.lock().unwrap();
+            let mut shared = crate::lock(&self.shared);
             let end = match &result {
                 Ok(duration_s) => PassEnd::Done {
                     duration_s: *duration_s,
@@ -208,7 +246,7 @@ impl Worker {
         };
         match updated {
             Ok(meta) => (self.notify)(JobEvent::Updated { meta }),
-            Err(e) => eprintln!("meeting {id}: failed to save the final status: {e:#}"),
+            Err(_) => crate::log::warn(&format!("meeting {id}: failed to save the final status")),
         }
     }
 
@@ -223,6 +261,9 @@ impl Worker {
                 total,
             })
         };
+        if self.reload.swap(false, Ordering::AcqRel) {
+            self.engines = None;
+        }
         if self.engines.is_none() {
             progress("load", 0, 0);
             self.engines = Some((self.loader)()?);
@@ -231,7 +272,7 @@ impl Worker {
         let on_event = |event: Event| match event {
             Event::Stage(stage) => progress(stage, 0, 0),
             Event::Clips { done, total } => progress("transcribe", done, total),
-            Event::Warning(w) => eprintln!("meeting {id}: {w}"),
+            Event::Warning(w) => crate::log::warn(&format!("meeting {id}: {w}")),
         };
         let transcript = pipeline::run(
             &Inputs {
@@ -246,6 +287,7 @@ impl Worker {
             &Options {
                 num_speakers: meta.num_speakers,
                 concurrency: engines.concurrency,
+                asr: Settings::load(&self.settings_path).asr_options(),
                 ..Options::default()
             },
             token,
@@ -255,8 +297,8 @@ impl Worker {
         if let Some(system) = self.library.system_audio_path(&meta) {
             let main = self.library.audio_path(&meta);
             let playback = main.with_file_name(PLAYBACK);
-            if let Err(e) = crate::recorder::mix(&main, &system, &playback) {
-                eprintln!("meeting {id}: playback mix failed: {e:#}");
+            if crate::recorder::mix(&main, &system, &playback).is_err() {
+                crate::log::warn(&format!("meeting {id}: playback mix failed"));
             }
         }
         Ok(transcript.audio.duration_s)
@@ -354,6 +396,7 @@ mod tests {
         let sink = events.clone();
         let jobs = Jobs::start(
             lib.clone(),
+            dir.path().join("settings.json"),
             loader,
             Arc::new(move |e| sink.lock().unwrap().push(e)),
         );
@@ -415,6 +458,60 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn final_pass_uses_the_saved_transcription_language_and_glossary() {
+        struct ReadOptions(mpsc::Sender<AsrOptions>);
+
+        impl AsrEngine for ReadOptions {
+            fn transcribe(
+                &self,
+                _: &[f32],
+                options: &AsrOptions,
+                _: &CancelToken,
+            ) -> annotator_core::Result<String> {
+                self.0.send(options.clone()).unwrap();
+                Ok("test".into())
+            }
+
+            fn name(&self) -> String {
+                "read-options".into()
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let s = start(
+            Box::new(move || {
+                Ok(LoadedEngines {
+                    asr: Box::new(ReadOptions(tx.clone())),
+                    concurrency: 1,
+                    diarizer: Box::new(FakeDiarizer {
+                        gate: None,
+                        fail: false,
+                    }),
+                    vad: Box::new(FakeVad),
+                })
+            }),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        Settings {
+            asr_lang: "auto".into(),
+            glossary: vec!["Budi".into(), "Ceiba".into()],
+            ..Settings::default()
+        }
+        .save_preferences(&s.lib.root().with_file_name("settings.json"))
+        .unwrap();
+        let m = meeting(&s.lib);
+        s.jobs.enqueue(&m.id, None).unwrap();
+        let ready = wait_for(&s.lib, &m.id, Status::Ready);
+        let options = rx.try_recv().unwrap();
+        assert_eq!(options.lang, annotator_core::asr::Lang::Auto);
+        assert_eq!(options.glossary, ["Budi", "Ceiba"]);
+        assert_eq!(
+            ready.speaker_strip.unwrap().len(),
+            crate::library::STRIP_BUCKETS
+        );
     }
 
     #[test]
@@ -577,6 +674,48 @@ mod tests {
         s.jobs.enqueue(&b.id, None).unwrap();
         wait_for(&s.lib, &b.id, Status::Ready);
         assert_eq!(s.asr_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn engine_reload_keeps_an_in_flight_job_and_updates_the_already_queued_job() {
+        let old_calls = Arc::new(AtomicUsize::new(0));
+        let new_calls = Arc::new(AtomicUsize::new(0));
+        let current = Arc::new(Mutex::new(old_calls.clone()));
+        let (entered, loading) = mpsc::channel();
+        let (loaded, resume) = mpsc::channel();
+        let loader: Loader = Box::new({
+            let current = current.clone();
+            move || {
+                let calls = crate::lock(&current).clone();
+                if Arc::ptr_eq(&calls, &old_calls) {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                Ok(LoadedEngines {
+                    asr: Box::new(FakeAsr(calls)),
+                    concurrency: 1,
+                    diarizer: Box::new(FakeDiarizer {
+                        gate: None,
+                        fail: false,
+                    }),
+                    vad: Box::new(FakeVad),
+                })
+            }
+        });
+        let old_calls = crate::lock(&current).clone();
+        let s = start(loader, new_calls.clone());
+        let a = meeting(&s.lib);
+        let b = meeting(&s.lib);
+        s.jobs.enqueue(&a.id, None).unwrap();
+        loading.recv_timeout(Duration::from_secs(10)).unwrap();
+        s.jobs.enqueue(&b.id, None).unwrap();
+        *crate::lock(&current) = new_calls.clone();
+        s.jobs.reload_engines();
+        loaded.send(()).unwrap();
+        wait_for(&s.lib, &a.id, Status::Ready);
+        wait_for(&s.lib, &b.id, Status::Ready);
+        assert_eq!(old_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(new_calls.load(Ordering::SeqCst), 1);
     }
 
     struct TwoUtterances;
@@ -880,7 +1019,7 @@ mod tests {
     #[test]
     fn online_meeting_labels_the_owner_track() {
         let s = setup(None, false, false);
-        let m = s.lib.create_recording("T", true).unwrap();
+        let m = s.lib.create_recording("T", true, false).unwrap();
         for path in [s.lib.audio_path(&m), s.lib.system_audio_path(&m).unwrap()] {
             std::fs::write(
                 path,
@@ -932,6 +1071,33 @@ mod tests {
         assert!(!s.jobs.notes_busy(&m.id));
         s.jobs.enqueue(&m.id, None).unwrap();
         wait_for(&s.lib, &m.id, Status::Ready);
+    }
+
+    #[test]
+    fn cancelling_notes_blocks_the_commit_and_releases_when_the_worker_ends() {
+        let s = setup(None, false, false);
+        let m = meeting(&s.lib);
+        let claim = s.jobs.begin_notes(&m.id).unwrap();
+        s.jobs.cancel_notes(&m.id);
+        assert!(claim.cancel_token().is_cancelled());
+        assert!(s.jobs.begin_notes(&m.id).is_err());
+        let notes = StoredNotes {
+            notes: crate::library::tests::sample_notes(),
+            model: "test".into(),
+            created_at: 1,
+            edited: false,
+            outdated: false,
+        };
+        assert!(claim.save(&s.lib, &notes).is_err());
+        assert!(s.lib.load_notes(&m.id).unwrap().is_none());
+        drop(claim);
+        assert!(
+            !s.jobs
+                .begin_notes(&m.id)
+                .unwrap()
+                .cancel_token()
+                .is_cancelled()
+        );
     }
 
     #[test]

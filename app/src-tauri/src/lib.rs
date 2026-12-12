@@ -3,13 +3,16 @@ pub mod export;
 pub mod jobs;
 pub mod library;
 pub mod live;
+mod log;
+#[cfg(target_os = "macos")]
+mod macos_tap;
 pub mod recorder;
+mod secrets;
 pub mod session;
 pub mod settings;
 pub mod setup;
 
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +26,10 @@ use settings::Settings;
 
 const HOUR: Duration = Duration::from_secs(3600);
 const DAY: Duration = Duration::from_secs(24 * 3600);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub fn run() {
     // dotenvy::dotenv() searches the working directory and its parents; an app launched from
@@ -38,10 +45,11 @@ pub fn run() {
         Ok(_) => {}
         Err(e) if e.not_found() => {}
         // A parse error's message quotes the whole line, which may hold the API key.
-        Err(dotenvy::Error::LineParse(_, at)) => eprintln!("reading .env failed at index {at}"),
-        Err(e) => eprintln!("reading .env failed: {e}"),
+        Err(dotenvy::Error::LineParse(_, at)) => {
+            log::warn(&format!("reading .env failed at index {at}"))
+        }
+        Err(_) => log::warn("reading .env failed"),
     }
-    let asr = setup::Asr::from_env();
     let library = Library::new(Library::default_root());
     let store = ModelStore::new(ModelStore::default_dir()).expect("model store");
     tauri::Builder::default()
@@ -56,8 +64,8 @@ pub fn run() {
         .setup(move |app| {
             // In setup, so only the single running instance recovers: a second launch would
             // take the recording in progress for a crashed one.
-            if let Err(e) = library.recover_after_crash(recorder::recover) {
-                eprintln!("crash recovery failed: {e:#}");
+            if library.recover_after_crash(recorder::recover).is_err() {
+                log::warn("crash recovery failed");
             }
             let retention_app = app.handle().clone();
             let retention_library = library.clone();
@@ -85,23 +93,32 @@ pub fn run() {
                     progress @ JobEvent::Progress { .. } => handle.emit(JOB_PROGRESS, progress),
                 };
             });
-            let loader_asr = asr.clone();
+            let secrets = Box::new(secrets::KeyringStore);
+            let asr = Arc::new(Mutex::new(setup::Asr::from_env(
+                &Settings::load(&Settings::default_path()),
+                secrets.as_ref(),
+            )));
+            let loader_asr = Arc::clone(&asr);
             let loader: jobs::Loader = Box::new(move || {
-                setup::load_engines(&ModelStore::new(ModelStore::default_dir())?, &loader_asr)
+                let asr = lock(&loader_asr).clone();
+                setup::load_engines(&ModelStore::new(ModelStore::default_dir())?, &asr)
             });
             app.manage(AppState {
-                jobs: Jobs::start(library.clone(), loader, notify),
+                jobs: Jobs::start(library.clone(), Settings::default_path(), loader, notify),
                 library,
                 store,
                 asr,
+                secrets,
                 recording: Mutex::new(None),
-                downloading: AtomicBool::new(false),
+                downloading: Mutex::new(None),
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::setup_status,
             commands::download_models,
+            commands::cancel_download,
+            commands::processing_info,
             commands::list_meetings,
             commands::get_meeting,
             commands::meeting_strips,
@@ -118,11 +135,17 @@ pub fn run() {
             commands::delete_audio,
             commands::get_settings,
             commands::set_retention,
+            commands::save_settings,
+            commands::set_api_key,
+            commands::clear_api_key,
+            commands::list_audio_devices,
             commands::retention_notice_counts,
             commands::answer_retention_notice,
             commands::export_meeting,
             commands::generate_notes,
+            commands::cancel_notes,
             commands::save_notes,
+            commands::open_logs_folder,
             commands::open_mic_settings,
             commands::open_system_audio_settings,
         ])
@@ -130,9 +153,29 @@ pub fn run() {
         .expect("error while building the app")
         .run(|app, event| {
             if let RunEvent::Exit = event
-                && let Err(e) = commands::save_on_exit(&app.state::<AppState>())
+                && commands::save_on_exit(&app.state::<AppState>()).is_err()
             {
-                eprintln!("stopping the recording on exit failed: {e:#}");
+                log::warn("stopping the recording on exit failed");
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_poisoned_lock_still_exposes_its_state() {
+        let state = Mutex::new(false);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut state = state.lock().unwrap();
+                *state = true;
+                panic!("worker failed");
+            });
+            assert!(worker.join().is_err());
+        });
+        assert!(state.is_poisoned());
+        assert!(*lock(&state));
+    }
 }

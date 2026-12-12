@@ -4,15 +4,30 @@ import { formatMegabytes } from "../format";
 import { S } from "../strings";
 import { useEvent } from "../useEvent";
 
-export function SetupScreen({ missing, onDone }: { missing: MissingModel[]; onDone: () => void }) {
+export function SetupScreen({ missing, onDone, onSettings, embedded = false }: {
+  missing: MissingModel[];
+  onDone: () => void;
+  onSettings?: () => void;
+  embedded?: boolean;
+}) {
   const [progress, setProgress] = useState<Record<string, DownloadProgress>>({});
   const [busy, setBusy] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEvent(events.setupProgress, (p) => setProgress((all) => ({ ...all, [p.key]: p })));
-  useEvent(events.setupDone, () => onDone());
+  useEvent(events.setupDone, () => {
+    setBusy(false);
+    setCancelling(false);
+    onDone();
+  });
   useEvent(events.setupError, (message) => {
     setBusy(false);
+    setCancelling(false);
     setError(message);
+  });
+  useEvent(events.setupCancelled, () => {
+    setBusy(false);
+    setCancelling(false);
   });
 
   function start() {
@@ -24,10 +39,18 @@ export function SetupScreen({ missing, onDone }: { missing: MissingModel[]; onDo
     });
   }
 
+  function cancel() {
+    setCancelling(true);
+    api.cancelDownload().catch((e) => {
+      setCancelling(false);
+      setError(errorText(e));
+    });
+  }
+
   return (
-    <div className="setup">
-      <h1>{S.setupTitle}</h1>
-      <p className="lead">{S.setupBody}</p>
+    <div className={embedded ? "settings-setup" : "setup"}>
+      {embedded ? <h3>{S.setupTitle}</h3> : <h1>{S.setupTitle}</h1>}
+      {!embedded && <p className="lead">{S.setupBody}</p>}
       <ul className="downloads">
         {missing.map((m) => {
           const p = progress[m.key];
@@ -55,6 +78,12 @@ export function SetupScreen({ missing, onDone }: { missing: MissingModel[]; onDo
       <button className="btn btn-primary" disabled={busy} onClick={start}>
         {error ? S.retry : S.download}
       </button>
+      {busy && (
+        <button className="btn btn-secondary" disabled={cancelling} onClick={cancel}>
+          {cancelling ? S.cancelling : S.cancel}
+        </button>
+      )}
+      {onSettings && !busy && <button className="btn btn-secondary" onClick={onSettings}>{S.settings}</button>}
       <p className="hint">{S.setupHint}</p>
     </div>
   );

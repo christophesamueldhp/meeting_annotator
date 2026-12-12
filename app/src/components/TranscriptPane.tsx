@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
@@ -10,8 +10,14 @@ import {
   type Segment,
   type Settings,
   type Speaker,
+  type StoredNotes,
 } from "../api";
 import { formatLongDate, formatTimestamp } from "../format";
+import { createLatestRequest } from "../lib/latestRequest";
+import { copyMarkdown, transcriptToMarkdown } from "../lib/markdown";
+import { playbackRate, transcriptShortcut, type PlaybackRate } from "../lib/playback";
+import { notesSaves } from "../lib/saveQueue";
+import { stepMatch, transcriptMatches } from "../lib/search";
 import { currentIndex, speakerColor } from "../lib/timeline";
 import { S } from "../strings";
 import { Confirm } from "./Confirm";
@@ -30,6 +36,7 @@ const EXPORTS: { format: ExportFormat; label: string; ext: string }[] = [
   { format: "json", label: S.exportJson, ext: "json" },
 ];
 const NEW_SPEAKER = "__new__";
+const EMPTY_SEGMENTS: Segment[] = [];
 
 interface Props {
   meta: Meta;
@@ -39,28 +46,109 @@ interface Props {
   onTranscribe: (numSpeakers: number | null) => void;
   onDelete: () => void;
   onMetaChanged: (meta: Meta) => void;
-  onSegmentsChanged: () => void;
 }
 
-export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe, onDelete, onMetaChanged, onSegmentsChanged }: Props) {
+export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe, onDelete, onMetaChanged }: Props) {
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
   const [dialog, setDialog] = useState<"retranscribe" | "deleteAudio" | "delete" | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [speakers, setSpeakers] = useState<number | null>(meta.num_speakers);
   const [current, setCurrent] = useState(0);
   const [playing, setPlaying] = useState(false);
+  const [rate, setRate] = useState<PlaybackRate>(1);
+  const [query, setQuery] = useState("");
+  const [matchPosition, setMatchPosition] = useState(0);
   const [generatingNotes, setGeneratingNotes] = useState(false);
   const audio = useRef<HTMLAudioElement>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const segmentList = useRef<HTMLOListElement>(null);
+  const detailRequests = useRef(createLatestRequest());
+  const notesRevision = useRef(0);
   const titleId = useId();
 
+  function showDetail(next: MeetingDetail, notesAtRequest: number) {
+    setDetail((previous) => previous && notesAtRequest !== notesRevision.current
+      ? { ...next, notes: previous.notes }
+      : next);
+  }
+
+  async function refreshDetail() {
+    const isCurrent = detailRequests.current.start();
+    const notesAtRequest = notesRevision.current;
+    try {
+      await notesSaves.settled(meta.id);
+      if (!isCurrent()) return;
+      const next = await api.getMeeting(meta.id);
+      if (!isCurrent()) return;
+      showDetail(next, notesAtRequest);
+    } catch (error) {
+      if (isCurrent()) onError(error);
+    }
+  }
+
   useEffect(() => {
-    api.getMeeting(meta.id).then(setDetail).catch(onError);
+    refreshDetail();
+    return () => detailRequests.current.invalidate();
   }, [meta, settings]);
   useEvent(events.notesDone, (doneId) => {
-    if (doneId === meta.id) api.getMeeting(meta.id).then(setDetail).catch(onError);
+    if (doneId === meta.id) refreshDetail();
   });
 
+  function updateNotes(notes: StoredNotes) {
+    notesRevision.current += 1;
+    setDetail((previous) => previous && { ...previous, notes });
+  }
+
   const transcript = detail?.transcript;
+  const segments = transcript?.segments ?? EMPTY_SEGMENTS;
+  const matches = useMemo(() => transcriptMatches(segments, query), [segments, query]);
+  const matchedSegments = useMemo(() => new Set(matches), [matches]);
+  const position = Math.min(matchPosition, matches.length - 1);
+  const activeMatch = matches[position];
+
+  useEffect(() => {
+    if (activeMatch !== undefined) {
+      segmentList.current?.children[activeMatch]?.scrollIntoView({ block: "nearest" });
+    }
+  }, [activeMatch, query]);
+
+  const playFailed = useCallback((e: unknown) => {
+    if (!(e instanceof DOMException && e.name === "AbortError")) onError(S.audioUnavailable);
+  }, [onError]);
+
+  const toggle = useCallback(() => {
+    const player = audio.current;
+    if (!player) return;
+    if (player.paused) player.play().catch(playFailed);
+    else player.pause();
+  }, [playFailed]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector('[aria-modal="true"]')) return;
+      const target = e.target;
+      const blocked = target instanceof HTMLElement &&
+        (target.isContentEditable || target.closest("input, textarea, select, button, summary") !== null);
+      switch (transcriptShortcut(e, blocked)) {
+        case "search":
+          if (search.current) {
+            e.preventDefault();
+            search.current.focus();
+            search.current.select();
+          }
+          break;
+        case "play-pause":
+          if (audio.current) {
+            e.preventDefault();
+            toggle();
+          }
+          break;
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toggle]);
+
   if (detail?.transcript_error) {
     return (
       <StatusPane meta={meta} transcriptError={detail.transcript_error} onTranscribe={onTranscribe} onDelete={onDelete} />
@@ -81,17 +169,12 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
   const failedClips = transcript.segments.filter((s) => s.failed).length;
   const notesBusy = generatingNotes || detail.notes_busy;
 
-  const update = (request: Promise<MeetingDetail>) => request.then(setDetail).catch(onError);
-
-  function moveSegment(index: number, speaker: string | null) {
-    api
-      .moveSegment(id, index, speaker)
-      .then((d) => {
-        setDetail(d);
-        onSegmentsChanged();
-      })
-      .catch(onError);
+  function update(request: Promise<MeetingDetail>) {
+    const notesAtRequest = notesRevision.current;
+    return request.then((next) => showDetail(next, notesAtRequest)).catch(onError);
   }
+
+  const moveSegment = (index: number, speaker: string | null) => update(api.moveSegment(id, index, speaker));
 
   const editText = (index: number, text: string) => update(api.editSegmentText(id, index, text));
 
@@ -102,20 +185,34 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
     setCurrent(t);
   }
 
-  const playFailed = (e: unknown) => {
-    if (!(e instanceof DOMException && e.name === "AbortError")) onError(S.audioUnavailable);
-  };
-
   function play(start: number) {
     seek(start);
     audio.current?.play().catch(playFailed);
   }
 
-  function toggle() {
-    const player = audio.current;
-    if (!player) return;
-    if (player.paused) player.play().catch(playFailed);
-    else player.pause();
+  function changeRate(next: PlaybackRate) {
+    if (audio.current) {
+      audio.current.playbackRate = next;
+      setRate(next);
+    }
+  }
+
+  async function copyTranscript() {
+    try {
+      await copyMarkdown(transcriptToMarkdown({ title: meta.title, segments, speakers: detail?.speakers ?? [] }));
+      onNotice(S.transcriptCopied);
+    } catch {
+      onNotice(S.copyFailed);
+    }
+  }
+
+  function changeQuery(next: string) {
+    setQuery(next);
+    setMatchPosition(0);
+  }
+
+  function navigateMatches(direction: 1 | -1) {
+    setMatchPosition((previous) => stepMatch(previous, matches.length, direction));
   }
 
   async function exportAs(format: ExportFormat, ext: string) {
@@ -201,6 +298,11 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
           ref={audio}
           src={convertFileSrc(detail.audio_path)}
           preload="metadata"
+          onLoadedMetadata={(e) => { e.currentTarget.playbackRate = rate; }}
+          onRateChange={(e) => {
+            const next = playbackRate(e.currentTarget.playbackRate);
+            if (next !== undefined) setRate(next);
+          }}
           onTimeUpdate={(e) => setCurrent(e.currentTarget.currentTime)}
           onPlay={() => setPlaying(true)}
           onPause={() => setPlaying(false)}
@@ -213,8 +315,10 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
         duration={transcript.audio.duration_s}
         current={current}
         playing={playing}
+        rate={rate}
         onToggle={toggle}
         onSeek={seek}
+        onRateChange={changeRate}
         onRename={(label, name) => update(api.renameSpeaker(id, label, name))}
         unavailable={audioDeletedNote}
       />
@@ -227,17 +331,57 @@ export function TranscriptPane({ meta, settings, onError, onNotice, onTranscribe
           busy={notesBusy}
           onGenerating={setGeneratingNotes}
           onError={onError}
-          onChange={(notes) => setDetail((d) => d && { ...d, notes })}
+          onNotice={onNotice}
+          onChange={updateNotes}
         />
         <section className="transcript" aria-labelledby={titleId}>
-          <h2 id={titleId} className="section-title">{S.transcript}</h2>
-          <ol className="segments">
+          <div className="transcript-tools">
+            <div className="section-head">
+              <h2 id={titleId} className="section-title">{S.transcript}</h2>
+              <button className="btn btn-secondary compact" onClick={copyTranscript}>{S.copyTranscript}</button>
+            </div>
+            <div className="transcript-search" role="search" aria-label={S.searchTranscript}>
+              <input
+                ref={search}
+                className="search-input"
+                type="search"
+                aria-label={S.searchTranscript}
+                placeholder={S.searchTranscript}
+                value={query}
+                onChange={(e) => changeQuery(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    navigateMatches(e.shiftKey ? -1 : 1);
+                  } else if (e.key === "Escape" && query) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    changeQuery("");
+                  }
+                }}
+              />
+              {query.trim() && (
+                <span className="match-count" role="status">
+                  {matches.length === 0 ? S.noMatches : S.matchPosition(position + 1, matches.length)}
+                </span>
+              )}
+              <button className="icon-btn small" aria-label={S.previousMatch} title={S.previousMatch} disabled={matches.length < 2} onClick={() => navigateMatches(-1)}>
+                <Icon name="up" />
+              </button>
+              <button className="icon-btn small" aria-label={S.nextMatch} title={S.nextMatch} disabled={matches.length < 2} onClick={() => navigateMatches(1)}>
+                <Icon name="down" />
+              </button>
+            </div>
+          </div>
+          <ol className="segments" ref={segmentList}>
             {transcript.segments.map((seg, i) => (
               <SegmentRow
                 key={i}
                 seg={seg}
                 index={i}
                 current={i === playingIndex}
+                match={i === activeMatch ? "active" : matchedSegments.has(i) ? "match" : undefined}
                 color={colorOf.get(seg.speaker)}
                 speakers={detail.speakers}
                 canPlay={!audioDeleted}
@@ -292,6 +436,7 @@ interface RowProps {
   seg: Segment;
   index: number;
   current: boolean;
+  match: "active" | "match" | undefined;
   color: string | undefined;
   speakers: Speaker[];
   canPlay: boolean;
@@ -301,9 +446,12 @@ interface RowProps {
 }
 
 const SegmentRow = memo(
-  function SegmentRow({ seg, index, current, color, speakers, canPlay, onPlay, onMove, onEditText }: RowProps) {
+  function SegmentRow({ seg, index, current, match, color, speakers, canPlay, onPlay, onMove, onEditText }: RowProps) {
+    const className = ["segment", current && "current", match && "search-match", match === "active" && "active"]
+      .filter(Boolean)
+      .join(" ");
     return (
-      <li className={current ? "segment current" : "segment"}>
+      <li className={className}>
         <button
           className="timestamp"
           title={canPlay ? S.playFrom(formatTimestamp(seg.start)) : undefined}
@@ -355,7 +503,8 @@ const SegmentRow = memo(
       </li>
     );
   },
-  (a, b) => a.seg === b.seg && a.index === b.index && a.current === b.current && a.color === b.color && a.speakers === b.speakers && a.canPlay === b.canPlay,
+  (a, b) => a.seg === b.seg && a.index === b.index && a.current === b.current && a.match === b.match &&
+    a.color === b.color && a.speakers === b.speakers && a.canPlay === b.canPlay,
 );
 
 function Menu({ summary, summaryClass, label, children }: { summary: ReactNode; summaryClass: string; label?: string; children: ReactNode }) {

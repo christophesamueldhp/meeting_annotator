@@ -3,16 +3,17 @@ import { S } from "../strings";
 
 interface Props {
   title: string;
-  body: string;
+  body?: string;
   confirmLabel: string;
   danger?: boolean;
   focusCancel?: boolean;
+  confirmDisabled?: boolean;
   children?: ReactNode;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<void>;
   onCancel: () => void;
 }
 
-export function Confirm({ title, body, confirmLabel, danger, focusCancel = danger, children, onConfirm, onCancel }: Props) {
+export function Confirm({ title, body, confirmLabel, danger, focusCancel = danger, confirmDisabled, children, onConfirm, onCancel }: Props) {
   const [busy, setBusy] = useState(false);
   const titleId = useId();
 
@@ -28,7 +29,7 @@ export function Confirm({ title, body, confirmLabel, danger, focusCancel = dange
     <div className="overlay" role="dialog" aria-modal="true" aria-labelledby={titleId}>
       <div className="dialog">
         <h2 id={titleId} className="section-title">{title}</h2>
-        <p className="muted">{body}</p>
+        {body && <p className="muted">{body}</p>}
         {children}
         <div className="dialog-actions">
           <button className="btn btn-secondary" onClick={onCancel} autoFocus={focusCancel}>
@@ -36,12 +37,16 @@ export function Confirm({ title, body, confirmLabel, danger, focusCancel = dange
           </button>
           <button
             className={danger ? "btn btn-danger" : "btn btn-primary"}
-            onClick={() => {
+            onClick={async () => {
               setBusy(true);
-              onConfirm();
+              try {
+                await onConfirm();
+              } finally {
+                setBusy(false);
+              }
             }}
             autoFocus={!focusCancel}
-            disabled={busy}
+            disabled={busy || confirmDisabled}
           >
             {confirmLabel}
           </button>

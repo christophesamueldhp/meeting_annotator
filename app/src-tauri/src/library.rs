@@ -19,6 +19,7 @@ const NOTES: &str = "notes.json";
 pub const SYSTEM_AUDIO: &str = "system.wav";
 pub const PLAYBACK: &str = "playback.wav";
 const SECONDS_PER_DAY: u64 = 86_400;
+pub const STRIP_BUCKETS: usize = 48;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +56,8 @@ pub struct Meta {
     pub error: Option<String>,
     pub num_speakers: Option<usize>,
     pub speaker_names: BTreeMap<String, String>,
+    #[serde(default)]
+    pub speaker_strip: Option<Vec<Option<u8>>>,
     /// When the audio files were removed (unix seconds); the transcript and notes stay.
     #[serde(default)]
     pub audio_deleted_at: Option<u64>,
@@ -200,7 +203,12 @@ impl Library {
         self.create_with(title, source, audio_ext, original_name, status, |_| {})
     }
 
-    pub fn create_recording(&self, title: &str, online: bool) -> Result<Meta> {
+    pub fn create_recording(
+        &self,
+        title: &str,
+        online: bool,
+        consent_confirmed: bool,
+    ) -> Result<Meta> {
         self.create_with(
             title,
             Source::Recorded,
@@ -211,6 +219,7 @@ impl Library {
                 if online {
                     m.system_audio_file = Some(SYSTEM_AUDIO.into());
                 }
+                m.consent_confirmed_at = consent_confirmed.then_some(m.created_at);
             },
         )
     }
@@ -249,6 +258,7 @@ impl Library {
             error: None,
             num_speakers: None,
             speaker_names: BTreeMap::new(),
+            speaker_strip: None,
             audio_deleted_at: None,
             consent_confirmed_at: None,
         };
@@ -284,7 +294,7 @@ impl Library {
     }
 
     pub fn save(&self, meta: &Meta) -> Result<()> {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = crate::lock(&self.lock);
         self.save_locked(meta)
     }
 
@@ -296,7 +306,7 @@ impl Library {
     }
 
     fn update(&self, id: &str, f: impl FnOnce(&mut Meta)) -> Result<Meta> {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = crate::lock(&self.lock);
         let mut meta = self.load(id)?;
         f(&mut meta);
         self.save_locked(&meta)?;
@@ -327,7 +337,7 @@ impl Library {
     }
 
     pub fn queue_final_pass(&self, id: &str, num_speakers: Option<usize>) -> Result<Meta> {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = crate::lock(&self.lock);
         let mut meta = self.load(id)?;
         if !meta.can_transcribe() {
             bail!("The audio of this meeting was deleted, so it can't be transcribed again.");
@@ -344,13 +354,13 @@ impl Library {
     }
 
     pub fn final_pass_ended(&self, id: &str, end: PassEnd) -> Result<Meta> {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = crate::lock(&self.lock);
         let mut meta = self.load(id)?;
         let has_transcript = self.has_transcript(id);
         let (status, error) = match end {
             PassEnd::Done { duration_s } => {
-                if let Err(e) = self.mark_notes_outdated_locked(id) {
-                    eprintln!("meeting {id}: failed to mark notes outdated: {e:#}");
+                if self.mark_notes_outdated_locked(id).is_err() {
+                    crate::log::warn(&format!("meeting {id}: failed to mark notes outdated"));
                 }
                 meta.duration_s = duration_s;
                 meta.speaker_names.clear();
@@ -371,6 +381,12 @@ impl Library {
         };
         meta.status = status;
         meta.error = error;
+        if status == Status::Ready
+            && meta.speaker_strip.is_none()
+            && let Ok(Some(transcript)) = self.load_transcript(id)
+        {
+            meta.speaker_strip = Some(speaker_strip(&transcript, STRIP_BUCKETS));
+        }
         self.save_locked(&meta)?;
         Ok(meta)
     }
@@ -391,12 +407,49 @@ impl Library {
     }
 
     pub fn save_transcript(&self, id: &str, t: &Transcript) -> Result<()> {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = crate::lock(&self.lock);
         self.save_transcript_locked(id, t)
     }
 
     fn save_transcript_locked(&self, id: &str, t: &Transcript) -> Result<()> {
-        write_atomic(&self.dir(id)?.join(TRANSCRIPT), t.to_json().as_bytes())
+        let mut meta = self.load(id)?;
+        let strip = speaker_strip(t, STRIP_BUCKETS);
+        let changed = meta.speaker_strip.as_ref() != Some(&strip);
+        if changed && meta.speaker_strip.take().is_some() {
+            self.save_locked(&meta)?;
+        }
+        write_atomic(&self.dir(id)?.join(TRANSCRIPT), t.to_json().as_bytes())?;
+        if changed {
+            self.cache_strip(&mut meta, &strip);
+        }
+        Ok(())
+    }
+
+    pub fn backfill_speaker_strip(&self, id: &str) -> Result<Option<Vec<Option<u8>>>> {
+        let _guard = crate::lock(&self.lock);
+        let mut meta = self.load(id)?;
+        if meta.status != Status::Ready {
+            return Ok(None);
+        }
+        if meta.speaker_strip.is_some() {
+            return Ok(meta.speaker_strip);
+        }
+        let Some(transcript) = self.load_transcript(id)? else {
+            return Ok(None);
+        };
+        let strip = speaker_strip(&transcript, STRIP_BUCKETS);
+        self.cache_strip(&mut meta, &strip);
+        Ok(Some(strip))
+    }
+
+    fn cache_strip(&self, meta: &mut Meta, strip: &[Option<u8>]) {
+        meta.speaker_strip = Some(strip.to_vec());
+        if self.save_locked(meta).is_err() {
+            crate::log::warn(&format!(
+                "meeting {}: failed to cache speaker strip",
+                meta.id
+            ));
+        }
     }
 
     pub fn load_notes(&self, id: &str) -> Result<Option<StoredNotes>> {
@@ -411,7 +464,7 @@ impl Library {
     }
 
     pub fn save_notes(&self, id: &str, notes: &StoredNotes) -> Result<()> {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = crate::lock(&self.lock);
         self.save_notes_locked(id, notes)
     }
 
@@ -421,7 +474,7 @@ impl Library {
     }
 
     pub fn edit_notes(&self, id: &str, notes: annotator_core::notes::Notes) -> Result<StoredNotes> {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = crate::lock(&self.lock);
         let mut stored = self
             .load_notes(id)?
             .context("this meeting has no notes yet")?;
@@ -440,13 +493,13 @@ impl Library {
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = crate::lock(&self.lock);
         fs::remove_dir_all(self.dir(id)?)?;
         Ok(())
     }
 
     pub fn delete_audio(&self, id: &str) -> Result<Meta> {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = crate::lock(&self.lock);
         let mut meta = self.load(id)?;
         if meta.audio_deleted_at.is_some() {
             return Ok(meta);
@@ -490,8 +543,8 @@ impl Library {
             .iter()
             .filter_map(|m| match self.delete_audio(&m.id) {
                 Ok(meta) => Some(meta),
-                Err(e) => {
-                    eprintln!("deleting the audio of meeting {} failed: {e:#}", m.id);
+                Err(_) => {
+                    crate::log::warn(&format!("deleting the audio of meeting {} failed", m.id));
                     None
                 }
             })
@@ -516,11 +569,10 @@ impl Library {
         retention: Retention,
         now: u64,
     ) -> Result<(Settings, Vec<Meta>)> {
-        let settings = Settings {
-            retention,
-            retention_notice_answered: true,
-        };
-        settings.save(settings_path)?;
+        let settings = Settings::update(settings_path, |settings| {
+            settings.retention = retention;
+            settings.retention_notice_answered = true;
+        })?;
         let deleted = self.delete_due_audio(&settings, now);
         Ok((settings, deleted))
     }
@@ -557,11 +609,11 @@ impl Library {
                 }
                 _ => continue,
             };
-            if let Err(e) = result {
-                eprintln!(
-                    "recover_after_crash: failed to update meeting {}: {e:#}",
+            if result.is_err() {
+                crate::log::warn(&format!(
+                    "crash recovery failed to update meeting {}",
                     meta.id
-                );
+                ));
             }
         }
         Ok(())
@@ -572,7 +624,7 @@ impl Library {
         id: &str,
         edit: impl FnOnce(&mut Transcript) -> Result<()>,
     ) -> Result<Transcript> {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = crate::lock(&self.lock);
         let mut t = self
             .load_transcript(id)?
             .context("this meeting has no transcript yet")?;
@@ -788,6 +840,7 @@ pub(crate) mod tests {
         Settings {
             retention,
             retention_notice_answered: true,
+            ..Settings::default()
         }
     }
 
@@ -816,6 +869,7 @@ pub(crate) mod tests {
         let settings = Settings {
             retention: Retention::Days7,
             retention_notice_answered: false,
+            ..Settings::default()
         };
         assert!(lib.delete_due_audio(&settings, NOW).is_empty());
         assert!(lib.audio_path(&old).exists());
@@ -843,10 +897,24 @@ pub(crate) mod tests {
         let path = d.path().join("settings.json");
         let young = aged(&lib, Status::Ready, 3, true);
         let old = aged(&lib, Status::Ready, 8, true);
+        let preferences = Settings {
+            asr_lang: "en".into(),
+            glossary: vec!["Budi".into()],
+            mic_device: Some("Microphone".into()),
+            ..Settings::default()
+        };
+        preferences.clone().save_preferences(&path).unwrap();
         let (settings, deleted) = lib
             .answer_retention_notice(&path, Retention::Days7, NOW)
             .unwrap();
-        assert_eq!(settings, answered(Retention::Days7));
+        assert_eq!(
+            settings,
+            Settings {
+                retention: Retention::Days7,
+                retention_notice_answered: true,
+                ..preferences
+            }
+        );
         assert_eq!(Settings::load(&path), settings);
         assert_eq!(deleted.len(), 1);
         assert_eq!(deleted[0].id, old.id);
@@ -1190,18 +1258,65 @@ pub(crate) mod tests {
         let m = lib
             .create("T", Source::Recorded, "wav", None, Status::Ready)
             .unwrap();
-        lib.save_transcript(&m.id, &transcript(&["spk0", "spk1", "spk0"]))
-            .unwrap();
+        let original = transcript(&["spk0", "spk1", "spk0"]);
+        lib.save_transcript(&m.id, &original).unwrap();
+        let cached = lib.load(&m.id).unwrap().speaker_strip.unwrap();
+        assert_eq!(cached, speaker_strip(&original, STRIP_BUCKETS));
+        assert!(cached.contains(&Some(1)));
         lib.edit_transcript(&m.id, |t| {
             move_segment(t, 1, Some("spk0"), &BTreeMap::new())
         })
         .unwrap();
+        let moved = lib.load(&m.id).unwrap().speaker_strip.unwrap();
+        assert_ne!(moved, cached);
+        assert!(!moved.contains(&Some(1)));
         let t = lib
             .edit_transcript(&m.id, |t| set_text(t, 2, "  diperbaiki "))
             .unwrap();
         assert_eq!(lib.load_transcript(&m.id).unwrap().unwrap(), t);
+        assert_eq!(lib.load(&m.id).unwrap().speaker_strip, Some(moved));
         assert_eq!(t.segments[1].speaker, "spk0");
         assert_eq!(t.segments[2].text, "diperbaiki");
+    }
+
+    #[test]
+    fn failed_transcript_replacement_leaves_no_stale_strip() {
+        let (_d, lib) = lib();
+        let meta = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let before = transcript(&["spk0", "spk1"]);
+        lib.save_transcript(&meta.id, &before).unwrap();
+        let temporary_file = lib.root().join(&meta.id).join("transcript.json.tmp");
+        fs::create_dir(&temporary_file).unwrap();
+
+        let replacement = transcript(&["spk0", "spk0"]);
+        assert!(lib.save_transcript(&meta.id, &replacement).is_err());
+        assert_eq!(lib.load_transcript(&meta.id).unwrap(), Some(before.clone()));
+        assert_eq!(lib.load(&meta.id).unwrap().speaker_strip, None);
+        assert_eq!(
+            lib.backfill_speaker_strip(&meta.id).unwrap(),
+            Some(speaker_strip(&before, STRIP_BUCKETS))
+        );
+    }
+
+    #[test]
+    fn cancelling_a_final_pass_recovers_the_strip_for_a_legacy_transcript() {
+        let (_d, lib) = lib();
+        let meta = lib
+            .create("T", Source::Recorded, "wav", None, Status::Transcribing)
+            .unwrap();
+        let transcript = transcript(&["spk0", "spk1"]);
+        let path = lib.root().join(&meta.id).join(TRANSCRIPT);
+        fs::write(path, transcript.to_json()).unwrap();
+
+        let updated = lib.final_pass_ended(&meta.id, PassEnd::Cancelled).unwrap();
+        assert_eq!(updated.status, Status::Ready);
+        assert_eq!(
+            updated.speaker_strip,
+            Some(speaker_strip(&transcript, STRIP_BUCKETS))
+        );
+        assert_eq!(lib.load(&meta.id).unwrap(), updated);
     }
 
     #[test]
@@ -1403,6 +1518,7 @@ pub(crate) mod tests {
         }
         let t = transcript(&["spk0"]);
         lib.save_transcript(&m.id, &t).unwrap();
+        let m = lib.load(&m.id).unwrap();
         let notes = StoredNotes {
             notes: sample_notes(),
             model: "m".into(),
@@ -1497,15 +1613,26 @@ pub(crate) mod tests {
     #[test]
     fn a_meeting_about_to_be_recorded_has_a_system_track_only_when_online() {
         let (_d, lib) = lib();
-        let in_person = lib.create_recording("T", false).unwrap();
+        let in_person = lib.create_recording("T", false, false).unwrap();
         assert_eq!(in_person.consent_confirmed_at, None);
         assert_eq!(in_person.system_audio_file, None);
         assert_eq!(in_person.status, Status::Recording);
         assert_eq!(lib.load(&in_person.id).unwrap(), in_person);
 
-        let online = lib.create_recording("T", true).unwrap();
+        let online = lib.create_recording("T", true, false).unwrap();
         assert_eq!(online.system_audio_file.as_deref(), Some(SYSTEM_AUDIO));
         assert_eq!(lib.load(&online.id).unwrap(), online);
+    }
+
+    #[test]
+    fn confirmed_recordings_store_the_consent_timestamp() {
+        let (_dir, lib) = lib();
+        for online in [false, true] {
+            let m = lib.create_recording("T", online, true).unwrap();
+            let persisted = lib.load(&m.id).unwrap();
+            assert_eq!(persisted.consent_confirmed_at, Some(m.created_at));
+            assert!(m.created_at > 0);
+        }
     }
 
     #[test]
@@ -1539,7 +1666,7 @@ pub(crate) mod tests {
     #[test]
     fn a_recording_that_ended_is_saved_recovered_or_failed() {
         let (_d, lib) = lib();
-        let new = || lib.create_recording("T", true).unwrap();
+        let new = || lib.create_recording("T", true, false).unwrap();
 
         let saved = new();
         let m = lib
@@ -1577,7 +1704,7 @@ pub(crate) mod tests {
             RecordingEnd::Recovered { duration_s: 1.0 },
             RecordingEnd::Failed("x".into()),
         ] {
-            let m = lib.create_recording("T", true).unwrap();
+            let m = lib.create_recording("T", true, false).unwrap();
             let m = lib.recording_ended(&m.id, false, end.clone()).unwrap();
             assert!(!m.online(), "{end:?}");
         }
@@ -1707,13 +1834,13 @@ pub(crate) mod tests {
     #[test]
     fn a_meeting_sent_to_the_frontend_carries_answers_that_are_not_stored() {
         let (_d, lib) = lib();
-        let m = lib.create_recording("T", true).unwrap();
+        let m = lib.create_recording("T", true, false).unwrap();
         let sent = serde_json::to_value(MeetingView::from(m.clone())).unwrap();
         assert_eq!(sent["id"], m.id);
         assert_eq!(sent["online"], true);
         assert_eq!(sent["can_transcribe"], true);
 
-        let in_person = lib.create_recording("T", false).unwrap();
+        let in_person = lib.create_recording("T", false, false).unwrap();
         lib.recording_ended(
             &in_person.id,
             true,

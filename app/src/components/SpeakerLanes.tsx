@@ -1,6 +1,7 @@
 import { useMemo, useState, type KeyboardEvent, type MouseEvent } from "react";
 import type { Segment, Speaker } from "../api";
 import { formatTimestamp } from "../format";
+import { PLAYBACK_RATES, playbackRate, type PlaybackRate } from "../lib/playback";
 import { lanes, meetingLength, speakerColor, ticks } from "../lib/timeline";
 import { S } from "../strings";
 import { Icon } from "./Icon";
@@ -14,13 +15,15 @@ interface Props {
   duration: number;
   current: number;
   playing: boolean;
+  rate: PlaybackRate;
   onToggle: () => void;
   onSeek: (t: number) => void;
+  onRateChange: (rate: PlaybackRate) => void;
   onRename: (label: string, name: string) => void;
   unavailable?: string;
 }
 
-export function SpeakerLanes({ speakers, segments, duration, current, playing, onToggle, onSeek, onRename, unavailable }: Props) {
+export function SpeakerLanes({ speakers, segments, duration, current, playing, rate, onToggle, onSeek, onRateChange, onRename, unavailable }: Props) {
   const [editing, setEditing] = useState<string | null>(null);
   const off = unavailable !== undefined;
   const total = meetingLength(segments, duration);
@@ -65,6 +68,14 @@ export function SpeakerLanes({ speakers, segments, duration, current, playing, o
             <strong>{formatTimestamp(current)}</strong>
             <span className="muted">{S.ofTotal(formatTimestamp(total))}</span>
           </span>
+        )}
+        {!off && (
+          <select aria-label={S.playbackSpeed} value={rate} onChange={(e) => {
+            const next = playbackRate(Number(e.currentTarget.value));
+            if (next !== undefined) onRateChange(next);
+          }}>
+            {PLAYBACK_RATES.map((value) => <option key={value} value={value}>{value}×</option>)}
+          </select>
         )}
       </div>
       <div className="lanes">

@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::thread::JoinHandle;
 use std::time::Instant;
 
+use annotator_core::pipeline::CancelToken;
 use anyhow::Result;
 
 use crate::library::{Library, Meta, RecordingEnd};
@@ -28,13 +30,21 @@ impl Capture for Recorder {
     }
 }
 
-pub type Open<'a> =
-    &'a dyn Fn(&str, Track, &Path, Instant, Option<Arc<AtomicBool>>) -> Result<Box<dyn Capture>>;
+pub type Open<'a> = &'a dyn Fn(
+    &str,
+    Track,
+    &Path,
+    Instant,
+    Option<Arc<AtomicBool>>,
+    &CancelToken,
+) -> Result<Box<dyn Capture>>;
 
 pub struct Session {
     id: String,
     mic: Box<dyn Capture>,
     system: Option<Box<dyn Capture>>,
+    live_cancel: CancelToken,
+    live_workers: Vec<JoinHandle<()>>,
 }
 
 pub struct Stopped {
@@ -43,18 +53,31 @@ pub struct Stopped {
 }
 
 impl Session {
-    pub fn start(lib: &Library, title: &str, online: bool, open: Open) -> Result<(Self, Meta)> {
-        let meta = lib.create_recording(title, online)?;
-        match Self::open_tracks(lib, &meta, open) {
+    pub fn start(
+        lib: &Library,
+        title: &str,
+        online: bool,
+        consent_confirmed: bool,
+        open: Open,
+    ) -> Result<(Self, Meta)> {
+        let meta = lib.create_recording(title, online, consent_confirmed)?;
+        let live_cancel = CancelToken::default();
+        match Self::open_tracks(lib, &meta, open, &live_cancel) {
             Ok(session) => Ok((session, meta)),
             Err(e) => {
+                live_cancel.cancel();
                 let _ = lib.delete(&meta.id);
                 Err(e)
             }
         }
     }
 
-    fn open_tracks(lib: &Library, meta: &Meta, open: Open) -> Result<Self> {
+    fn open_tracks(
+        lib: &Library,
+        meta: &Meta,
+        open: Open,
+        live_cancel: &CancelToken,
+    ) -> Result<Self> {
         let t0 = Instant::now();
         let system_path = lib.system_audio_path(meta);
         let system_sound = system_path
@@ -66,11 +89,20 @@ impl Session {
             &lib.audio_path(meta),
             t0,
             system_sound.clone(),
+            live_cancel,
         )?;
         let system = match system_path {
-            Some(path) => match open(&meta.id, Track::System, &path, t0, system_sound) {
+            Some(path) => match open(
+                &meta.id,
+                Track::System,
+                &path,
+                t0,
+                system_sound,
+                live_cancel,
+            ) {
                 Ok(capture) => Some(capture),
                 Err(e) => {
+                    live_cancel.cancel();
                     let _ = mic.stop();
                     return Err(e);
                 }
@@ -81,6 +113,8 @@ impl Session {
             id: meta.id.clone(),
             mic,
             system,
+            live_cancel: live_cancel.clone(),
+            live_workers: Vec::new(),
         })
     }
 
@@ -96,9 +130,23 @@ impl Session {
         self.system.as_deref().map(Capture::device)
     }
 
+    pub fn cancel_live(&self) {
+        self.live_cancel.cancel();
+    }
+
+    pub fn start_live(&mut self, start: impl FnOnce(CancelToken) -> Vec<JoinHandle<()>>) {
+        self.live_workers.extend(start(self.live_cancel.clone()));
+    }
+
     fn stop_tracks(self) -> (Result<f64>, bool) {
+        self.cancel_live();
         let system = self.system.map(|c| (c.path().to_path_buf(), c.stop()));
         let mic = self.mic.stop();
+        for worker in self.live_workers {
+            if worker.join().is_err() {
+                crate::log::warn("live draft worker panicked");
+            }
+        }
         let system_kept =
             system.is_none_or(|(path, d)| d.is_ok_and(|d| d > 0.0) && recorder::has_sound(&path));
         (mic, system_kept)
@@ -168,6 +216,20 @@ mod tests {
 
     use crate::library::Status;
 
+    fn add_live_worker(session: &mut Session) -> Arc<AtomicBool> {
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = finished.clone();
+        session.start_live(|cancel| {
+            vec![std::thread::spawn(move || {
+                while !cancel.is_cancelled() {
+                    std::thread::park_timeout(std::time::Duration::from_millis(10));
+                }
+                worker_finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            })]
+        });
+        finished
+    }
+
     const SPEECH: &[i16] = &[0, 120, -80, 0];
     const ZEROS: &[i16] = &[0; 3_200];
 
@@ -190,6 +252,7 @@ mod tests {
         path: PathBuf,
         fails: bool,
         log: Arc<Mutex<Vec<String>>>,
+        live_cancel: CancelToken,
     }
 
     impl Capture for FakeCapture {
@@ -203,6 +266,7 @@ mod tests {
             }
         }
         fn stop(self: Box<Self>) -> Result<f64> {
+            assert!(self.live_cancel.is_cancelled());
             self.log
                 .lock()
                 .unwrap()
@@ -241,6 +305,7 @@ mod tests {
             path: &Path,
             t0: Instant,
             sound: Option<Arc<AtomicBool>>,
+            live_cancel: &CancelToken,
         ) -> Result<Box<dyn Capture>> {
             if self.fail_start == Some(track) {
                 anyhow::bail!("no device");
@@ -259,13 +324,18 @@ mod tests {
                 path: path.to_path_buf(),
                 fails: self.fail_stop == Some(track),
                 log: self.log.clone(),
+                live_cancel: live_cancel.clone(),
             }))
         }
 
         fn start(&self, lib: &Library, online: bool) -> Result<(Session, Meta)> {
-            Session::start(lib, "T", online, &|_id, track, path, t0, sound| {
-                self.open(track, path, t0, sound)
-            })
+            Session::start(
+                lib,
+                "T",
+                online,
+                true,
+                &|_id, track, path, t0, sound, cancel| self.open(track, path, t0, sound, cancel),
+            )
         }
 
         fn log(&self) -> Vec<String> {
@@ -336,8 +406,13 @@ mod tests {
     fn stopping_saves_the_recording_and_queues_the_final_pass() {
         let (_d, lib) = lib();
         let rig = Rig::new();
-        let (session, meta) = rig.start(&lib, true).unwrap();
+        let (mut session, meta) = rig.start(&lib, true).unwrap();
+        let live_finished = add_live_worker(&mut session);
+        let cancel = session.live_cancel.clone();
+        assert!(!cancel.is_cancelled());
         let stopped = session.stop(&lib, queue(&lib)).unwrap();
+        assert!(cancel.is_cancelled());
+        assert!(live_finished.load(std::sync::atomic::Ordering::SeqCst));
         assert!(stopped.queue_error.is_none());
         let saved = stopped.meta.unwrap();
         assert_eq!(
@@ -440,8 +515,13 @@ mod tests {
             system: ZEROS,
             ..Rig::new()
         };
-        let (session, meta) = rig.start(&lib, true).unwrap();
+        let (mut session, meta) = rig.start(&lib, true).unwrap();
+        let live_finished = add_live_worker(&mut session);
+        let cancel = session.live_cancel.clone();
+        assert!(!cancel.is_cancelled());
         session.save_on_exit(&lib).unwrap();
+        assert!(cancel.is_cancelled());
+        assert!(live_finished.load(std::sync::atomic::Ordering::SeqCst));
         let left = lib.load(&meta.id).unwrap();
         assert_eq!((left.status, left.duration_s), (Status::Recovered, 2.0));
         assert!(!left.online());

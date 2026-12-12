@@ -1,4 +1,4 @@
-import type { RecordingProblem } from "../api";
+import type { RecordingError, RecordingProblem } from "../api";
 import { S } from "../strings.ts";
 
 export interface Reaction {
@@ -20,6 +20,26 @@ export function reactTo(problem: RecordingProblem): Reaction {
   }
 }
 
+export function recordingStartReaction(id: string, errors: RecordingError[]): Reaction | null {
+  let reaction: Reaction | null = null;
+  for (const error of errors) {
+    if (error.id !== id) continue;
+    reaction = reactTo(error.problem);
+    if (reaction.stop) break;
+  }
+  return reaction;
+}
+
 export function isProblem(e: unknown): e is RecordingProblem {
-  return typeof e === "object" && e !== null && "kind" in e;
+  if (typeof e !== "object" || e === null || !("kind" in e)) return false;
+  switch (e.kind) {
+    case "mic_blocked":
+    case "system_blocked":
+    case "mic_silent":
+      return true;
+    case "other":
+      return "message" in e && typeof e.message === "string";
+    default:
+      return false;
+  }
 }

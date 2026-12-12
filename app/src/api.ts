@@ -12,10 +12,12 @@ export interface Meta {
   source: "recorded" | "imported";
   original_name: string | null;
   audio_file: string;
+  system_audio_file: string | null;
   status: Status;
   error: string | null;
   num_speakers: number | null;
   speaker_names: Record<string, string>;
+  speaker_strip: (number | null)[] | null;
   audio_deleted_at: number | null;
   consent_confirmed_at: number | null;
   online: boolean;
@@ -83,10 +85,28 @@ export interface MeetingDetail {
 }
 
 export type Retention = "days7" | "days30" | "days90" | "never";
+export type AsrLang = NotesLang | "auto";
 
 export interface Settings {
   retention: Retention;
   retention_notice_answered: boolean;
+  asr_lang: AsrLang;
+  glossary: string[];
+  mic_device: string | null;
+  system_device: string | null;
+  api_base_url: string | null;
+  local_live_draft: boolean;
+}
+
+export interface AudioDeviceInfo {
+  name: string;
+  is_default: boolean;
+  supports_input: boolean;
+}
+
+export interface AudioDevices {
+  inputs: AudioDeviceInfo[];
+  outputs: AudioDeviceInfo[];
 }
 
 export interface MissingModel {
@@ -139,6 +159,18 @@ export type RecordingProblem =
   | { kind: "mic_silent" }
   | { kind: "other"; message: string };
 
+export interface RecordingError {
+  id: string;
+  problem: RecordingProblem;
+}
+
+export type ApiKeySource = "keychain" | "env" | "none";
+
+export type ProcessingInfo =
+  | { provider: "Local"; api_key_stored: boolean; api_key_source: ApiKeySource }
+  | { provider: "OpenRouter"; api_key_stored: boolean; api_key_source: ApiKeySource }
+  | { provider: "Self-hosted"; host: string; api_key_stored: boolean; api_key_source: ApiKeySource };
+
 export function errorText(e: unknown): string {
   if (typeof e === "string") return e;
   if (e instanceof Error) return e.message;
@@ -148,11 +180,13 @@ export function errorText(e: unknown): string {
 export const api = {
   setupStatus: () => invoke<MissingModel[]>("setup_status"),
   downloadModels: () => invoke<void>("download_models"),
+  cancelDownload: () => invoke<void>("cancel_download"),
+  processingInfo: () => invoke<ProcessingInfo>("processing_info"),
   listMeetings: () => invoke<Meta[]>("list_meetings"),
   getMeeting: (id: string) => invoke<MeetingDetail>("get_meeting", { id }),
   meetingStrips: () => invoke<Record<string, (number | null)[]>>("meeting_strips"),
-  startRecording: (title: string, mode: RecordingMode) =>
-    invoke<RecordingStarted>("start_recording", { title, mode }),
+  startRecording: (title: string, mode: RecordingMode, consentConfirmed: boolean) =>
+    invoke<RecordingStarted>("start_recording", { title, mode, consentConfirmed }),
   stopRecording: (numSpeakers: number | null) => invoke<Meta | null>("stop_recording", { numSpeakers }),
   importAudio: (path: string) => invoke<Meta>("import_audio", { path }),
   transcribe: (id: string, numSpeakers: number | null) => invoke<Meta>("transcribe", { id, numSpeakers }),
@@ -168,14 +202,20 @@ export const api = {
   deleteAudio: (id: string) => invoke<Meta>("delete_audio", { id }),
   getSettings: () => invoke<Settings>("get_settings"),
   setRetention: (retention: Retention) => invoke<Settings>("set_retention", { retention }),
+  saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
+  setApiKey: (key: string) => invoke<void>("set_api_key", { key }),
+  clearApiKey: () => invoke<void>("clear_api_key"),
+  listAudioDevices: () => invoke<AudioDevices>("list_audio_devices"),
   retentionNoticeCounts: () => invoke<Record<Retention, number>>("retention_notice_counts"),
   answerRetentionNotice: (retention: Retention) => invoke<Settings>("answer_retention_notice", { retention }),
   exportMeeting: (id: string, format: ExportFormat, path: string) =>
     invoke<void>("export_meeting", { id, format, path }),
   generateNotes: (id: string, lang: NotesLang) => invoke<StoredNotes>("generate_notes", { id, lang }),
+  cancelNotes: (id: string) => invoke<void>("cancel_notes", { id }),
   saveNotes: (id: string, notes: Notes) => invoke<StoredNotes>("save_notes", { id, notes }),
   openMicSettings: () => invoke<void>("open_mic_settings"),
   openSystemAudioSettings: () => invoke<void>("open_system_audio_settings"),
+  openLogsFolder: () => invoke<void>("open_logs_folder"),
 };
 
 type Handler<T> = (value: T) => void;
@@ -186,10 +226,11 @@ export const events = {
   recordingLevel: (cb: Handler<Level>) => listen<Level>("recording-level", (e) => cb(e.payload)),
   liveDraft: (cb: Handler<DraftLine>) => listen<DraftLine>("live-draft", (e) => cb(e.payload)),
   liveDraftError: (cb: Handler<string>) => listen<string>("live-draft-error", (e) => cb(e.payload)),
-  recordingError: (cb: Handler<RecordingProblem>) => listen<RecordingProblem>("recording-error", (e) => cb(e.payload)),
+  recordingError: (cb: Handler<RecordingError>) => listen<RecordingError>("recording-error", (e) => cb(e.payload)),
   setupProgress: (cb: Handler<DownloadProgress>) =>
     listen<DownloadProgress>("setup-progress", (e) => cb(e.payload)),
   setupDone: (cb: Handler<null>) => listen<null>("setup-done", (e) => cb(e.payload)),
   setupError: (cb: Handler<string>) => listen<string>("setup-error", (e) => cb(e.payload)),
+  setupCancelled: (cb: Handler<null>) => listen<null>("setup-cancelled", (e) => cb(e.payload)),
   notesDone: (cb: Handler<string>) => listen<string>("notes-done", (e) => cb(e.payload)),
 };

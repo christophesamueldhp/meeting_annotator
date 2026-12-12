@@ -29,6 +29,8 @@ const SHAPES = {
     </>
   ),
   regenerate: <path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.5v3h-3" />,
+  up: <path d="m4 10 4-4 4 4" />,
+  down: <path d="m4 6 4 4 4-4" />,
 } satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof SHAPES;

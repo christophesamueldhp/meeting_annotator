@@ -3,13 +3,12 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use annotator_core::audio::{SAMPLE_RATE, StreamResampler};
 use anyhow::{Context, Result, anyhow, bail};
-use cpal::Sample;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use serde::Serialize;
@@ -37,7 +36,7 @@ pub struct WavSink {
     unflushed: usize,
     written: u64,
     t0: Option<Instant>,
-    live: Option<Sender<Vec<f32>>>,
+    live: Option<SyncSender<Vec<f32>>>,
 }
 
 impl WavSink {
@@ -66,7 +65,7 @@ impl WavSink {
         self
     }
 
-    pub fn with_live(mut self, live: Sender<Vec<f32>>) -> Self {
+    pub fn with_live(mut self, live: SyncSender<Vec<f32>>) -> Self {
         self.live = Some(live);
         self
     }
@@ -77,13 +76,13 @@ impl WavSink {
             let pad = vec![0.0; (lead.max(0.0) * SAMPLE_RATE as f64) as usize];
             self.append(&pad)?;
             if let Some(live) = &self.live {
-                let _ = live.send(pad);
+                let _ = live.try_send(pad);
             }
         }
         let pcm = self.resampler.push(mono)?;
         self.append(&pcm)?;
         if let Some(live) = &self.live {
-            let _ = live.send(pcm);
+            let _ = live.try_send(pcm);
         }
         Ok(())
     }
@@ -195,7 +194,7 @@ pub fn mix(a: &Path, b: &Path, out: &Path) -> Result<()> {
 }
 
 const PERMISSION_DENIED: &str = "microphone-permission-denied";
-const SYSTEM_PERMISSION_DENIED: &str = "system-audio-permission-denied";
+pub(crate) const SYSTEM_PERMISSION_DENIED: &str = "system-audio-permission-denied";
 const MIC_SILENT: &str = "microphone-silent";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -225,13 +224,86 @@ impl Problem {
 const LEVEL_INTERVAL: Duration = Duration::from_millis(100);
 const MIC_SILENCE_CHECK: Duration = Duration::from_secs(2);
 
-enum Msg {
+pub(crate) enum Msg {
     Audio(Vec<f32>),
     Error(String),
 }
 
+#[derive(Debug, Serialize)]
+pub struct AudioDeviceInfo {
+    pub name: String,
+    pub is_default: bool,
+    pub supports_input: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AudioDevices {
+    pub inputs: Vec<AudioDeviceInfo>,
+    pub outputs: Vec<AudioDeviceInfo>,
+}
+
+pub fn list_audio_devices() -> Result<AudioDevices> {
+    let host = cpal::default_host();
+    Ok(AudioDevices {
+        inputs: describe_devices(host.input_devices()?, host.default_input_device()),
+        outputs: describe_devices(host.output_devices()?, host.default_output_device()),
+    })
+}
+
+fn describe_devices(
+    devices: impl Iterator<Item = cpal::Device>,
+    default: Option<cpal::Device>,
+) -> Vec<AudioDeviceInfo> {
+    let default_id = default.and_then(|device| device.id().ok());
+    devices
+        .filter_map(|device| {
+            Some(AudioDeviceInfo {
+                name: device.description().ok()?.name().into(),
+                is_default: default_id
+                    .as_ref()
+                    .is_some_and(|id| device.id().is_ok_and(|device_id| device_id == *id)),
+                supports_input: device.supports_input(),
+            })
+        })
+        .collect()
+}
+
+fn preferred_or_default<T>(
+    preferred: Option<&str>,
+    find: impl FnOnce(&str) -> Option<T>,
+    default: impl FnOnce() -> Option<T>,
+    track: Track,
+) -> Option<T> {
+    if let Some(name) = preferred {
+        if let Some(device) = find(name) {
+            return Some(device);
+        }
+        crate::log::warn(&format!(
+            "{} device unavailable; using the system default",
+            track.name()
+        ));
+    }
+    default()
+}
+
+pub struct RecordingTrack<'a> {
+    pub kind: Track,
+    pub path: &'a Path,
+    pub preferred_device: Option<&'a str>,
+}
+
+enum InputStream {
+    Cpal {
+        _stream: cpal::Stream,
+    },
+    #[cfg(target_os = "macos")]
+    Tap {
+        _stream: crate::macos_tap::TapStream,
+    },
+}
+
 pub struct Recorder {
-    stream: cpal::Stream,
+    stream: InputStream,
     writer: JoinHandle<Result<f64>>,
     path: PathBuf,
     pub device: String,
@@ -239,77 +311,86 @@ pub struct Recorder {
 
 impl Recorder {
     pub fn start(
-        track: Track,
-        path: &Path,
+        input: RecordingTrack<'_>,
         t0: Instant,
-        live: Option<Sender<Vec<f32>>>,
+        live: Option<SyncSender<Vec<f32>>>,
         system_sound: Option<Arc<AtomicBool>>,
         on_level: impl Fn(f32) + Send + 'static,
         on_error: impl Fn(String) + Send + 'static,
     ) -> Result<Self> {
+        let RecordingTrack {
+            kind: track,
+            path,
+            preferred_device,
+        } = input;
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        if track == Track::System {
+            bail!(
+                "System audio recording is unavailable on this platform. Record with the microphone only."
+            );
+        }
         let host = cpal::default_host();
-        let device = match track {
-            Track::Mic => host
-                .default_input_device()
-                .context("No microphone found. Connect one and try again.")?,
-            // An input stream on an output device records it through a Core Audio process tap.
-            Track::System => host
-                .default_output_device()
-                .context("No sound output device found, so system audio can't be recorded.")?,
+        let default = || match track {
+            Track::Mic => host.default_input_device(),
+            Track::System => host.default_output_device(),
         };
+        let device = preferred_or_default(
+            preferred_device,
+            |name| {
+                let matches = |device: &cpal::Device| {
+                    device.description().is_ok_and(|desc| desc.name() == name)
+                };
+                default().filter(matches).or_else(|| match track {
+                    Track::Mic => host.input_devices().ok()?.find(matches),
+                    Track::System => host.output_devices().ok()?.find(matches),
+                })
+            },
+            default,
+            track,
+        )
+        .with_context(|| match track {
+            Track::Mic => "No microphone found. Connect one and try again.",
+            Track::System => "No sound output device found, so system audio can't be recorded.",
+        })?;
         let name = device
             .description()
             .map(|d| d.name().to_string())
             .unwrap_or_else(|_| track.name().into());
-        // cpal taps only output-only devices; on one that also has a microphone (USB headsets,
-        // AirPods) it would record that microphone instead of the system audio.
-        if track == Track::System && device.supports_input() {
-            bail!(
-                "System audio can't be recorded from {name} because it also has a microphone. \
-                 Switch the sound output to other speakers or headphones, or record in person."
-            );
-        }
-        let config = match track {
-            Track::Mic => device.default_input_config(),
-            Track::System => device.default_output_config(),
-        }
-        .map_err(|e| start_err(track, e))?;
-        let channels = config.channels() as usize;
-        let mut sink = WavSink::create(path, config.sample_rate())?.aligned_to(t0);
+        let (tx, rx) = mpsc::channel();
+        #[cfg(target_os = "macos")]
+        let native = if track == Track::System {
+            let device_id = if preferred_device == Some(name.as_str()) {
+                Some(device.id().map_err(|e| start_err(track, e))?)
+            } else {
+                None
+            };
+            Some(crate::macos_tap::Tap::open(
+                device_id.as_ref().map(cpal::DeviceId::id),
+            )?)
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
+        let (stream, rate, channels) = match native {
+            Some(tap) => {
+                let rate = tap.sample_rate;
+                (
+                    InputStream::Tap {
+                        _stream: tap.start(tx)?,
+                    },
+                    rate,
+                    1,
+                )
+            }
+            None => start_cpal(&device, track, tx)?,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (stream, rate, channels) = start_cpal(&device, track, tx)?;
+
+        let mut sink = WavSink::create(path, rate)?.aligned_to(t0);
         if let Some(live) = live {
             sink = sink.with_live(live);
         }
-        let (tx, rx) = mpsc::channel();
-        let err_tx = tx.clone();
-        let on_stream_error = move |e: cpal::Error| {
-            if e.kind() == cpal::ErrorKind::Xrun {
-                return;
-            }
-            let _ = err_tx.send(Msg::Error(format!("{} error: {e}", track.name())));
-        };
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => device.build_input_stream(
-                config.config(),
-                move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    let _ = tx.send(Msg::Audio(data.to_vec()));
-                },
-                on_stream_error,
-                None,
-            ),
-            cpal::SampleFormat::I16 => device.build_input_stream(
-                config.config(),
-                move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                    let _ = tx.send(Msg::Audio(
-                        data.iter().map(|s| s.to_sample::<f32>()).collect(),
-                    ));
-                },
-                on_stream_error,
-                None,
-            ),
-            other => bail!("Unsupported {} sample format {other:?}", track.name()),
-        }
-        .map_err(|e| start_err(track, e))?;
-        stream.play().map_err(|e| start_err(track, e))?;
         let writer = thread::spawn(move || {
             write_loop(
                 rx,
@@ -342,15 +423,104 @@ impl Recorder {
     }
 }
 
+fn start_cpal(
+    device: &cpal::Device,
+    track: Track,
+    tx: mpsc::Sender<Msg>,
+) -> Result<(InputStream, u32, usize)> {
+    let config = match track {
+        Track::Mic => device.default_input_config(),
+        Track::System => device.default_output_config(),
+    }
+    .map_err(|e| start_err(track, e))?;
+    let err_tx = tx.clone();
+    let on_stream_error = move |e: cpal::Error| {
+        if e.kind() == cpal::ErrorKind::Xrun {
+            return;
+        }
+        let _ = err_tx.send(Msg::Error(format!("{} error: {e}", track.name())));
+    };
+    // CPAL enables WASAPI loopback when building an input stream on a playback device.
+    let stream = match config.sample_format() {
+        cpal::SampleFormat::F32 => device.build_input_stream(
+            config.config(),
+            move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                let _ = tx.send(Msg::Audio(data.to_vec()));
+            },
+            on_stream_error,
+            None,
+        ),
+        cpal::SampleFormat::I16 => {
+            build_converting_stream::<i16>(device, config.config(), tx, on_stream_error)
+        }
+        #[cfg(target_os = "windows")]
+        cpal::SampleFormat::U8 => {
+            build_converting_stream::<u8>(device, config.config(), tx, on_stream_error)
+        }
+        #[cfg(target_os = "windows")]
+        cpal::SampleFormat::I24 => {
+            build_converting_stream::<cpal::I24>(device, config.config(), tx, on_stream_error)
+        }
+        #[cfg(target_os = "windows")]
+        cpal::SampleFormat::I32 => {
+            build_converting_stream::<i32>(device, config.config(), tx, on_stream_error)
+        }
+        #[cfg(target_os = "windows")]
+        cpal::SampleFormat::I64 => {
+            build_converting_stream::<i64>(device, config.config(), tx, on_stream_error)
+        }
+        #[cfg(target_os = "windows")]
+        cpal::SampleFormat::F64 => {
+            build_converting_stream::<f64>(device, config.config(), tx, on_stream_error)
+        }
+        other => bail!("Unsupported {} sample format {other:?}", track.name()),
+    }
+    .map_err(|e| start_err(track, e))?;
+    stream.play().map_err(|e| start_err(track, e))?;
+    Ok((
+        InputStream::Cpal { _stream: stream },
+        config.sample_rate(),
+        config.channels() as usize,
+    ))
+}
+
+fn build_converting_stream<T: cpal::SizedSample>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    tx: mpsc::Sender<Msg>,
+    on_error: impl FnMut(cpal::Error) + Send + 'static,
+) -> Result<cpal::Stream, cpal::Error>
+where
+    f32: cpal::FromSample<T>,
+{
+    device.build_input_stream(
+        config,
+        move |data: &[T], _| {
+            let _ = tx.send(Msg::Audio(
+                data.iter().map(|sample| sample.to_sample()).collect(),
+            ));
+        },
+        on_error,
+        None,
+    )
+}
+
 fn start_err(track: Track, e: cpal::Error) -> anyhow::Error {
     let denied = e.kind() == cpal::ErrorKind::PermissionDenied;
     match (track, denied) {
         (Track::Mic, true) => anyhow!(PERMISSION_DENIED),
         (Track::System, true) => anyhow!(SYSTEM_PERMISSION_DENIED),
         (Track::Mic, false) => anyhow!("Microphone error: {e}"),
+        #[cfg(target_os = "macos")]
         (Track::System, false) => {
-            anyhow!("System audio error: {e}. Online meetings need macOS 14.6 or later.")
+            anyhow!("System audio error: {e}")
         }
+        #[cfg(target_os = "windows")]
+        (Track::System, false) => anyhow!(
+            "System audio error: {e}. WASAPI loopback could not start on the sound output device."
+        ),
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        (Track::System, false) => anyhow!("System audio error: {e}"),
     }
 }
 
@@ -596,7 +766,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.wav");
         let t0 = Instant::now() - Duration::from_millis(600);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(32);
         let mut sink = WavSink::create(&path, 16_000)
             .unwrap()
             .aligned_to(t0)
@@ -620,7 +790,7 @@ mod tests {
     #[test]
     fn sink_forwards_16k_audio_to_the_live_channel() {
         let dir = tempfile::tempdir().unwrap();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(32);
         let mut sink = WavSink::create(&dir.path().join("a.wav"), 48_000)
             .unwrap()
             .with_live(tx);
@@ -631,12 +801,30 @@ mod tests {
         let forwarded: usize = rx.try_iter().map(|c| c.len()).sum();
         assert!((14_000..=16_000).contains(&forwarded), "{forwarded}");
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(32);
         drop(rx);
         let mut sink = WavSink::create(&dir.path().join("b.wav"), 16_000)
             .unwrap()
             .with_live(tx);
         sink.write(&sine(16_000, 0.1, 1)).unwrap();
+    }
+
+    #[test]
+    fn a_full_draft_channel_does_not_block_or_lose_recorded_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (done, result) = mpsc::sync_channel(1);
+        let writer = thread::spawn(move || {
+            let mut sink = WavSink::create(&path, 16_000).unwrap().with_live(tx);
+            for _ in 0..2 {
+                sink.write(&sine(16_000, 0.1, 1)).unwrap();
+            }
+            done.send(sink.finish().unwrap()).unwrap();
+        });
+        assert_eq!(result.recv_timeout(Duration::from_secs(2)).unwrap(), 0.2);
+        assert_eq!(rx.try_iter().count(), 1);
+        writer.join().unwrap();
     }
 
     #[test]
@@ -685,9 +873,40 @@ mod tests {
         assert!(mic.starts_with("Microphone error"), "{mic}");
         let system =
             start_err(Track::System, cpal::ErrorKind::DeviceNotAvailable.into()).to_string();
-        assert!(
-            system.starts_with("System audio error") && system.contains("14.6"),
-            "{system}"
+        assert!(system.starts_with("System audio error"), "{system}");
+        #[cfg(target_os = "windows")]
+        assert!(system.contains("WASAPI loopback"), "{system}");
+    }
+
+    #[test]
+    fn a_preferred_device_is_used_when_found_and_falls_back_when_missing() {
+        let find = |name: &str| (name == "USB").then_some("USB");
+        let default = || Some("default");
+        assert_eq!(
+            preferred_or_default(
+                Some("USB"),
+                find,
+                || panic!("default should not be needed"),
+                Track::Mic
+            ),
+            Some("USB")
+        );
+        assert_eq!(
+            preferred_or_default(Some("disconnected"), find, default, Track::System),
+            Some("default")
+        );
+        assert_eq!(
+            preferred_or_default(
+                None,
+                |_| panic!("no device was requested"),
+                default,
+                Track::Mic
+            ),
+            Some("default")
+        );
+        assert_eq!(
+            preferred_or_default(Some("disconnected"), find, || None, Track::Mic),
+            None
         );
     }
 

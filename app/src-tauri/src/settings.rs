@@ -1,7 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
-use anyhow::Result;
+use annotator_core::asr::{AsrOptions, Lang};
+use annotator_core::openrouter::ApiBaseUrl;
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::library::{Library, write_atomic};
@@ -28,12 +31,34 @@ impl Retention {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub retention: Retention,
     /// The first-launch retention notice was answered; no audio is deleted automatically before.
     pub retention_notice_answered: bool,
+    pub asr_lang: String,
+    pub glossary: Vec<String>,
+    pub mic_device: Option<String>,
+    pub system_device: Option<String>,
+    pub api_base_url: Option<String>,
+    #[serde(default)]
+    pub local_live_draft: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            retention: Retention::default(),
+            retention_notice_answered: false,
+            asr_lang: AsrOptions::default().lang.code().into(),
+            glossary: Vec::new(),
+            mic_device: None,
+            system_device: None,
+            api_base_url: None,
+            local_live_draft: false,
+        }
+    }
 }
 
 impl Settings {
@@ -42,13 +67,64 @@ impl Settings {
     }
 
     pub fn load(path: &Path) -> Self {
-        fs::read_to_string(path)
+        let mut settings: Self = fs::read_to_string(path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if Lang::parse(&settings.asr_lang).is_none() {
+            settings.asr_lang = Self::default().asr_lang;
+        }
+        settings.clean_glossary();
+        settings
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
+    pub fn asr_options(&self) -> AsrOptions {
+        AsrOptions {
+            lang: Lang::parse(&self.asr_lang).unwrap_or(AsrOptions::default().lang),
+            glossary: self.glossary.clone(),
+        }
+    }
+
+    fn clean_glossary(&mut self) {
+        self.glossary = self
+            .glossary
+            .iter()
+            .flat_map(|term| term.lines())
+            .map(str::trim)
+            .filter(|term| !term.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+
+    pub fn save_preferences(mut self, path: &Path) -> Result<Self> {
+        ensure!(
+            Lang::parse(&self.asr_lang).is_some(),
+            "Transcription language must be id, en, or auto."
+        );
+        self.clean_glossary();
+        self.api_base_url = self
+            .api_base_url
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+            .map(ApiBaseUrl::parse)
+            .transpose()?
+            .map(|url| url.as_str().to_owned());
+        Self::update(path, |current| {
+            self.retention_notice_answered = current.retention_notice_answered;
+            *current = self;
+        })
+    }
+
+    pub fn update(path: &Path, edit: impl FnOnce(&mut Self)) -> Result<Self> {
+        static WRITES: Mutex<()> = Mutex::new(());
+        let _guard = crate::lock(&WRITES);
+        let mut settings = Self::load(path);
+        edit(&mut settings);
+        settings.save(path)?;
+        Ok(settings)
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -67,6 +143,12 @@ mod tests {
         let defaults = Settings {
             retention: Retention::Days30,
             retention_notice_answered: false,
+            asr_lang: "id".into(),
+            glossary: vec![],
+            mic_device: None,
+            system_device: None,
+            api_base_url: None,
+            local_live_draft: false,
         };
         assert_eq!(Settings::load(&path), defaults);
         for broken in [
@@ -86,6 +168,12 @@ mod tests {
         let loaded = Settings::load(&path);
         assert_eq!(loaded.retention, Retention::Days7);
         assert!(!loaded.retention_notice_answered);
+        assert_eq!(loaded.asr_lang, "id");
+        assert!(loaded.glossary.is_empty());
+        assert_eq!(loaded.mic_device, None);
+        assert_eq!(loaded.system_device, None);
+        assert_eq!(loaded.api_base_url, None);
+        assert!(!loaded.local_live_draft);
     }
 
     #[test]
@@ -95,6 +183,7 @@ mod tests {
         let settings = Settings {
             retention: Retention::Never,
             retention_notice_answered: true,
+            ..Settings::default()
         };
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path), settings);
@@ -108,6 +197,46 @@ mod tests {
     }
 
     #[test]
+    fn preferences_validate_language_clean_glossary_and_preserve_the_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        Settings::update(&path, |s| s.retention_notice_answered = true).unwrap();
+        for (code, lang) in [("id", Lang::Id), ("en", Lang::En), ("auto", Lang::Auto)] {
+            let preferences = Settings {
+                retention: Retention::Days90,
+                asr_lang: code.into(),
+                glossary: vec!["  Budi  ".into(), "  \nCeiba\r\nHelix ".into()],
+                mic_device: Some("Microphone".into()),
+                system_device: Some("Speakers".into()),
+                ..Settings::default()
+            };
+            let saved = preferences.save_preferences(&path).unwrap();
+            assert!(saved.retention_notice_answered);
+            assert_eq!(saved.asr_options().lang, lang);
+            assert_eq!(saved.asr_options().glossary, ["Budi", "Ceiba", "Helix"]);
+            assert_eq!(Settings::load(&path), saved);
+        }
+        let previous = Settings::load(&path);
+        assert!(
+            Settings {
+                asr_lang: "fr".into(),
+                ..previous.clone()
+            }
+            .save_preferences(&path)
+            .is_err()
+        );
+        assert_eq!(Settings::load(&path), previous);
+        let updated = Settings::update(&path, |s| s.retention = Retention::Never).unwrap();
+        assert_eq!(
+            updated,
+            Settings {
+                retention: Retention::Never,
+                ..previous
+            }
+        );
+    }
+
+    #[test]
     fn periods_are_7_30_90_days_or_never() {
         let days = [
             Retention::Days7,
@@ -117,5 +246,44 @@ mod tests {
         ]
         .map(Retention::days);
         assert_eq!(days, [Some(7), Some(30), Some(90), None]);
+    }
+
+    #[test]
+    fn persists_the_custom_base_url_and_local_live_draft_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let saved = Settings {
+            api_base_url: Some("  http://models.internal:8000/v1/  ".into()),
+            local_live_draft: true,
+            ..Settings::default()
+        }
+        .save_preferences(&path)
+        .unwrap();
+        assert_eq!(
+            saved.api_base_url.as_deref(),
+            Some("http://models.internal:8000/v1")
+        );
+        assert!(saved.local_live_draft);
+        assert_eq!(Settings::load(&path), saved);
+
+        for rejected in ["file:///tmp/models", "https://key@host/v1", "missing host"] {
+            let invalid = Settings {
+                api_base_url: Some(rejected.into()),
+                ..saved.clone()
+            };
+            assert!(invalid.save_preferences(&path).is_err());
+            assert_eq!(Settings::load(&path), saved);
+        }
+
+        let cleared = Settings {
+            api_base_url: Some("   ".into()),
+            local_live_draft: false,
+            ..saved
+        }
+        .save_preferences(&path)
+        .unwrap();
+        assert_eq!(cleared.api_base_url, None);
+        assert!(!cleared.local_live_draft);
+        assert_eq!(Settings::load(&path), cleared);
     }
 }

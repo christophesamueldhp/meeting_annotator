@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 
-export function InlineInput({ initial, className, onDone }: { initial: string; className: string; onDone: (value: string) => void }) {
+export function InlineInput({ initial, className, label, onDone }: { initial: string; className: string; label?: string; onDone: (value: string) => void }) {
   const [value, setValue] = useState(initial);
   const finished = useRef(false);
   const finish = (v: string) => {
@@ -11,6 +11,7 @@ export function InlineInput({ initial, className, onDone }: { initial: string; c
   return (
     <input
       className={className}
+      aria-label={label}
       autoFocus
       value={value}
       onChange={(e) => setValue(e.target.value)}

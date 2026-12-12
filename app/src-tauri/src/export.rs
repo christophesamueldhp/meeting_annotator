@@ -1,5 +1,7 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use annotator_core::notes::Notes;
 use annotator_core::transcript::{Transcript, format_timestamp};
@@ -25,32 +27,56 @@ pub fn export(
     path: &Path,
 ) -> Result<()> {
     let t = named(meta, t);
-    match format {
+    write_atomic(path, |file| match format {
         Format::Markdown => {
             let body = match notes {
                 Some(n) => format!("{}\n## Transcript\n\n{}", n.to_markdown(), t.to_markdown()),
                 None => t.to_markdown(),
             };
-            fs::write(path, format!("# {}\n\n{body}", meta.title))
-                .with_context(|| format!("write {}", path.display()))?
+            write!(file, "# {}\n\n{body}", meta.title)?;
+            Ok(())
         }
         Format::Json => {
             let mut v = serde_json::to_value(&t)?;
             if let Some(n) = notes {
                 v["notes"] = serde_json::to_value(n)?;
             }
-            fs::write(path, serde_json::to_string_pretty(&v)?)
-                .with_context(|| format!("write {}", path.display()))?
+            serde_json::to_writer_pretty(file, &v)?;
+            Ok(())
         }
-        Format::Docx => {
-            let file = File::create(path).with_context(|| format!("write {}", path.display()))?;
-            docx(&meta.title, &t, notes)
-                .build()
-                .pack(file)
-                .map_err(|e| anyhow!("write {}: {e}", path.display()))?
+        Format::Docx => Ok(docx(&meta.title, &t, notes).build().pack(file)?),
+    })
+    .with_context(|| format!("write {}", path.display()))
+}
+
+fn write_atomic(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("missing export filename"))?;
+    let (tmp, mut file) = loop {
+        let mut tmp_name = name.to_os_string();
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        tmp_name.push(format!(".{}.{next}.tmp", std::process::id()));
+        let tmp = path.with_file_name(tmp_name);
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
         }
+    };
+    let result = (|| {
+        write(&mut file)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    Ok(())
+    result
 }
 
 fn heading(text: &str) -> Paragraph {
@@ -202,6 +228,36 @@ mod tests {
                 .contains(&format!("write {}", path.display())),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_partial_write_preserves_an_existing_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.md");
+        fs::write(&path, "previous export").unwrap();
+        let result = write_atomic(&path, |file| {
+            file.write_all(b"partial export")?;
+            assert_eq!(fs::read_to_string(&path)?, "previous export");
+            Err(anyhow!("interrupted"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "previous export");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn each_export_format_replaces_an_existing_file_in_one_rename() {
+        let (dir, m, t) = setup();
+        for format in [Format::Markdown, Format::Json, Format::Docx] {
+            let path = dir.path().join("existing");
+            fs::write(&path, "previous export").unwrap();
+            let mut previous = File::open(&path).unwrap();
+            export(&m, &t, None, format, &path).unwrap();
+            let mut old_contents = String::new();
+            previous.read_to_string(&mut old_contents).unwrap();
+            assert_eq!(old_contents, "previous export");
+            assert_ne!(fs::read(&path).unwrap(), b"previous export");
+        }
     }
 
     #[test]

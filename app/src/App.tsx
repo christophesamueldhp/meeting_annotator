@@ -7,10 +7,12 @@ import {
   type JobProgress,
   type Meta,
   type MissingModel,
+  type ProcessingInfo,
+  type RecordingError,
   type RecordingMode,
-  type Retention,
   type Settings,
 } from "./api";
+import { Confirm } from "./components/Confirm";
 import { MicBlocked, RecordingElsewhere, RecordingPane, SystemAudioBlocked } from "./components/RecordingPane";
 import { ProgressPane } from "./components/ProgressPane";
 import { RetentionNotice } from "./components/RetentionNotice";
@@ -21,8 +23,10 @@ import { StatusPane } from "./components/StatusPane";
 import { Toast } from "./components/Toast";
 import { TranscriptPane } from "./components/TranscriptPane";
 import { meetingTitle } from "./format";
+import { consentText } from "./lib/consent";
+import { createLatestRequest } from "./lib/latestRequest";
 import { choosePane } from "./lib/pane";
-import { isProblem, reactTo, type Reaction } from "./lib/recording";
+import { isProblem, reactTo, recordingStartReaction, type Reaction } from "./lib/recording";
 import type { Strip } from "./lib/timeline";
 import { S } from "./strings";
 import { useEvent } from "./useEvent";
@@ -40,14 +44,75 @@ function loadMode(): RecordingMode {
 
 export default function App() {
   const [missing, setMissing] = useState<MissingModel[] | null>(null);
+  const [ready, setReady] = useState(false);
   const [setupError, setSetupError] = useState<string | null>(null);
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [processing, setProcessing] = useState<ProcessingInfo | null>(null);
+  const [processingError, setProcessingError] = useState<string | null>(null);
+  const processingRequest = useRef(createLatestRequest());
   const check = useCallback(() => {
-    api.setupStatus().then(setMissing).catch((e) => setSetupError(errorText(e)));
+    return api.setupStatus().then((models) => {
+      setMissing(models);
+      if (models.length === 0) setReady(true);
+      setSetupError(null);
+    }).catch((e) => setSetupError(errorText(e)));
   }, []);
-  useEffect(check, [check]);
-  if (setupError) return <p className="empty error-text">{setupError}</p>;
-  if (missing === null) return null;
-  return missing.length > 0 ? <SetupScreen missing={missing} onDone={check} /> : <Main />;
+  useEffect(() => {
+    void check();
+    api.getSettings().then(setSettings).catch((e) => setSetupError(errorText(e)));
+  }, [check]);
+
+  async function refreshProcessing() {
+    const isCurrent = processingRequest.current.start();
+    setProcessing(null);
+    setProcessingError(null);
+    await api.processingInfo().then(
+      (info) => { if (isCurrent()) setProcessing(info); },
+      (e) => { if (isCurrent()) setProcessingError(errorText(e)); },
+    );
+  }
+
+  function openSettings() {
+    setSettingsOpen(true);
+    void refreshProcessing();
+  }
+
+  async function saveSettings(next: Settings) {
+    setSettings(await api.saveSettings(next));
+    await Promise.all([refreshProcessing(), check()]);
+    setSettingsOpen(false);
+  }
+
+  async function updateApiKey(key: string | null) {
+    await (key === null ? api.clearApiKey() : api.setApiKey(key));
+    await Promise.all([refreshProcessing(), check()]);
+  }
+
+  if (missing === null) return setupError ? <p className="empty error-text">{setupError}</p> : null;
+  return (
+    <>
+      {ready ? (
+        <Main settings={settings} onSettings={openSettings} onSettingsChange={setSettings} />
+      ) : (
+        <SetupScreen missing={missing} onDone={check} onSettings={openSettings} />
+      )}
+      {settingsOpen && settings && (
+        <SettingsDialog
+          settings={settings}
+          processing={processing}
+          processingError={processingError}
+          missingModels={ready ? missing : []}
+          onModelsDownloaded={check}
+          onSave={saveSettings}
+          onKeyChange={updateApiKey}
+          onOpenLogs={api.openLogsFolder}
+          onCancel={() => setSettingsOpen(false)}
+        />
+      )}
+      {setupError && <Toast message={setupError} onClose={() => setSetupError(null)} />}
+    </>
+  );
 }
 
 interface Recording {
@@ -59,19 +124,32 @@ interface Recording {
   speakers: number | null;
 }
 
-function Main() {
+interface RecordingConsent {
+  mode: RecordingMode;
+  info: ProcessingInfo;
+}
+
+function Main({ settings, onSettings, onSettingsChange }: {
+  settings: Settings | null;
+  onSettings: () => void;
+  onSettingsChange: (settings: Settings) => void;
+}) {
   const [meetings, setMeetings] = useState<Meta[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
+  const activeRecording = useRef<Recording | null>(null);
+  const starting = useRef<RecordingError[] | null>(null);
+  const [startingRecording, setStartingRecording] = useState(false);
+  const consentRequest = useRef(false);
+  const [consent, setConsent] = useState<RecordingConsent | null>(null);
   const [stopping, setStopping] = useState(false);
+  const isStopping = useRef(false);
   const [progress, setProgress] = useState<Record<string, JobProgress>>({});
   const [toast, setToast] = useState<string | null>(null);
   const [micBlocked, setMicBlocked] = useState(false);
   const [systemBlocked, setSystemBlocked] = useState(false);
   const [mode, setMode] = useState<RecordingMode>(loadMode);
-  const [strips, setStrips] = useState<Record<string, Strip>>({});
-  const [settings, setSettings] = useState<Settings | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [legacyStrips, setLegacyStrips] = useState<Record<string, Strip>>({});
   function changeMode(next: RecordingMode) {
     setMode(next);
     try {
@@ -85,40 +163,71 @@ function Main() {
     if (toast !== null) setToast(toast);
   }
   const fail = (e: unknown) => setToast(errorText(e));
-  const stripRequest = useRef(0);
-  const loadStrips = () => {
-    const request = ++stripRequest.current;
-    api
-      .meetingStrips()
-      .then((s) => request === stripRequest.current && setStrips(s))
-      .catch(fail);
-  };
-
   useEffect(() => {
-    api.listMeetings().then(setMeetings).catch(fail);
-    api.getSettings().then(setSettings).catch(fail);
-    loadStrips();
+    let active = true;
+    api.listMeetings().then(async (list) => {
+      if (!active) return;
+      setMeetings((previous) => {
+        const updated = new Set(previous.map((m) => m.id));
+        return [...previous, ...list.filter((m) => !updated.has(m.id))].sort(newestFirst);
+      });
+      if (list.some((m) => m.status === "ready" && m.speaker_strip === null)) {
+        const strips = await api.meetingStrips();
+        if (active) setLegacyStrips(strips);
+      }
+    }).catch((e) => {
+      if (active) fail(e);
+    });
+    return () => { active = false; };
   }, []);
   useEvent(events.meetingUpdated, (meta) => {
     setMeetings((list) => upsert(list, meta));
     if (meta.status === "queued") {
       setProgress(({ [meta.id]: _stale, ...rest }) => rest);
     }
-    if (meta.status === "ready") loadStrips();
   });
   useEvent(events.jobProgress, (p) => setProgress((all) => ({ ...all, [p.id]: p })));
-  useEvent(events.recordingError, (problem) => {
-    const reaction = reactTo(problem);
-    show(reaction);
-    if (reaction.stop) void stopRecording(recording?.speakers ?? null);
+  useEvent(events.recordingError, (event) => {
+    if (starting.current) {
+      starting.current.push(event);
+    } else if (event.id === activeRecording.current?.id) {
+      handleRecordingReaction(reactTo(event.problem));
+    }
   });
 
-  async function startRecording(recordMode: RecordingMode) {
+  function handleRecordingReaction(reaction: Reaction) {
+    show(reaction);
+    if (reaction.stop) void stopRecording(activeRecording.current?.speakers ?? null);
+  }
+
+  function updateRecording(next: Recording | null) {
+    activeRecording.current = next;
+    setRecording(next);
+  }
+
+  async function requestConsent(recordMode: RecordingMode) {
+    if (consentRequest.current || consent || starting.current || activeRecording.current || isStopping.current) return;
+    consentRequest.current = true;
+    try {
+      setConsent({ mode: recordMode, info: await api.processingInfo() });
+    } catch (e) {
+      fail(e);
+    } finally {
+      consentRequest.current = false;
+    }
+  }
+
+  async function startRecording(confirmed: RecordingConsent) {
+    if (starting.current || activeRecording.current || isStopping.current) return;
+    const earlyErrors: RecordingError[] = [];
+    starting.current = earlyErrors;
+    setStartingRecording(true);
+    setConsent(null);
     setMicBlocked(false);
     setSystemBlocked(false);
     try {
-      const started = await api.startRecording(meetingTitle(new Date()), recordMode);
-      setRecording({
+      const started = await api.startRecording(meetingTitle(new Date()), confirmed.mode, true);
+      updateRecording({
         id: started.meta.id,
         device: started.device,
         systemDevice: started.system_device,
@@ -127,25 +236,38 @@ function Main() {
         speakers: null,
       });
       setSelected(started.meta.id);
+      const reaction = recordingStartReaction(started.meta.id, earlyErrors);
+      if (reaction) handleRecordingReaction(reaction);
     } catch (e) {
       show(reactTo(isProblem(e) ? e : { kind: "other", message: errorText(e) }));
+    } finally {
+      starting.current = null;
+      setStartingRecording(false);
     }
   }
 
   async function stopRecording(numSpeakers: number | null) {
-    if (stopping) return;
+    if (isStopping.current) return;
+    isStopping.current = true;
+    const active = activeRecording.current;
+    const stoppedId = active?.id ?? meetings.find((m) => m.status === "recording")?.id;
     setStopping(true);
     try {
       const meta = await api.stopRecording(numSpeakers);
-      if (meta === null) setMeetings(await api.listMeetings());
-      if (recording?.systemDevice && meta && !meta.online) {
+      if (meta === null && stoppedId) {
+        setMeetings((list) => list.filter((m) => m.id !== stoppedId));
+        setSelected((id) => (id === stoppedId ? null : id));
+      }
+      if (active?.systemDevice && meta && !meta.online) {
         setToast(S.systemAudioMissing);
       }
     } catch (e) {
       fail(e);
+    } finally {
+      updateRecording(null);
+      isStopping.current = false;
+      setStopping(false);
     }
-    setRecording(null);
-    setStopping(false);
   }
 
   async function importFile() {
@@ -170,20 +292,11 @@ function Main() {
     try {
       await api.deleteMeeting(id);
       setMeetings((list) => list.filter((m) => m.id !== id));
-      setStrips(({ [id]: _gone, ...rest }) => rest);
+      setLegacyStrips(({ [id]: _gone, ...rest }) => rest);
       setSelected(null);
     } catch (e) {
       fail(e);
     }
-  }
-
-  async function saveRetention(retention: Retention) {
-    try {
-      setSettings(await api.setRetention(retention));
-    } catch (e) {
-      fail(e);
-    }
-    setSettingsOpen(false);
   }
 
   const meta = meetings.find((m) => m.id === selected);
@@ -196,7 +309,7 @@ function Main() {
       pane = (
         <SystemAudioBlocked
           onOpen={() => api.openSystemAudioSettings().catch(fail)}
-          onMicOnly={() => startRecording("in-person")}
+          onMicOnly={() => requestConsent("in-person")}
           onDismiss={() => setSystemBlocked(false)}
         />
       );
@@ -213,7 +326,7 @@ function Main() {
           live={recording.live}
           startedAt={recording.startedAt}
           speakers={recording.speakers}
-          onSpeakersChange={(n) => setRecording((r) => r && { ...r, speakers: n })}
+          onSpeakersChange={(n) => updateRecording({ ...recording, speakers: n })}
           onStop={stopRecording}
           stopping={stopping}
           onOpenSystemSettings={() => api.openSystemAudioSettings().catch(fail)}
@@ -237,7 +350,6 @@ function Main() {
           onTranscribe={(n) => transcribe(meta.id, n)}
           onDelete={() => remove(meta.id)}
           onMetaChanged={(m) => setMeetings((list) => upsert(list, m))}
-          onSegmentsChanged={loadStrips}
         />
       );
       break;
@@ -252,21 +364,29 @@ function Main() {
         meetings={meetings}
         selected={selected}
         recording={recording !== null}
+        starting={startingRecording || stopping || consent !== null}
         mode={mode}
         progress={progress}
-        strips={strips}
+        legacyStrips={legacyStrips}
         onSelect={setSelected}
         onModeChange={changeMode}
-        onRecord={() => startRecording(mode)}
+        onRecord={() => requestConsent(mode)}
         onImport={importFile}
-        onSettings={() => setSettingsOpen(true)}
+        onSettings={onSettings}
       />
       <main className="pane">{pane}</main>
-      {settingsOpen && settings && (
-        <SettingsDialog retention={settings.retention} onSave={saveRetention} onCancel={() => setSettingsOpen(false)} />
+      {consent && (
+        <Confirm
+          title={S.consentTitle}
+          body={consentText(consent.info)}
+          confirmLabel={S.consentConfirm}
+          focusCancel
+          onConfirm={() => startRecording(consent)}
+          onCancel={() => setConsent(null)}
+        />
       )}
       {settings && !settings.retention_notice_answered && (
-        <RetentionNotice retention={settings.retention} onAnswered={setSettings} onError={fail} />
+        <RetentionNotice retention={settings.retention} onAnswered={onSettingsChange} onError={fail} />
       )}
       {toast && <Toast message={toast} onClose={() => setToast(null)} />}
     </div>
@@ -274,5 +394,7 @@ function Main() {
 }
 
 function upsert(list: Meta[], meta: Meta): Meta[] {
-  return [meta, ...list.filter((m) => m.id !== meta.id)].sort((a, b) => Number(b.id) - Number(a.id));
+  return [meta, ...list.filter((m) => m.id !== meta.id)].sort(newestFirst);
 }
+
+const newestFirst = (a: Meta, b: Meta) => Number(b.id) - Number(a.id);
