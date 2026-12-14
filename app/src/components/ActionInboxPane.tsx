@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { InboxActionItem } from "../api";
+import { saveExportFile, type InboxActionItem } from "../api";
 import { formatLongDate, formatTimestamp } from "../format";
 import { inboxAssignees, inboxGroups, type InboxStatus } from "../lib/inbox";
 import { S } from "../strings";
@@ -23,12 +23,18 @@ interface Props {
   isToggleDisabled: (item: InboxActionItem) => boolean;
   onToggle: (item: InboxActionItem) => void;
   onOpenSource: (target: SourceTarget) => void;
+  onExport: (path: string) => Promise<number>;
+  onError: (error: unknown) => void;
+  onNotice: (message: string) => void;
 }
 
-export function ActionInboxPane({ items, openCount, loadState, onRetry, isToggleDisabled, onToggle, onOpenSource }: Props) {
+export function ActionInboxPane({
+  items, openCount, loadState, onRetry, isToggleDisabled, onToggle, onOpenSource, onExport, onError, onNotice,
+}: Props) {
   const [status, setStatus] = useState<InboxStatus>("open");
   const [assignee, setAssignee] = useState("all");
   const [query, setQuery] = useState("");
+  const [exporting, setExporting] = useState(false);
   const options = inboxAssignees(items);
   const selectedAssignee = options.find(({ value }) => value === assignee)?.value ?? "all";
   const groups = inboxGroups(items, { status, assignee: selectedAssignee, query });
@@ -40,16 +46,36 @@ export function ActionInboxPane({ items, openCount, loadState, onRetry, isToggle
     : selectedAssignee !== "all" || query.trim() ? S.inboxNoMatches
     : status === "completed" ? S.inboxNoneCompleted : S.inboxNoneOpen;
 
+  async function exportCalendar() {
+    setExporting(true);
+    try {
+      const path = await saveExportFile({
+        defaultPath: "action-items.ics", filters: [{ name: S.exportCalendar, extensions: ["ics"] }],
+      });
+      if (path) onNotice(S.calendarExported(await onExport(path)));
+    } catch (error) {
+      onError(error);
+    } finally {
+      setExporting(false);
+    }
+  }
+
   return (
     <div className="pane-body inbox">
       <header className="inbox-header">
         <h1>{S.actionInbox}</h1>
-        {loadState === "ready" && (
-          <div className="inbox-totals" aria-live="polite">
-            <span><b className="mono">{openCount}</b> {S.inboxOpen}</span>
-            <span><b className="mono">{items.length - openCount}</b> {S.inboxCompleted}</span>
-          </div>
-        )}
+        <div className="inbox-header-actions">
+          {loadState === "ready" && (
+            <div className="inbox-totals" aria-live="polite">
+              <span><b className="mono">{openCount}</b> {S.inboxOpen}</span>
+              <span><b className="mono">{items.length - openCount}</b> {S.inboxCompleted}</span>
+            </div>
+          )}
+          <button type="button" className="btn btn-secondary compact"
+            disabled={loadState !== "ready" || openCount === 0 || exporting} onClick={() => void exportCalendar()}>
+            <Icon name="export" size={14} />{S.inboxExport}
+          </button>
+        </div>
       </header>
 
       <div className="inbox-filters">

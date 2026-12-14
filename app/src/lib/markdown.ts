@@ -1,7 +1,7 @@
 import type { Notes, Segment, Speaker } from "../api";
-import { formatTimestamp } from "../format.ts";
+import { formatLongDate, formatTimestamp } from "../format.ts";
 import { S } from "../strings.ts";
-import { noteCitations } from "./noteItems.ts";
+import { keyedActions, noteCitations } from "./noteItems.ts";
 
 export function notesToMarkdown(notes: Notes): string {
   const h = S.notesHeadings[notes.lang];
@@ -61,6 +61,50 @@ export function notesToWhatsApp(notes: Notes, { title = "", segments = [] }: {
   ]));
 
   return sections.join("\n\n");
+}
+
+export function notesToEmail(notes: Notes, { title = "", createdAt, completedActions = [] }: {
+  title?: string;
+  createdAt?: number;
+  completedActions?: readonly string[];
+} = {}): string {
+  const headings = S.notesHeadings[notes.lang];
+  const labels = S.emailLabels[notes.lang];
+  const name = title.trim().replace(/\s+/gu, " ");
+  const date = createdAt === undefined ? "" : ` (${formatLongDate(createdAt, labels.dateLocale)})`;
+  const sections = [
+    `Subject: ${labels.subject}${name ? `: ${name}` : ""}${date}`,
+    labels.greeting,
+    labels.intro,
+  ];
+  const summary = notes.summary.trim();
+  if (summary) sections.push(`${headings.summary}\n${summary}`);
+  const decisions = notes.decisions.map((decision) => decision.trim()).filter(Boolean);
+  if (decisions.length > 0) sections.push([headings.decisions, ...decisions.map((decision) => `- ${decision}`)].join("\n"));
+
+  const groups = new Map<string | null, { assignee: string; tasks: string[] }>();
+  const completed = new Set(completedActions);
+  for (const { item, key } of keyedActions(notes.action_items)) {
+    const assignee = item.assignee?.trim() || null;
+    const groupKey = assignee?.toLowerCase() ?? null;
+    const group = groups.get(groupKey) ?? { assignee: assignee ?? labels.unassigned, tasks: [] };
+    const mark = completed.has(key) ? "[x]" : "[ ]";
+    const due = item.due?.trim();
+    group.tasks.push(`${mark} ${item.task.trim()}${due ? ` (${labels.due}: ${due})` : ""}`);
+    groups.set(groupKey, group);
+  }
+  if (groups.size > 0) {
+    const actionGroups = [...groups.values()].map(({ assignee, tasks }) => [assignee, ...tasks].join("\n"));
+    sections.push(`${labels.actions}\n${actionGroups.join("\n\n")}`);
+  }
+
+  if (notes.topics.length > 0) {
+    const topics = notes.topics.flatMap(({ title, points }) => [
+      `- ${title.trim()}`, ...points.map((point) => `  - ${point.trim()}`),
+    ]);
+    sections.push([labels.topics, ...topics].join("\n"));
+  }
+  return [...sections, labels.closing].join("\n\n");
 }
 
 export function transcriptToMarkdown({ title, segments, speakers }: {

@@ -105,6 +105,16 @@ fn transcript_import_and_export_formats_match_typescript() {
 }
 
 #[test]
+fn clip_and_calendar_export_commands_match_typescript() {
+    for call in [
+        r#"invoke<void>("export_audio_clip", { id, index, path })"#,
+        r#"invoke<number>("export_action_items_ics", { path, meetingId })"#,
+    ] {
+        assert!(API.contains(call), "Missing {call}");
+    }
+}
+
+#[test]
 fn recording_pause_commands_and_payload_match_typescript() {
     for call in [
         r#"invoke<RecordingPause>("pause_recording")"#,
@@ -228,6 +238,7 @@ fn serialized_payloads_match_typescript_fields() {
         version: 1,
         id: "1".into(),
         title: "Planning".into(),
+        tags: vec!["standup".into()],
         created_at: 1,
         duration_s: 25.0,
         source: Source::Recorded,
@@ -246,6 +257,7 @@ fn serialized_payloads_match_typescript_fields() {
     let serialized = to_value(&meeting_view).unwrap();
     assert_eq!(serialized["online"], json!(true));
     assert_eq!(serialized["can_transcribe"], json!(true));
+    assert_eq!(serialized["tags"], json!(["standup"]));
     assert_interface("Meta", meeting_view);
     assert_interface("Settings", Settings::default());
     assert_interface(
@@ -312,6 +324,7 @@ fn serialized_payloads_match_typescript_fields() {
             edited: false,
             outdated: false,
             redacted_items: 0,
+            focus: None,
         },
     );
     let devices = AudioDevices {
@@ -327,9 +340,10 @@ fn serialized_payloads_match_typescript_fields() {
 }
 
 #[test]
-fn note_templates_and_generation_match_typescript() {
-    assert!(API.contains(r#"invoke<StoredNotes>("generate_notes", { id, lang, template })"#));
+fn note_options_and_generation_match_typescript() {
+    assert!(API.contains(r#"invoke<StoredNotes>("generate_notes", { id, lang, template, focus })"#));
     assert!(API.contains("template: NoteTemplate;"));
+    assert!(API.contains("focus: string | null;"));
     let variants = API
         .split_once("export type NoteTemplate =")
         .unwrap()

@@ -3,15 +3,92 @@ use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use annotator_core::notes::Notes;
 use annotator_core::transcript::{Transcript, format_timestamp};
-use anyhow::{Context, Result, anyhow};
+use annotator_core::{audio, notes::Notes};
+use anyhow::{Context, Result, anyhow, ensure};
 use docx_rs::{Docx, Paragraph, Run};
 use serde::Deserialize;
 
-use crate::library::{AnnotationTag, MeetingAnnotations, Meta, named};
+use crate::inbox;
+use crate::library::{AnnotationTag, Library, MeetingAnnotations, Meta, Status, named};
 
 mod html;
+mod ics;
+
+pub fn export_segment_clip(lib: &Library, id: &str, index: usize, path: &Path) -> Result<()> {
+    let meta = lib.load(id)?;
+    ensure!(
+        meta.status != Status::Recording,
+        "This meeting is still recording."
+    );
+    ensure!(
+        meta.audio_deleted_at.is_none(),
+        "This meeting's audio was deleted."
+    );
+    ensure!(
+        !meta.audio_file.is_empty(),
+        "This meeting was imported without audio."
+    );
+    let playback = lib.playback_path(&meta);
+    ensure!(playback.is_file(), "This meeting's audio file is missing.");
+    let transcript = lib
+        .load_transcript(id)?
+        .context("This meeting has no transcript yet.")?;
+    let segment = transcript
+        .segments
+        .get(index)
+        .context("This transcript segment no longer exists.")?;
+    export_audio_clip(&playback, segment.start, segment.end, path)
+}
+
+pub fn export_audio_clip(source: &Path, start_s: f64, end_s: f64, path: &Path) -> Result<()> {
+    const PADDING_S: f64 = 0.35;
+    ensure!(
+        start_s.is_finite() && end_s.is_finite() && start_s >= 0.0 && end_s > start_s,
+        "This transcript segment has an invalid time range."
+    );
+    let (samples, sample_rate) = audio::decode_mono(source)?;
+    let rate = f64::from(sample_rate);
+    let duration_s = samples.len() as f64 / rate;
+    ensure!(
+        start_s < duration_s,
+        "This segment is outside the meeting audio."
+    );
+    let start = ((start_s - PADDING_S).max(0.0) * rate).floor() as usize;
+    let end = (((end_s + PADDING_S).min(duration_s) * rate).ceil() as usize).min(samples.len());
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    write_atomic(path, |file| {
+        let mut wav = hound::WavWriter::new(file, spec)?;
+        for &sample in &samples[start..end] {
+            wav.write_sample((sample.clamp(-1.0, 1.0) * 32768.0).round() as i16)?;
+        }
+        wav.finalize()?;
+        Ok(())
+    })
+    .with_context(|| format!("write {}", path.display()))
+}
+
+pub fn export_action_items(
+    lib: &Library,
+    meeting_id: Option<&str>,
+    now: u64,
+    path: &Path,
+) -> Result<usize> {
+    let items: Vec<_> = inbox::list_action_items(lib)?
+        .into_iter()
+        .filter(|item| !item.completed && meeting_id.is_none_or(|id| id == item.meeting_id))
+        .collect();
+    ensure!(!items.is_empty(), "No open action items to export.");
+    let calendar = ics::calendar(&items, now)?;
+    write_atomic(path, |file| Ok(file.write_all(calendar.as_bytes())?))
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(items.len())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -58,6 +135,9 @@ pub fn export(
         }
         Format::Json => {
             let mut v = serde_json::to_value(t)?;
+            if !meta.tags.is_empty() {
+                v["tags"] = serde_json::to_value(&meta.tags)?;
+            }
             if let Some(n) = notes {
                 v["notes"] = serde_json::to_value(n)?;
             }
@@ -288,6 +368,145 @@ mod tests {
         (dir, m, transcript(&["spk0", "spk0", "spk1"]))
     }
 
+    fn write_test_audio(path: &Path, sample: impl Fn(usize) -> f32) {
+        let mut wav = hound::WavWriter::create(
+            path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 8000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for index in 0..16_000 {
+            wav.write_sample(sample(index)).unwrap();
+        }
+        wav.finalize().unwrap();
+    }
+
+    #[test]
+    fn wav_clips_preserve_sample_rate_context_and_pcm_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("audio.wav");
+        let path = dir.path().join("clip.wav");
+        write_test_audio(&source, |index| match index {
+            0..5200 => 0.25,
+            5200..8000 => 0.5,
+            8000..12000 => -1.5,
+            12000..14800 => 1.5,
+            _ => -0.25,
+        });
+        export_audio_clip(&source, 1.0, 1.5, &path).unwrap();
+        let mut wav = hound::WavReader::open(&path).unwrap();
+        assert_eq!(
+            wav.spec(),
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 8000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            }
+        );
+        let pcm = wav.samples::<i16>().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(pcm.len(), 9600);
+        assert!(pcm[..2800].iter().all(|&sample| sample == 16_384));
+        assert!(pcm[2800..6800].iter().all(|&sample| sample == i16::MIN));
+        assert!(pcm[6800..].iter().all(|&sample| sample == i16::MAX));
+        drop(wav);
+        let (decoded, rate) = audio::decode_mono(&path).unwrap();
+        assert_eq!(rate, 8000);
+        assert_eq!(decoded.len() as f64 / f64::from(rate), 1.2);
+        assert_eq!(decoded[0], 0.5);
+        assert_eq!(decoded[2800], -1.0);
+
+        for (start, end, count, first, last) in [
+            (0.10, 0.25, 4800, 0.25, 0.25),
+            (1.75, 3.0, 4800, -1.0, -0.25),
+        ] {
+            export_audio_clip(&source, start, end, &path).unwrap();
+            let (samples, rate) = audio::decode_mono(&path).unwrap();
+            assert_eq!(rate, 8000);
+            assert_eq!(samples.len(), count);
+            assert_eq!(samples[0], first);
+            assert_eq!(samples[count - 1], last);
+        }
+        for (start, end) in [
+            (f64::NAN, 1.0),
+            (0.0, f64::INFINITY),
+            (-0.01, 0.5),
+            (0.5, 0.5),
+            (1.0, 0.5),
+            (2.0, 2.5),
+        ] {
+            assert!(export_audio_clip(&source, start, end, &path).is_err());
+        }
+        assert_eq!(hound::WavReader::open(path).unwrap().duration(), 4800);
+    }
+
+    #[test]
+    fn segment_export_uses_the_saved_online_playback_mix() {
+        let (dir, _, transcript) = setup();
+        let lib = Library::new(dir.path().join("meetings"));
+        let recording = lib.create_recording("Online", true, true).unwrap();
+        let meta = lib
+            .recording_ended(
+                &recording.id,
+                true,
+                crate::library::RecordingEnd::Recovered { duration_s: 2.0 },
+            )
+            .unwrap();
+        lib.save_transcript(&meta.id, &transcript).unwrap();
+        write_test_audio(&lib.audio_path(&meta), |_| -0.25);
+        let playback = lib.root().join(&meta.id).join(crate::library::PLAYBACK);
+        write_test_audio(&playback, |_| 0.25);
+        let path = dir.path().join("clip.wav");
+        export_segment_clip(&lib, &meta.id, 1, &path).unwrap();
+        let (samples, rate) = audio::decode_mono(&path).unwrap();
+        assert_eq!(rate, 8000);
+        assert_eq!(samples.len(), 10800);
+        assert!(samples.iter().all(|&sample| sample == 0.25));
+    }
+
+    #[test]
+    fn segment_export_rejects_unavailable_audio_and_unknown_segments() {
+        let (dir, recorded, transcript) = setup();
+        let lib = Library::new(dir.path().join("meetings"));
+        let imported = lib
+            .import_transcript("Captions", None, &transcript, Default::default())
+            .unwrap();
+        let recording = lib.create_recording("Live", false, true).unwrap();
+        let unavailable = lib
+            .create("Missing", Source::Imported, "mp3", None, Status::Ready)
+            .unwrap();
+        lib.save_transcript(&recorded.id, &transcript).unwrap();
+        write_test_audio(&lib.audio_path(&recorded), |_| 0.25);
+        let path = dir.path().join("clip.wav");
+        assert_eq!(
+            export_segment_clip(&lib, &recorded.id, 9, &path)
+                .unwrap_err()
+                .to_string(),
+            "This transcript segment no longer exists."
+        );
+        write_test_audio(&path, |_| 0.5);
+        let previous = fs::read(&path).unwrap();
+        let deleted = lib.delete_audio(&recorded.id).unwrap();
+        for (id, message) in [
+            (imported.id, "This meeting was imported without audio."),
+            (deleted.id, "This meeting's audio was deleted."),
+            (recording.id, "This meeting is still recording."),
+            (unavailable.id, "This meeting's audio file is missing."),
+        ] {
+            assert_eq!(
+                export_segment_clip(&lib, &id, 0, &path)
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+            assert_eq!(fs::read(&path).unwrap(), previous);
+        }
+    }
+
     #[test]
     fn markdown_has_title_and_names() {
         let (dir, m, t) = setup();
@@ -340,7 +559,8 @@ mod tests {
 
     #[test]
     fn json_uses_names() {
-        let (dir, m, t) = setup();
+        let (dir, mut m, t) = setup();
+        m.tags = vec!["standup".into(), "product".into()];
         let path = dir.path().join("out.json");
         export(
             &m,
@@ -351,8 +571,10 @@ mod tests {
             &path,
         )
         .unwrap();
-        let back: Transcript =
+        let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(json["tags"], serde_json::json!(["standup", "product"]));
+        let back: Transcript = serde_json::from_value(json).unwrap();
         let names: Vec<_> = back.segments.iter().map(|s| s.speaker.as_str()).collect();
         assert_eq!(names, ["Budi", "Budi", "Speaker 2"]);
     }
@@ -453,6 +675,71 @@ mod tests {
             }],
             topics: vec![],
         }
+    }
+
+    #[test]
+    fn calendar_export_scopes_open_actions_and_skips_outdated_notes() {
+        let (dir, first, transcript) = setup();
+        let lib = Library::new(dir.path().join("meetings"));
+        let second = lib
+            .import_transcript("Support", None, &transcript, Default::default())
+            .unwrap();
+        let outdated = lib
+            .import_transcript("Old notes", None, &transcript, Default::default())
+            .unwrap();
+        lib.save_transcript(&first.id, &transcript).unwrap();
+        let mut first_notes = notes();
+        first_notes.action_items[0].sources = vec![2];
+        let mut closed = first_notes.action_items[0].clone();
+        closed.task = "Completed follow-up".into();
+        first_notes.action_items.push(closed);
+        lib.edit_notes(&first.id, first_notes).unwrap();
+        let mut second_notes = notes();
+        second_notes.action_items[0].task = "Confirm availability".into();
+        lib.edit_notes(&second.id, second_notes).unwrap();
+        let mut outdated_notes = lib.edit_notes(&outdated.id, notes()).unwrap();
+        outdated_notes.outdated = true;
+        lib.save_notes(&outdated.id, &outdated_notes).unwrap();
+        lib.toggle_meeting_action(&first.id, r#"["Completed follow-up",0]"#.into())
+            .unwrap();
+        let path = dir.path().join("actions.ics");
+        let now = 1_709_251_200;
+
+        assert_eq!(export_action_items(&lib, None, now, &path).unwrap(), 2);
+        let all = fs::read_to_string(&path).unwrap().replace("\r\n ", "");
+        assert_eq!(all.matches("BEGIN:VEVENT\r\n").count(), 2);
+        assert!(all.contains("SUMMARY:Kirim deck (Budi)\r\n"));
+        assert!(all.contains("Transcript: [00:02]"));
+        assert!(all.contains("SUMMARY:Confirm availability (Budi)\r\n"));
+        assert!(!all.contains("Old notes"));
+        assert!(!all.contains("Completed follow-up"));
+
+        assert_eq!(
+            export_action_items(&lib, Some(&first.id), now, &path).unwrap(),
+            1
+        );
+        let single = fs::read_to_string(&path).unwrap();
+        assert_eq!(single.matches("BEGIN:VEVENT\r\n").count(), 1);
+        assert!(single.contains("SUMMARY:Kirim deck (Budi)"));
+        assert_eq!(
+            export_action_items(&lib, Some(&outdated.id), now, &path)
+                .unwrap_err()
+                .to_string(),
+            "No open action items to export."
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), single);
+        lib.toggle_meeting_action(&first.id, r#"["Kirim deck",0]"#.into())
+            .unwrap();
+        lib.toggle_meeting_action(&second.id, r#"["Confirm availability",0]"#.into())
+            .unwrap();
+        let empty = dir.path().join("empty.ics");
+        assert_eq!(
+            export_action_items(&lib, None, now, &empty)
+                .unwrap_err()
+                .to_string(),
+            "No open action items to export."
+        );
+        assert!(!empty.exists());
     }
 
     #[test]

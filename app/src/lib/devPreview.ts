@@ -10,8 +10,9 @@ import {
 } from "./annotations.ts";
 import { keyedActions } from "./noteItems.ts";
 import { activeElapsed, recordingClock, type RecordingClock } from "./recordingClock.ts";
-import { foldSearchText, parseMeetingQuery } from "./search.ts";
+import { parseMeetingQuery } from "./search.ts";
 import { cleanNotesPreferences, cleanRedactionTerms } from "./settings.ts";
+import { foldSearchText, matchesMeetingTags, normalizeTags } from "./tags.ts";
 import { FAILED_CLIP_TEXT } from "./transcriptEdits.ts";
 
 const now = Date.now();
@@ -208,8 +209,8 @@ function settingsDefaults(): Settings {
 
 let settings = settingsDefaults();
 
-function storedNotes(notes: Notes, edited: boolean, redacted_items = 0): StoredNotes {
-  return { notes: structuredClone(notes), created_at: epoch(), model: "Preview", edited, outdated: false, redacted_items };
+function storedNotes(notes: Notes, edited: boolean, redacted_items = 0, focus: string | null = null): StoredNotes {
+  return { notes: structuredClone(notes), created_at: epoch(), model: "Preview", edited, outdated: false, redacted_items, focus };
 }
 
 function outdatedNotes(stored: StoredNotes): StoredNotes {
@@ -238,13 +239,13 @@ function makeSegments(duration: number) {
   return sampleSegments.map(({ start, end, ...segment }) => ({ ...segment, start: start * duration / 1960, end: end * duration / 1960 }));
 }
 
-function detail(id: string, title: string, status: Meta["status"], created_at: number, duration_s: number, online: boolean): MeetingDetail {
+function detail(id: string, title: string, status: Meta["status"], created_at: number, duration_s: number, online: boolean, tags: string[] = []): MeetingDetail {
   const speakers = status === "ready" ? structuredClone(namedSpeakers) : [];
   const segments = status === "ready" ? makeSegments(duration_s) : [];
   const speaker_names = Object.fromEntries(speakers.map(({ label, name }) => [label, name]));
   return {
     meta: {
-      version: 1, id, title, created_at, duration_s, status, online, source: "recorded",
+      version: 1, id, title, tags, created_at, duration_s, status, online, source: "recorded",
       original_name: null, audio_file: "preview.wav", system_audio_file: online ? "preview-system.wav" : null,
       error: status === "failed" ? "The transcription provider did not respond. You can try again using the saved audio." : null,
       num_speakers: null, speaker_names, speaker_strip: segments.length ? strips(segments, duration_s, speakers) : null,
@@ -298,8 +299,27 @@ function get(id: string) {
   return meeting;
 }
 
+function listPreviewActionItems() {
+  const items: InboxActionItem[] = [];
+  const newest = [...meetings.values()].sort((a, b) => b.meta.created_at - a.meta.created_at);
+  for (const { meta, notes, transcript, annotations } of newest) {
+    if (!notes || notes.outdated) continue;
+    const segments = transcript?.segments ?? [];
+    for (const { item, key } of keyedActions(notes.notes.action_items)) {
+      const index = item.sources.find((index) => segments[index]);
+      items.push({
+        meeting_id: meta.id, meeting_title: meta.title, created_at: meta.created_at,
+        action_key: key, task: item.task, assignee: item.assignee, due: item.due,
+        completed: annotations.completedActions.includes(key),
+        segment_index: index ?? null, timestamp_s: index === undefined ? null : segments[index].start,
+      });
+    }
+  }
+  return items.sort((a, b) => Number(a.completed) - Number(b.completed));
+}
+
 if (view !== "empty") {
-  const primary = detail(primaryId, "Product sync · Onboarding pilot", "ready", epoch(today.getTime()), 1960, true);
+  const primary = detail(primaryId, "Product sync · Onboarding pilot", "ready", epoch(today.getTime()), 1960, true, ["standup", "product"]);
   const introduction = primary.transcript?.segments[2];
   if (introduction) {
     introduction.text = `Halo, saya Maya Chen dari tim riset. ${introduction.text}`;
@@ -308,7 +328,7 @@ if (view !== "empty") {
   }
   put(primary);
   put(detail(progressId, "Design review · Invite flow", "transcribing", epoch(today.getTime() - 4500_000), 1380, true));
-  const support = detail("preview-support", "Support handoff", "ready", epoch(now - 86_400_000), 1260, true);
+  const support = detail("preview-support", "Support handoff", "ready", epoch(now - 86_400_000), 1260, true, ["client", "support"]);
   const escalations = support.transcript?.segments[13];
   if (escalations) escalations.text = "Route billing escalations through the regional support desk.";
   const supportActions = [
@@ -323,7 +343,7 @@ if (view !== "empty") {
   );
   put(support);
   put(detail(failedId, "Interview · Workspace admins", "failed", epoch(now - 172_800_000), 960, false));
-  const research = detail("preview-research", "Research playback", "ready", epoch(now - 345_600_000), 1740, false);
+  const research = detail("preview-research", "Research playback", "ready", epoch(now - 345_600_000), 1740, false, ["product", "research"]);
   research.notes = storedNotes({
     ...sampleNotes, action_items: [
       { task: "Get pilot feedback on small screens.", assignee: "Maya Chen", due: "Tuesday", sources: [21] },
@@ -456,7 +476,7 @@ function setRecordingPause(paused: boolean): RecordingPause {
 const previewStarted = now - 252_000;
 const previewClock = recordingClock({ paused: false, elapsed_s: 252 });
 if (view === "recording") {
-  put(detail(recordingId, "Design sync · Pilot handoff", "recording", epoch(previewStarted), 0, true));
+  put(detail(recordingId, "Design sync · Pilot handoff", "recording", epoch(previewStarted), 0, true, ["standup", "product"]));
   simulateRecording(recordingId, previewClock, true);
 }
 
@@ -529,14 +549,15 @@ const searchPriority: Record<SearchKind, number> = {
 };
 
 function searchPreview(query: string, limit = 50): SearchHit[] {
-  const { tokens, tags } = parseMeetingQuery(query);
-  if ((!tags.length && !tokens.length) || limit <= 0) return [];
+  const { tokens, tags, meetingTags } = parseMeetingQuery(query);
+  if ((!tags.length && !tokens.length && !meetingTags.length) || limit <= 0) return [];
   const phrase = tokens.join(" ");
   type RankedHit = { hit: SearchHit; exact: boolean };
   const rank = (a: RankedHit, b: RankedHit) => Number(b.exact) - Number(a.exact)
     || searchPriority[a.hit.kind] - searchPriority[b.hit.kind] || b.hit.created_at - a.hit.created_at;
   const hits: RankedHit[] = [];
   for (const { meta, transcript, notes, annotations } of meetings.values()) {
+    if (!matchesMeetingTags(meta.tags, meetingTags)) continue;
     const segments = transcript?.segments ?? [];
     const evidence = (index: number) => {
       const segment = segments[index];
@@ -555,7 +576,9 @@ function searchPreview(query: string, limit = 50): SearchHit[] {
       const speaker = kind === "notes" ? "" : foldSearchText(target.speaker ?? "");
       const tag = kind === "marker" || kind === "bookmark" ? target.tag ?? null : null;
       const positions = tokens.map((token) => folded.indexOf(token));
-      if (tokens.some((token, index) => positions[index] < 0 && !speaker.includes(token) && !tag?.includes(token))) return;
+      const titleTags = kind === "title" ? meta.tags.map(foldSearchText) : [];
+      if (tokens.some((token, index) => positions[index] < 0 && !speaker.includes(token) && !tag?.includes(token)
+        && !titleTags.some((name) => name.includes(token)))) return;
       const found = positions.filter((index) => index >= 0);
       const first = found.length ? Math.min(...found) : 0;
       const chars = Array.from(text);
@@ -576,6 +599,7 @@ function searchPreview(query: string, limit = 50): SearchHit[] {
     }
 
     add("title", meta.title);
+    if (!tokens.length && !tags.length) continue;
     for (const name of new Set(Object.values(meta.speaker_names))) add("speaker", name, { speaker: name });
     if (!tags.length) {
       const first = hits.length;
@@ -603,9 +627,16 @@ function searchPreview(query: string, limit = 50): SearchHit[] {
   return hits.sort(rank).slice(0, Math.min(limit, 100)).map(({ hit }) => hit);
 }
 
-function previewRedactedItems() {
+function previewRedactedItems(focus: string | null = null) {
   const endpoint = URL.parse(settings.notes_api_base_url ?? settings.api_base_url ?? "https://openrouter.ai");
-  return settings.redact_pii_for_cloud && endpoint && !LOOPBACK_HOSTS.includes(endpoint.hostname) ? 3 : 0;
+  if (!settings.redact_pii_for_cloud || !endpoint || LOOPBACK_HOSTS.includes(endpoint.hostname)) return 0;
+  const text = focus?.toLowerCase() ?? "";
+  const values = new Set(text.match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}|\+?\d(?:[ .()-]*\d){7,}/g));
+  for (const term of settings.redaction_terms) {
+    const value = term.trim().toLowerCase();
+    if (value && text.includes(value)) values.add(value);
+  }
+  return 3 + values.size;
 }
 
 function previewAnswer(question: string, meetingId: string | null): QaAnswer {
@@ -733,24 +764,7 @@ export const demoApi: PreviewAPI = {
       [meta.id, annotationCount(annotations)])),
   }),
   searchMeetings: async (query, limit) => searchPreview(query, limit),
-  listActionItems: async () => {
-    const items: InboxActionItem[] = [];
-    const newest = [...meetings.values()].sort((a, b) => b.meta.created_at - a.meta.created_at);
-    for (const { meta, notes, transcript, annotations } of newest) {
-      if (!notes || notes.outdated) continue;
-      const segments = transcript?.segments ?? [];
-      for (const { item, key } of keyedActions(notes.notes.action_items)) {
-        const index = item.sources.find((index) => segments[index]);
-        items.push({
-          meeting_id: meta.id, meeting_title: meta.title, created_at: meta.created_at,
-          action_key: key, task: item.task, assignee: item.assignee, due: item.due,
-          completed: annotations.completedActions.includes(key),
-          segment_index: index ?? null, timestamp_s: index === undefined ? null : segments[index].start,
-        });
-      }
-    }
-    return items.sort((a, b) => Number(a.completed) - Number(b.completed));
-  },
+  listActionItems: async () => listPreviewActionItems(),
   toggleMeetingAction: async (id, actionKey) => {
     const meeting = get(id);
     meeting.annotations = toggleActionCompleted(meeting.annotations, actionKey);
@@ -804,6 +818,10 @@ export const demoApi: PreviewAPI = {
   renameMeeting: async (id, title) => {
     const meeting = get(id);
     return put({ ...meeting, meta: { ...meeting.meta, title } });
+  },
+  setMeetingTags: async (id, tags) => {
+    const meeting = get(id);
+    return put({ ...meeting, meta: { ...meeting.meta, tags: normalizeTags(tags) } });
   },
   renameSpeaker: async (id, label, name) => {
     const meeting = get(id);
@@ -922,16 +940,34 @@ export const demoApi: PreviewAPI = {
         return;
     }
   },
-  generateNotes: (id, lang, template) => {
+  exportAudioClip: async (id, index) => {
+    const { meta, transcript } = get(id);
+    if (meta.status === "recording") throw new Error(S.recordingElsewhere);
+    if (meta.audio_deleted_at !== null) throw new Error("This meeting's audio was deleted.");
+    if (!meta.audio_file) throw new Error(S.noImportedAudio);
+    if (!transcript) throw new Error(S.transcriptUnavailable);
+    requiredSegment(transcript.segments, index);
+  },
+  exportActionItemsIcs: async (_path, meetingId) => {
+    const count = listPreviewActionItems().filter(
+      (item) => !item.completed && (meetingId === null || item.meeting_id === meetingId),
+    ).length;
+    if (count === 0) throw new Error(S.noOpenActionsToExport);
+    return count;
+  },
+  generateNotes: (id, lang, template, focus) => {
     const meeting = get(id);
     const content = template === "general" ? sampleNotes : previewTemplates[template];
-    const redactedItems = previewRedactedItems();
+    const normalizedFocus = Array.from(focus?.split(/[\r\n]/).map((line) => line.trim()).filter(Boolean).join(" ") ?? "")
+      .slice(0, 400).join("").trimEnd() || null;
+    const summary = normalizedFocus ? `${content.summary} ${S.savedNotesFocus(normalizedFocus)}` : content.summary;
+    const redactedItems = previewRedactedItems(normalizedFocus);
     meeting.notes_busy = true;
     return new Promise((resolve, reject) => {
       notesCancels.set(id, () => reject("cancelled"));
       notesJobs.set(id, setTimeout(() => {
         meeting.notes_busy = false;
-        meeting.notes = storedNotes({ ...sampleNotes, ...content, lang, template }, false, redactedItems);
+        meeting.notes = storedNotes({ ...sampleNotes, ...content, summary, lang, template }, false, redactedItems, normalizedFocus);
         notesJobs.delete(id);
         notesCancels.delete(id);
         resolve(structuredClone(meeting.notes));

@@ -1,8 +1,8 @@
 import type { AnnotationTag, Meta, SearchHit, Segment } from "../api";
 import { createLatestRequest } from "./latestRequest.ts";
+import { foldSearchText, matchesMeetingTags } from "./tags.ts";
 
 const normalize = (text: string) => text.normalize().toLowerCase();
-export const foldSearchText = (text: string) => Array.from(text, (char) => char.toLowerCase()).join("");
 
 export interface SearchJump {
   hit: Pick<SearchHit, "meeting_id" | "kind" | "timestamp_s" | "segment_index">;
@@ -12,16 +12,21 @@ export interface SearchJump {
 export function parseMeetingQuery(query: string) {
   const tokens: string[] = [];
   const tags: AnnotationTag[] = [];
-  for (const token of foldSearchText(query).split(/\s+/u).filter(Boolean)) {
+  const meetingTags: string[] = [];
+  for (const token of foldSearchText(query).split(/\p{White_Space}+/u).filter(Boolean)) {
     switch (token) {
       case "#key": tags.push("key"); break;
       case "#decision": tags.push("decision"); break;
       case "#action": tags.push("action"); break;
       case "#question": tags.push("question"); break;
-      default: tokens.push(token);
+      default: {
+        const tag = token.startsWith("tag:") && token.slice(4).replace(/^#+/u, "");
+        if (tag) meetingTags.push(tag);
+        else tokens.push(token);
+      }
     }
   }
-  return { tokens, tags };
+  return { tokens, tags, meetingTags };
 }
 
 export function highlightSnippet(text: string, tokens: readonly string[]) {
@@ -73,14 +78,16 @@ export function createMeetingSearch(search: (query: string) => Promise<SearchHit
   };
 }
 
-export function filterMeetings<T extends Pick<Meta, "title" | "speaker_names">>(meetings: T[], query: string): T[] {
-  const { tokens, tags } = parseMeetingQuery(normalize(query));
+export function filterMeetings<T extends Pick<Meta, "title" | "speaker_names" | "tags">>(meetings: T[], query: string): T[] {
+  const { tokens, tags, meetingTags } = parseMeetingQuery(query);
   if (tags.length) return [];
-  if (!tokens.length) return meetings;
+  if (!tokens.length && !meetingTags.length) return meetings;
+  const words = tokens.map(normalize);
   return meetings.filter((meeting) =>
-    [meeting.title, ...Object.values(meeting.speaker_names)].some((text) => {
+    matchesMeetingTags(meeting.tags, meetingTags) &&
+    [[meeting.title, ...meeting.tags].join(" "), ...Object.values(meeting.speaker_names)].some((text) => {
       const folded = normalize(text);
-      return tokens.every((token) => folded.includes(token));
+      return words.every((token) => folded.includes(token));
     }),
   );
 }

@@ -22,8 +22,8 @@ export function formatDate(unixSeconds: number): string {
   return new Date(unixSeconds * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
 }
 
-export function formatLongDate(unixSeconds: number): string {
-  return new Date(unixSeconds * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+export function formatLongDate(unixSeconds: number, locale = "en-GB"): string {
+  return new Date(unixSeconds * 1000).toLocaleDateString(locale, { day: "numeric", month: "short", year: "numeric" });
 }
 
 export function formatTime(unixSeconds: number): string {

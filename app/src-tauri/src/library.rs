@@ -47,6 +47,8 @@ pub struct Meta {
     pub version: u32,
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub created_at: u64,
     pub duration_s: f64,
     pub source: Source,
@@ -77,6 +79,28 @@ impl Meta {
     pub fn can_transcribe(&self) -> bool {
         !self.audio_file.is_empty() && self.audio_deleted_at.is_none()
     }
+}
+
+pub fn normalize_tags(tags: &[String]) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for tag in tags {
+        let tag: String = tag
+            .trim_start_matches(|ch: char| ch == '#' || ch.is_whitespace())
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("-")
+            .chars()
+            .flat_map(char::to_lowercase)
+            .take(32)
+            .collect();
+        if !tag.is_empty() && !normalized.contains(&tag) {
+            normalized.push(tag);
+            if normalized.len() == 12 {
+                break;
+            }
+        }
+    }
+    normalized
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -142,6 +166,8 @@ pub struct StoredNotes {
     pub outdated: bool,
     #[serde(default)]
     pub redacted_items: usize,
+    #[serde(default)]
+    pub focus: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +369,7 @@ impl Library {
             version: 1,
             id,
             title: title.to_string(),
+            tags: Vec::new(),
             created_at: now.as_secs(),
             duration_s: 0.0,
             source,
@@ -415,6 +442,10 @@ impl Library {
 
     pub fn rename(&self, id: &str, title: &str) -> Result<Meta> {
         self.update(id, |m| m.title = title.to_string())
+    }
+
+    pub fn set_tags(&self, id: &str, tags: &[String]) -> Result<Meta> {
+        self.update(id, |meta| meta.tags = normalize_tags(tags))
     }
 
     pub fn recording_ended(&self, id: &str, system_kept: bool, end: RecordingEnd) -> Result<Meta> {
@@ -594,6 +625,7 @@ impl Library {
                     edited: true,
                     outdated: false,
                     redacted_items: 0,
+                    focus: None,
                 }
             }
         };
@@ -665,9 +697,10 @@ impl Library {
         Ok(())
     }
 
-    pub(crate) fn discard_unannotated_recording(&self, id: &str) -> Result<bool> {
+    pub(crate) fn discard_empty_recording(&self, id: &str) -> Result<bool> {
         let _guard = crate::lock(&self.lock);
-        let empty = self.load_annotations(id).is_ok_and(|data| data.is_empty());
+        let empty = self.load(id)?.tags.is_empty()
+            && self.load_annotations(id).is_ok_and(|data| data.is_empty());
         if empty {
             fs::remove_dir_all(self.dir(id)?)?;
         }
@@ -1518,6 +1551,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn normalizes_tags_and_limits_unicode_length_and_count() {
+        let long = "Å".repeat(40);
+        let tags = [
+            " # Product\tSync ",
+            "product-sync",
+            " # # ",
+            "###Équipe",
+            &long,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain((0..15).map(|index| format!("tag-{index}")))
+        .collect::<Vec<_>>();
+        let expected = ["product-sync".into(), "équipe".into(), "å".repeat(32)]
+            .into_iter()
+            .chain((0..9).map(|index| format!("tag-{index}")))
+            .collect::<Vec<_>>();
+        assert_eq!(normalize_tags(&tags), expected);
+        assert_eq!(normalize_tags(&expected), expected);
+    }
+
+    #[test]
+    fn tags_default_for_legacy_metadata_and_persist_across_updates() {
+        let (_dir, library) = lib();
+        let meeting = library.create_recording("Planning", false, true).unwrap();
+        let path = library.root().join(&meeting.id).join(META);
+        let mut legacy = serde_json::to_value(&meeting).unwrap();
+        legacy.as_object_mut().unwrap().remove("tags");
+        fs::write(&path, legacy.to_string()).unwrap();
+        assert!(library.load(&meeting.id).unwrap().tags.is_empty());
+
+        let previous = fs::File::open(&path).unwrap();
+        let tagged = library.set_tags(&meeting.id, &["#Standup".into()]).unwrap();
+        assert_eq!(tagged.tags, ["standup"]);
+        let old: serde_json::Value = serde_json::from_reader(previous).unwrap();
+        assert!(old.get("tags").is_none());
+        let reopened = Library::new(library.root());
+        assert_eq!(reopened.load(&meeting.id).unwrap(), tagged);
+        assert_eq!(
+            reopened.rename(&meeting.id, "Weekly").unwrap().tags,
+            tagged.tags
+        );
+        library.set_tags(&meeting.id, &[]).unwrap();
+        let untagged = reopened.load(&meeting.id).unwrap();
+        assert!(untagged.tags.is_empty());
+        assert_eq!(untagged.title, "Weekly");
+    }
+
+    #[test]
     fn transcript_roundtrip() {
         let (_d, lib) = lib();
         let m = lib
@@ -1561,6 +1643,7 @@ pub(crate) mod tests {
             edited: false,
             outdated: false,
             redacted_items: 0,
+            focus: Some("Budget risks".into()),
         };
         lib.save_notes(&m.id, &stored).unwrap();
         assert_eq!(lib.load_notes(&m.id).unwrap(), Some(stored.clone()));
@@ -1571,6 +1654,7 @@ pub(crate) mod tests {
         assert!(edited.edited);
         assert_eq!(edited.notes, changed);
         assert_eq!(edited.model, "m");
+        assert_eq!(edited.focus, stored.focus);
         assert_eq!(lib.load_notes(&m.id).unwrap(), Some(edited));
     }
 
@@ -1610,6 +1694,7 @@ pub(crate) mod tests {
             edited: true,
             outdated: false,
             redacted_items: 0,
+            focus: None,
         };
         lib.save_notes(&m.id, &stored).unwrap();
         lib.final_pass_ended(&m.id, PassEnd::Done { duration_s: 1.0 })
@@ -1621,7 +1706,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn older_notes_default_to_current_with_zero_redactions() {
+    fn older_notes_default_to_current_with_zero_redactions_and_no_focus() {
         let (dir, lib) = lib();
         let m = lib
             .create("T", Source::Recorded, "wav", None, Status::Ready)
@@ -1633,10 +1718,12 @@ pub(crate) mod tests {
             edited: false,
             outdated: false,
             redacted_items: 0,
+            focus: None,
         })
         .unwrap();
         old.as_object_mut().unwrap().remove("outdated");
         old.as_object_mut().unwrap().remove("redacted_items");
+        old.as_object_mut().unwrap().remove("focus");
         fs::write(
             dir.path().join("meetings").join(&m.id).join("notes.json"),
             old.to_string(),
@@ -1645,6 +1732,7 @@ pub(crate) mod tests {
         let stored = lib.load_notes(&m.id).unwrap().unwrap();
         assert!(!stored.outdated);
         assert_eq!(stored.redacted_items, 0);
+        assert_eq!(stored.focus, None);
     }
 
     #[test]
@@ -2232,6 +2320,7 @@ pub(crate) mod tests {
             edited: false,
             outdated: false,
             redacted_items: 0,
+            focus: None,
         };
         lib.save_notes(&m.id, &notes).unwrap();
 
@@ -2508,6 +2597,7 @@ pub(crate) mod tests {
                 edited: false,
                 outdated: false,
                 redacted_items: 0,
+                focus: None,
             },
         )
         .unwrap();

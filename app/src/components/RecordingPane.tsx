@@ -3,6 +3,7 @@ import { events, type AnnotationTag, type DraftLine, type MeetingAnnotations, ty
 import { formatClock, formatTimestamp } from "../format";
 import { activitySpans, addSample, litBars } from "../lib/activity";
 import { ANNOTATION_TAGS, addLiveMarker, appendScratchpadTimestamp, removeLiveMarker, setScratchpad } from "../lib/annotations";
+import type { CarryOverSources } from "../lib/carryOver";
 import { isEditingTarget } from "../lib/playback";
 import { activeElapsed, type RecordingClock } from "../lib/recordingClock";
 import { speakerColor } from "../lib/timeline";
@@ -11,14 +12,18 @@ import { useEvent } from "../useEvent";
 import { Icon } from "./Icon";
 import { MarkerList, TagPicker } from "./AnnotationControls";
 import { PaneHeader } from "./PaneHeader";
+import { Scratchpad } from "./Scratchpad";
 import { SpeakersSelect } from "./SpeakersSelect";
+import { TagEditor } from "./TagEditor";
 
 interface Props {
-  meetingId: string;
+  meeting: Meta;
+  tagSuggestions: readonly string[];
+  onTagsChange: (tags: string[]) => Promise<void>;
+  carryOver: CarryOverSources;
   visible: boolean;
   annotations: MeetingAnnotations | undefined;
   onAnnotationsChange: (id: string, edit: (data: MeetingAnnotations) => MeetingAnnotations) => void;
-  title: string;
   device: string;
   systemDevice: string | null;
   live: boolean;
@@ -105,11 +110,13 @@ const DraftLines = memo(function DraftLines({ lines, online, visible }: { lines:
 });
 
 export function RecordingPane({
-  meetingId,
+  meeting,
+  tagSuggestions,
+  onTagsChange,
+  carryOver,
   visible,
   annotations,
   onAnnotationsChange,
-  title,
   device,
   systemDevice,
   live,
@@ -125,6 +132,7 @@ export function RecordingPane({
   stopping,
   onOpenSystemSettings,
 }: Props) {
+  const { id: meetingId, title } = meeting;
   const online = systemDevice !== null;
   const paused = clock.kind === "paused";
   const [now, setNow] = useState(() => performance.now());
@@ -293,6 +301,7 @@ export function RecordingPane({
             <span className="rec-dot" aria-hidden="true" />{status}
           </span>
         </header>
+        <TagEditor tags={meeting.tags} suggestions={tagSuggestions} onSave={onTagsChange} />
         <div className="recording-console">
           <div className="recording-head">
             <div>
@@ -360,21 +369,14 @@ export function RecordingPane({
                 } : undefined} />
               )}
             </section>
-            <section className="live-scratchpad" aria-label={S.liveScratchpad}>
-              <div className="section-head">
-                <h2 className="section-title"><Icon name="edit" size={17} />{S.liveScratchpad}</h2>
+            <Scratchpad meeting={meeting} carryOver={carryOver} value={annotations?.scratchpad ?? ""} disabled={!canAnnotate}
+              live={{ inputRef: scratchpadInput, timestampButton: (
                 <button type="button" className="btn btn-mark compact mono" onClick={stampScratchpad}
                   disabled={!canTimestamp} aria-label={S.addTimestamp} title={S.addTimestamp}>
                   + [{formatTimestamp(elapsed)}]
                 </button>
-              </div>
-              <textarea ref={scratchpadInput} className="scratchpad-input" aria-label={S.liveScratchpad}
-                placeholder={S.scratchpadPlaceholder} rows={4} value={annotations?.scratchpad ?? ""}
-                readOnly={!canAnnotate} onChange={(event) => {
-                  const value = event.currentTarget.value;
-                  onAnnotationsChange(meetingId, (data) => setScratchpad(data, value));
-                }} />
-            </section>
+              ) }}
+              onUpdate={(update) => onAnnotationsChange(meetingId, (data) => setScratchpad(data, update(data.scratchpad)))} />
           </div>
           {live && (
             <section className="draft">

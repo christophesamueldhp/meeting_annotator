@@ -21,9 +21,10 @@ import {
   allAnnotationTimes, filterSegments, nearestSegmentIndex, removeLiveMarker, setSegmentBookmarkNote,
   setScratchpad, setSegmentBookmarkTag, toggleSegmentBookmark, type AnnotationTime,
 } from "../lib/annotations";
+import { glossaryTermKey, suggestGlossaryTerms } from "../lib/glossarySuggest";
 import { createLatestRequest } from "../lib/latestRequest";
 import { copyMarkdown, transcriptToMarkdown } from "../lib/markdown";
-import { addNoteItem, blankNotes } from "../lib/noteItems";
+import { addNoteItem, blankNotes, keyedActions } from "../lib/noteItems";
 import { annotatorShortcut, isEditingTarget, playbackRate, SEEK_STEP_S, shortcutTargetBlocked, transcriptShortcut, type PlaybackRate } from "../lib/playback";
 import { notesSaves } from "../lib/saveQueue";
 import { stepMatch, transcriptMatches, type SearchJump } from "../lib/search";
@@ -40,6 +41,8 @@ import { InlineInput } from "./InlineInput";
 import { NotesPanel } from "./NotesPanel";
 import { PaneHeader } from "./PaneHeader";
 import { Scratchpad } from "./Scratchpad";
+import { TagEditor } from "./TagEditor";
+import type { CarryOverSources } from "../lib/carryOver";
 import { SpeakerLanes } from "./SpeakerLanes";
 import { SpeakersSelect } from "./SpeakersSelect";
 import { StatusPane } from "./StatusPane";
@@ -61,8 +64,12 @@ type TranscriptJump =
 
 interface Props {
   meta: Meta;
+  tagSuggestions: readonly string[];
+  onTagsChange: (tags: string[]) => Promise<void>;
+  carryOver: CarryOverSources;
   searchJump: SearchJump | null;
   settings: Settings | null;
+  onAddGlossaryTerm: (term: string) => Promise<void>;
   annotations: MeetingAnnotations;
   onAnnotationsLoaded: (id: string, data: MeetingAnnotations) => void;
   onAnnotationsStored: (id: string, data: MeetingAnnotations) => void;
@@ -83,8 +90,8 @@ interface Props {
 }
 
 export function TranscriptPane({
-  meta, searchJump, settings, annotations, onAnnotationsLoaded, onAnnotationsStored, onAnnotationsChange,
-  onActionToggle, isActionToggleDisabled, onNotesChanged,
+  meta, tagSuggestions, onTagsChange, carryOver, searchJump, settings, annotations, onAnnotationsLoaded, onAnnotationsStored, onAnnotationsChange,
+  onActionToggle, isActionToggleDisabled, onNotesChanged, onAddGlossaryTerm,
   undoHistory, onUndoHistoryChange, pendingEdit, onTranscriptEdit, onFlushAnnotations,
   onError, onNotice, onTranscribe, onDelete, onMetaChanged,
 }: Props) {
@@ -105,6 +112,9 @@ export function TranscriptPane({
   const [matchPosition, setMatchPosition] = useState(0);
   const [generatingNotes, setGeneratingNotes] = useState(false);
   const [notesDraft, setNotesDraft] = useState<Notes | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [savingTerms, setSavingTerms] = useState<string[]>([]);
   const pendingNotes = useRef<Notes | null>(null);
   const audio = useRef<HTMLAudioElement>(null);
   const pendingSeek = useRef<number | null>(null);
@@ -118,6 +128,21 @@ export function TranscriptPane({
   const liveMarkersId = `${reviewId}-live-markers`;
   const titleId = `${panelIds.transcript}-heading`;
   const id = meta.id;
+  const glossary = settings?.glossary;
+  const glossaryKeys = new Set(glossary?.map(glossaryTermKey));
+  const visibleSuggestions = suggestions.filter((term) => !glossaryKeys.has(glossaryTermKey(term)));
+
+  async function addGlossaryTerm(term: string) {
+    setSavingTerms((pending) => [...pending, term]);
+    try {
+      await onAddGlossaryTerm(term);
+      setSuggestions((terms) => terms.filter((candidate) => candidate !== term));
+    } catch (error) {
+      onError(error);
+    } finally {
+      setSavingTerms((pending) => pending.filter((candidate) => candidate !== term));
+    }
+  }
 
   const showDetail = useCallback((next: MeetingDetail, notesAtRequest: number) => {
     onAnnotationsLoaded(id, next.annotations);
@@ -170,6 +195,8 @@ export function TranscriptPane({
   const notesBusy = generatingNotes || (detail?.notes_busy ?? false);
   const changingSegments = pendingEdit !== null && pendingEdit !== "text";
   const undoIndex = latestTextUndo(undoHistory, segments);
+  const exportSlug = meta.title.toLowerCase().normalize("NFC")
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, "-").replace(/^-|-$/g, "") || "meeting";
 
   function scrollSegment(index: number, smooth: boolean) {
     if (index < 0) return;
@@ -263,21 +290,19 @@ export function TranscriptPane({
 
   const moveSegment = useCallback((index: number, speaker: string | null) =>
     runEdit("text", () => api.moveSegment(id, index, speaker)), [id, runEdit]);
+  const saveTextEdit = useCallback(async (index: number, before: Segment, text: string) => {
+    const saved = await api.editSegmentText(id, index, text);
+    onUndoHistoryChange(id, (history) => pushTextUndo(history, { index, before, after: text }));
+    setSuggestions(suggestGlossaryTerms(before.text, text, glossary ?? []));
+    return saved;
+  }, [glossary, id, onUndoHistoryChange]);
   const editText = useCallback((index: number, before: Segment, text: string) =>
-    runEdit("text", async () => {
-      const next = await api.editSegmentText(id, index, text);
-      onUndoHistoryChange(id, (history) => pushTextUndo(history, { index, before, after: text }));
-      return next;
-    }), [id, onUndoHistoryChange, runEdit]);
+    runEdit("text", () => saveTextEdit(index, before, text)), [runEdit, saveTextEdit]);
   const splitSegment = useCallback((index: number, before: Segment, text: string, splitAt: number) =>
     runEdit({ kind: "split", index }, async (apply) => {
-      if (before.text !== text) {
-        const saved = await api.editSegmentText(id, index, text);
-        apply(saved);
-        onUndoHistoryChange(id, (history) => pushTextUndo(history, { index, before, after: text }));
-      }
+      if (before.text !== text) apply(await saveTextEdit(index, before, text));
       return api.splitSegment(id, index, splitAt);
-    }), [id, onUndoHistoryChange, runEdit]);
+    }), [id, runEdit, saveTextEdit]);
   const mergeSegment = useCallback((index: number) =>
     runEdit({ kind: "merge", index }, () => api.mergeSegment(id, index)), [id, runEdit]);
   const retrySegment = useCallback((index: number, hint: string) =>
@@ -289,6 +314,7 @@ export function TranscriptPane({
     void runEdit("text", async () => {
       const next = await api.editSegmentText(id, entry.index, entry.before.text, entry.before.failed);
       onUndoHistoryChange(id, (history) => history.slice(0, undoIndex));
+      setSuggestions([]);
       return next;
     });
   }
@@ -297,6 +323,25 @@ export function TranscriptPane({
     seek(start);
     audio.current?.play().catch(playFailed);
   }, [playFailed, seek]);
+
+  const exportClip = useCallback(async (index: number, start: number) => {
+    const seconds = Math.floor(start);
+    const minutes = Math.floor(seconds / 60).toString().padStart(2, "0");
+    const remainder = (seconds % 60).toString().padStart(2, "0");
+    setExporting(true);
+    try {
+      const path = await saveExportFile({
+        defaultPath: `${exportSlug}-${minutes}-${remainder}.wav`, filters: [{ name: S.clipFileType, extensions: ["wav"] }],
+      });
+      if (!path) return;
+      await api.exportAudioClip(id, index, path);
+      onNotice(S.exported(path));
+    } catch (error) {
+      onError(error);
+    } finally {
+      setExporting(false);
+    }
+  }, [id, exportSlug, onError, onNotice]);
 
   const saveNotes = useCallback((edit: (notes: Notes) => Notes, notice?: string) => {
     if (notesBusy || changingSegments) return;
@@ -458,14 +503,16 @@ export function TranscriptPane({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const scratchpad = <Scratchpad value={annotations.scratchpad} disabled={changingSegments}
+  const tagEditor = <TagEditor tags={meta.tags} suggestions={tagSuggestions} onSave={onTagsChange} />;
+  const scratchpad = <Scratchpad meeting={meta} carryOver={carryOver} value={annotations.scratchpad} disabled={changingSegments}
     reveal={searchJump?.hit.kind === "scratchpad" ? searchJump.sequence : undefined}
-    onChange={(value) => onAnnotationsChange((data) => setScratchpad(data, value))} />;
+    onUpdate={(update) => onAnnotationsChange((data) => setScratchpad(data, update(data.scratchpad)))} />;
   const notesPanel = detail && (
     <NotesPanel
       panelId={panelIds.notes}
       id={id}
       title={meta.title}
+      createdAt={meta.created_at}
       segments={segments}
       onJumpToSegment={jumpToSegment}
       onFlushAnnotations={onFlushAnnotations}
@@ -490,6 +537,7 @@ export function TranscriptPane({
     return (
       <StatusPane meta={meta} transcriptError={detail.transcript_error ?? S.transcriptUnavailable}
         onTranscribe={onTranscribe} onDelete={onDelete}>
+        {tagEditor}
         {notesRequested && detail.notes && notesPanel}
         {scratchpad}
       </StatusPane>
@@ -515,6 +563,9 @@ export function TranscriptPane({
         : S.audioKeptUntil(formatLongDate(detail.audio_deletion_at));
   const colorOf = new Map(detail.speakers.map((s, i) => [s.label, speakerColor(i)]));
   const failedClips = transcript.segments.filter((s) => s.failed).length;
+  const actions = notesDraft?.action_items ?? detail.notes?.notes.action_items ?? [];
+  const hasOpenActions = !detail.notes?.outdated &&
+    keyedActions(actions).some(({ key }) => !annotations.completedActions.includes(key));
 
   function changeRate(next: PlaybackRate) {
     if (audio.current) {
@@ -554,6 +605,22 @@ export function TranscriptPane({
     }
   }
 
+  async function exportCalendar() {
+    setExporting(true);
+    try {
+      const path = await saveExportFile({
+        defaultPath: `${exportSlug}-action-items.ics`, filters: [{ name: S.exportCalendar, extensions: ["ics"] }],
+      });
+      if (!path) return;
+      await notesSaves.settled(id);
+      await onFlushAnnotations();
+      onNotice(S.calendarExported(await api.exportActionItemsIcs(path, id)));
+    } catch (error) {
+      onError(error);
+    } finally {
+      setExporting(false);
+    }
+  }
 
   async function deleteAudio() {
     try {
@@ -601,6 +668,9 @@ export function TranscriptPane({
                 {x.label}
               </button>
             ))}
+            <button disabled={!hasOpenActions || notesBusy || changingSegments || exporting} onClick={() => void exportCalendar()}>
+              {S.exportCalendar}
+            </button>
           </Menu>
           <Menu summaryClass="icon-btn" label={S.shortcuts} summary={<Icon name="help" />}>
             <div className="shortcuts">
@@ -631,6 +701,7 @@ export function TranscriptPane({
           </Menu>
         </div>
       </header>
+      {tagEditor}
       {(meta.error || audioDeletionNote || failedClips > 0) && (
         <div className="review-notices">
           {meta.error && <p><Icon name="alert" size={14} />{meta.error}</p>}
@@ -782,6 +853,17 @@ export function TranscriptPane({
                 <Icon name="down" />
               </button>
             </div>
+            {visibleSuggestions.length > 0 && (
+              <div className="glossary-suggestions" role="group" aria-label={S.glossarySuggestions}>
+                <span role="status">{S.glossarySuggestions}</span>
+                {visibleSuggestions.map((term) => (
+                  <button key={term} type="button" className="filter-btn" disabled={savingTerms.includes(term)}
+                    onClick={() => addGlossaryTerm(term)}>+ {term}</button>
+                ))}
+                <button type="button" className="icon-btn small" aria-label={S.dismissGlossarySuggestions}
+                  onClick={() => setSuggestions([])}><Icon name="close" size={14} /></button>
+              </div>
+            )}
           </div>
           <div className="transcript-results">
             {visible.length === 0 && <p className="transcript-empty muted">{S.noMatchingSegments}</p>}
@@ -805,6 +887,8 @@ export function TranscriptPane({
                   onSplit={splitSegment}
                   onMerge={i + 1 < segments.length ? mergeSegment : undefined}
                   onRetry={hasAudio && meta.can_transcribe ? retrySegment : undefined}
+                  onExportClip={hasAudio ? exportClip : undefined}
+                  exporting={exporting}
                   pendingEdit={pendingEdit}
                   bookmark={bookmarks.get(i)}
                   onBookmark={toggleBookmark}
@@ -875,6 +959,8 @@ interface RowProps {
   onSplit: (index: number, before: Segment, text: string, offset: number) => Promise<boolean>;
   onMerge: ((index: number) => Promise<boolean>) | undefined;
   onRetry: ((index: number, hint: string) => Promise<boolean>) | undefined;
+  onExportClip: ((index: number, start: number) => Promise<void>) | undefined;
+  exporting: boolean;
   pendingEdit: PendingTranscriptEdit | null;
   bookmark: SegmentBookmark | undefined;
   onBookmark: (index: number) => void;
@@ -886,7 +972,7 @@ interface RowProps {
 
 const SegmentRow = memo(function SegmentRow({
   seg, index, current, playing, searchTarget, match, query, color, speakers, canPlay, onPlay, onMove, onEditText, onSplit,
-  onMerge, onRetry, pendingEdit, bookmark, onBookmark, onTag, onNote, onPromote, notesBusy,
+  onMerge, onRetry, onExportClip, exporting, pendingEdit, bookmark, onBookmark, onTag, onNote, onPromote, notesBusy,
 }: RowProps) {
   const edited = useRef<{ original: string; text: string } | null>(null);
   const editor = useRef<HTMLDivElement>(null);
@@ -1093,10 +1179,12 @@ const SegmentRow = memo(function SegmentRow({
               onClick={() => onPromote(index, quote(), "decision")}><Icon name="arrow" size={13} />Decision</button>
             <button className="annotation-action" aria-label={S.promoteAction} title={S.promoteAction} disabled={editBlocked || seg.failed || !seg.text.trim()}
               onClick={() => onPromote(index, quote(), "action")}><Icon name="arrow" size={13} />Action</button>
-            {(onMerge || onRetry && !seg.failed) && (
+            {(onMerge || onRetry && !seg.failed || onExportClip) && (
               <Menu summaryClass="annotation-action segment-actions" label={S.segmentActions} summary={<Icon name="more" size={14} />}>
                 {onMerge && <button disabled={editBlocked} onClick={() => void onMerge(index)}>{S.mergeWithNext}</button>}
                 {onRetry && !seg.failed && <button disabled={editBlocked || retryOpen} onClick={() => setRetryOpen(true)}>{S.retryClip}</button>}
+                {onExportClip && <button disabled={pendingEdit !== null || exporting}
+                  onClick={() => void onExportClip(index, seg.start)}>{S.exportClip}</button>}
               </Menu>
             )}
           </div>

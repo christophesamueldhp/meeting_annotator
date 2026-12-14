@@ -8,6 +8,7 @@ export interface Meta {
   version: number;
   id: string;
   title: string;
+  tags: string[];
   created_at: number;
   duration_s: number;
   source: "recorded" | "imported";
@@ -84,6 +85,7 @@ export interface StoredNotes {
   edited: boolean;
   outdated: boolean;
   redacted_items: number;
+  focus: string | null;
 }
 
 export type AnnotationTag = "key" | "decision" | "action" | "question";
@@ -295,6 +297,7 @@ const nativeApi = {
   transcribe: (id: string, numSpeakers: number | null) => invoke<Meta>("transcribe", { id, numSpeakers }),
   cancelJob: (id: string) => invoke<void>("cancel_job", { id }),
   renameMeeting: (id: string, title: string) => invoke<Meta>("rename_meeting", { id, title }),
+  setMeetingTags: (id: string, tags: string[]) => invoke<Meta>("set_meeting_tags", { id, tags }),
   renameSpeaker: (id: string, label: string, name: string) =>
     invoke<MeetingDetail>("rename_speaker", { id, label, name }),
   moveSegment: (id: string, index: number, label: string | null) =>
@@ -320,8 +323,12 @@ const nativeApi = {
   answerRetentionNotice: (retention: Retention) => invoke<Settings>("answer_retention_notice", { retention }),
   exportMeeting: (id: string, format: ExportFormat, path: string) =>
     invoke<void>("export_meeting", { id, format, path }),
-  generateNotes: (id: string, lang: NotesLang, template: NoteTemplate) =>
-    invoke<StoredNotes>("generate_notes", { id, lang, template }),
+  exportAudioClip: (id: string, index: number, path: string) =>
+    invoke<void>("export_audio_clip", { id, index, path }),
+  exportActionItemsIcs: (path: string, meetingId: string | null) =>
+    invoke<number>("export_action_items_ics", { path, meetingId }),
+  generateNotes: (id: string, lang: NotesLang, template: NoteTemplate, focus?: string | null) =>
+    invoke<StoredNotes>("generate_notes", { id, lang, template, focus }),
   cancelNotes: (id: string) => invoke<void>("cancel_notes", { id }),
   saveNotes: (id: string, notes: Notes) => invoke<StoredNotes>("save_notes", { id, notes }),
   saveAnnotations: (id: string, annotations: MeetingAnnotations) =>

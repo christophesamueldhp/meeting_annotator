@@ -91,7 +91,7 @@ pub fn run() {
             let notify: jobs::Notify = Arc::new(move |event| {
                 let _ = match event {
                     JobEvent::Updated { meta } => {
-                        handle.emit(MEETING_UPDATED, MeetingView::from(meta))
+                        handle.emit(MEETING_UPDATED, MeetingView::from(*meta))
                     }
                     progress @ JobEvent::Progress { .. } => handle.emit(JOB_PROGRESS, progress),
                 };
@@ -140,6 +140,7 @@ pub fn run() {
             commands::transcribe,
             commands::cancel_job,
             commands::rename_meeting,
+            commands::set_meeting_tags,
             commands::rename_speaker,
             commands::move_segment,
             commands::edit_segment_text,
@@ -158,6 +159,8 @@ pub fn run() {
             commands::retention_notice_counts,
             commands::answer_retention_notice,
             commands::export_meeting,
+            commands::export_audio_clip,
+            commands::export_action_items_ics,
             commands::generate_notes,
             commands::cancel_notes,
             commands::ask_meetings,

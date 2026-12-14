@@ -3,6 +3,7 @@ import { api, type JobProgress, type Meta, type ProcessingInfo, type RecordingMo
 import { formatDuration, formatTimestamp } from "../format";
 import { groupMeetings, timeLabel } from "../lib/groups";
 import { createMeetingSearch, filterMeetings, highlightSnippet, parseMeetingQuery, type MeetingSearchResult } from "../lib/search";
+import { matchesMeetingTags } from "../lib/tags";
 import { speakerColor, stripRuns, type Strip } from "../lib/timeline";
 import { S } from "../strings";
 import { BrandMark } from "./BrandMark";
@@ -10,6 +11,7 @@ import { Icon } from "./Icon";
 
 interface Props {
   meetings: Meta[];
+  tags: readonly string[];
   selected: string | null;
   inboxOpen: boolean;
   askOpen: boolean;
@@ -49,9 +51,10 @@ const FILTERS = [
 
 const isActive = (m: Meta) => m.status === "recording" || m.status === "queued" || m.status === "transcribing";
 
-export function Sidebar({ meetings, selected, inboxOpen, askOpen, openActionCount, recording, starting, mode, progress, legacyStrips, markCounts, provider, theme, onThemeToggle, onSelect, onModeChange, onRecord, onImport, onSettings }: Props) {
+export function Sidebar({ meetings, tags, selected, inboxOpen, askOpen, openActionCount, recording, starting, mode, progress, legacyStrips, markCounts, provider, theme, onThemeToggle, onSelect, onModeChange, onRecord, onImport, onSettings }: Props) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<(typeof FILTERS)[number]["value"]>("all");
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [searchResult, setSearchResult] = useState<MeetingSearchResult | null>(null);
   const [meetingSearch] = useState(() => createMeetingSearch(api.searchMeetings));
@@ -60,10 +63,12 @@ export function Sidebar({ meetings, selected, inboxOpen, askOpen, openActionCoun
   const term = query.trim();
   const searchable = Array.from(term).length >= 2 || term.startsWith("#");
   const { tokens } = parseMeetingQuery(term);
+  const activeTag = tagFilter && tags.includes(tagFilter) ? tagFilter : null;
+  const searchTerm = activeTag ? `tag:${activeTag} ${term}` : term;
 
   useEffect(() => {
-    if (searchable) return meetingSearch.run(term, setSearchResult);
-  }, [meetingSearch, searchable, term, meetings]);
+    if (searchable) return meetingSearch.run(searchTerm, setSearchResult);
+  }, [meetingSearch, searchable, searchTerm, meetings]);
 
   useEffect(() => {
     function focusSearch(event: globalThis.KeyboardEvent) {
@@ -119,6 +124,7 @@ export function Sidebar({ meetings, selected, inboxOpen, askOpen, openActionCoun
   const hasMarks = meetings.some(({ id }) => (markCounts.get(id) ?? 0) > 0);
   const hasActive = meetings.some(isActive);
   const allowed = meetings.filter((meeting) => {
+    if (activeTag && !matchesMeetingTags(meeting.tags, [activeTag])) return false;
     if (filter === "annotated") return (markCounts.get(meeting.id) ?? 0) > 0;
     if (filter === "active") return isActive(meeting);
     return true;
@@ -203,6 +209,18 @@ export function Sidebar({ meetings, selected, inboxOpen, askOpen, openActionCoun
               ))}
             </div>
           )}
+          {tags.length > 0 && (
+            <div className="tag-row rail-tag-filters" role="group" aria-label={S.filterMeetingTags}>
+              {tags.map((tag) => (
+                <button key={tag} type="button" className="series-chip" title={`#${tag}`} aria-pressed={activeTag === tag}
+                  onClick={() => {
+                    meetingSearch.invalidate();
+                    setSearchResult(null);
+                    setTagFilter(activeTag === tag ? null : tag);
+                  }}><span className="series-chip-text">#{tag}</span></button>
+              ))}
+            </div>
+          )}
         </div>
         <nav className="groups" aria-label={S.meetings} ref={searchResults}>
           {groupMeetings(results, now).map((group) => (
@@ -224,6 +242,12 @@ export function Sidebar({ meetings, selected, inboxOpen, askOpen, openActionCoun
                       <MeetingStrip meta={m} progress={progress[m.id]} strip={m.speaker_strip ?? legacyStrips[m.id]} />
                       <StatusText meta={m} progress={progress[m.id]} />
                     </span>
+                    {m.tags.length > 0 && (
+                      <span className="meeting-tags" title={m.tags.map((tag) => `#${tag}`).join(", ")}>
+                        {m.tags.slice(0, 2).map((tag) => <span className="series-chip" key={tag}>#{tag}</span>)}
+                        {m.tags.length > 2 && <span className="series-chip tag-more">+{m.tags.length - 2}</span>}
+                      </span>
+                    )}
                   </button>
                 );
               })}

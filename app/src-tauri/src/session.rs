@@ -185,7 +185,7 @@ impl Session {
         let had_system = self.system.is_some();
         let (mic, system_kept) = self.stop_tracks();
         if mic.is_ok() && nothing_recorded(&mic_path, had_system && system_kept) {
-            let meta = if lib.discard_unannotated_recording(&id)? {
+            let meta = if lib.discard_empty_recording(&id)? {
                 None
             } else {
                 let end = RecordingEnd::Failed("No audio was recorded.".into());
@@ -562,6 +562,24 @@ mod tests {
             .unwrap();
         assert_eq!(saved.status, Status::Failed);
         assert_eq!(lib.load_annotations(&meta.id).unwrap(), annotations);
+    }
+
+    #[test]
+    fn a_silent_recording_keeps_its_meeting_tags_without_a_final_pass() {
+        let (_d, lib) = lib();
+        let rig = Rig {
+            mic: ZEROS,
+            ..Rig::new()
+        };
+        let (session, meta) = rig.start(&lib, false).unwrap();
+        lib.set_tags(&meta.id, &["standup".into()]).unwrap();
+        let saved = session
+            .stop(&lib, |_| panic!("nothing to transcribe"))
+            .unwrap()
+            .meta
+            .unwrap();
+        assert_eq!(saved.status, Status::Failed);
+        assert_eq!(lib.load(&meta.id).unwrap().tags, ["standup"]);
     }
 
     #[test]

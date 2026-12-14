@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   api,
   errorText,
@@ -28,17 +28,20 @@ import { SettingsDialog } from "./components/SettingsDialog";
 import { SetupScreen } from "./components/SetupScreen";
 import { Sidebar } from "./components/Sidebar";
 import { StatusPane } from "./components/StatusPane";
+import { TagEditor } from "./components/TagEditor";
 import { Toast } from "./components/Toast";
 import { TranscriptPane } from "./components/TranscriptPane";
 import { meetingTitle } from "./format";
 import { consentText } from "./lib/consent";
 import { annotationCount, createAnnotationStore, EMPTY_ANNOTATIONS, pendingLegacyMarkCounts, setScratchpad } from "./lib/annotations";
+import { glossaryTermKey } from "./lib/glossarySuggest";
 import { createLatestRequest } from "./lib/latestRequest";
 import type { SearchJump } from "./lib/search";
 import { choosePane } from "./lib/pane";
 import { isProblem, reactTo, recordingStartReaction, type Reaction } from "./lib/recording";
 import { activeElapsed, recordingClock, type RecordingClock } from "./lib/recordingClock";
-import { notesSaves } from "./lib/saveQueue";
+import { createSaveQueue, notesSaves } from "./lib/saveQueue";
+import { libraryTags } from "./lib/tags";
 import type { Strip } from "./lib/timeline";
 import { EMPTY_UNDO, type PendingTranscriptEdit, type TextUndo } from "./lib/transcriptEdits";
 import { S } from "./strings";
@@ -76,6 +79,7 @@ export default function App() {
   const [ready, setReady] = useState(false);
   const [setupError, setSetupError] = useState<string | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [settingsSaves] = useState(createSaveQueue);
   const [settingsOpen, setSettingsOpen] = useState(initialPreview?.settingsOpen ?? false);
   const [theme, setTheme] = useState<Theme>(loadTheme);
   const [processing, setProcessing] = useState<ProcessingInfo | null>(null);
@@ -103,9 +107,10 @@ export default function App() {
   }, []);
   useEffect(() => {
     void check();
-    api.getSettings().then(setSettings).catch((e) => setSetupError(errorText(e)));
+    settingsSaves.enqueue("preferences", async () => setSettings(await api.getSettings()))
+      .catch((e) => setSetupError(errorText(e)));
     void refreshProcessing();
-  }, [check]);
+  }, [check, settingsSaves]);
 
   async function refreshProcessing() {
     const isCurrent = processingRequest.current.start();
@@ -117,15 +122,28 @@ export default function App() {
     );
   }
 
-  function openSettings() {
+  async function openSettings() {
+    await settingsSaves.settled("preferences");
     setSettingsOpen(true);
     void refreshProcessing();
   }
 
   async function saveSettings(next: Settings) {
-    setSettings(await api.saveSettings(next));
+    await settingsSaves.enqueue("preferences", async () => setSettings(await api.saveSettings(next)));
     await Promise.all([refreshProcessing(), check()]);
     setSettingsOpen(false);
+  }
+
+  function addGlossaryTerm(term: string) {
+    return settingsSaves.enqueue("preferences", async () => {
+      const latest = await api.getSettings();
+      const key = glossaryTermKey(term);
+      if (latest.glossary.some((entry) => glossaryTermKey(entry) === key)) {
+        setSettings(latest);
+        return;
+      }
+      setSettings(await api.saveSettings({ ...latest, glossary: [...latest.glossary, term] }));
+    });
   }
 
   async function updateApiKey(key: string | null) {
@@ -137,7 +155,8 @@ export default function App() {
   return (
     <>
       {ready ? (
-        <Main settings={settings} provider={processing?.provider} theme={theme} onThemeToggle={toggleTheme} onSettings={openSettings} onSettingsChange={setSettings} />
+        <Main settings={settings} provider={processing?.provider} theme={theme} onThemeToggle={toggleTheme} onSettings={openSettings}
+          onSettingsChange={setSettings} onAddGlossaryTerm={addGlossaryTerm} />
       ) : (
         <SetupScreen missing={missing} onDone={check} onSettings={openSettings} />
       )}
@@ -173,13 +192,14 @@ interface RecordingConsent {
   info: ProcessingInfo;
 }
 
-function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettingsChange }: {
+function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettingsChange, onAddGlossaryTerm }: {
   settings: Settings | null;
   provider: ProcessingInfo["provider"] | undefined;
   theme: Theme;
   onThemeToggle: () => void;
   onSettings: () => void;
   onSettingsChange: (settings: Settings) => void;
+  onAddGlossaryTerm: (term: string) => Promise<void>;
 }) {
   const [meetings, setMeetings] = useState<Meta[]>([]);
   const [selected, setSelected] = useState(initialPreview?.selected ?? null);
@@ -298,6 +318,14 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
     if (toast !== null) setToast(toast);
   }
   const fail = (e: unknown) => setToast(errorText(e));
+  async function changeTags(id: string, tags: string[]) {
+    try {
+      const updated = await api.setMeetingTags(id, tags);
+      setMeetings((list) => list.map((meeting) => meeting.id === id ? { ...meeting, tags: updated.tags } : meeting));
+    } catch (error) {
+      fail(error);
+    }
+  }
   useEffect(() => {
     let current = true;
     const timer = setTimeout(() => {
@@ -505,9 +533,11 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
     }
   }
 
-  const meta = meetings.find((m) => m.id === selected);
+  const meetingsById = useMemo(() => new Map(meetings.map((meeting) => [meeting.id, meeting])), [meetings]);
+  const tagSuggestions = useMemo(() => libraryTags(meetings), [meetings]);
+  const meta = meetingsById.get(selected ?? "");
   const activeSearchJump = searchJump?.hit.meeting_id === selected ? searchJump : null;
-  const recordingMeta = recording && meetings.find((meeting) => meeting.id === recording.id);
+  const recordingMeta = recording && meetingsById.get(recording.id);
   const paneKind = miniHud ? "recording" : workspace !== "meeting" && !micBlocked && !systemBlocked ? workspace
     : choosePane({ micBlocked, systemBlocked, meta, recordingId: recording?.id ?? null });
   const statusId = paneKind === "progress" || paneKind === "status" ? meta?.id : undefined;
@@ -523,16 +553,19 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
     return () => { current = false; };
   }, [loadAnnotationId, openAnnotations]);
 
-  const statusAnnotations = statusId === undefined ? undefined : annotations.get(statusId);
-  const scratchpad = statusId !== undefined && statusAnnotations && (
-    <Scratchpad value={statusAnnotations.scratchpad}
-      reveal={activeSearchJump?.hit.kind === "scratchpad" ? activeSearchJump.sequence : undefined}
-      onChange={(value) => editAnnotations(statusId, (data) => setScratchpad(data, value))} />
-  );
   const actionItems = inbox.kind === "ready" ? inbox.items.map((item) => ({
     ...item, completed: annotations.isActionCompleted(item.meeting_id, item.action_key, item.completed),
   })) : [];
-  const openActionCount = actionItems.filter((item) => !item.completed).length;
+  const openItems = actionItems.filter((item) => !item.completed);
+  const carryOver = { openItems, meetingsById };
+  const openActionCount = openItems.length;
+  const statusAnnotations = statusId === undefined ? undefined : annotations.get(statusId);
+  const statusTools = meta && statusId !== undefined && <>
+    <TagEditor tags={meta.tags} suggestions={tagSuggestions} onSave={(tags) => changeTags(statusId, tags)} />
+    {statusAnnotations && <Scratchpad key={statusId} meeting={meta} carryOver={carryOver} value={statusAnnotations.scratchpad}
+      reveal={activeSearchJump?.hit.kind === "scratchpad" ? activeSearchJump.sequence : undefined}
+      onUpdate={(update) => editAnnotations(statusId, (data) => setScratchpad(data, update(data.scratchpad)))} />}
+  </>;
   let pane: ReactNode;
   switch (paneKind) {
     case "ask":
@@ -546,6 +579,12 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
         onRetry={refreshInbox}
         isToggleDisabled={(item) => actionToggleDisabled(item.meeting_id, item.action_key)}
         onToggle={(item) => toggleAction(item.meeting_id, item.action_key)}
+        onExport={async (path) => {
+          await Promise.all(meetings.flatMap(({ id }) => [notesSaves.settled(id), annotations.settled(id)]));
+          return api.exportActionItemsIcs(path, null);
+        }}
+        onError={fail}
+        onNotice={setToast}
         onOpenSource={(target) => {
           openMeeting(target.meetingId, {
             kind: "notes",
@@ -579,15 +618,22 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
       pane = meta && <RecordingElsewhere key={meta.id} meta={meta} stopping={stopping} onStop={() => stopRecording(null)} />;
       break;
     case "progress":
-      pane = meta && <ProgressPane meta={meta} progress={progress[meta.id]} onCancel={() => api.cancelJob(meta.id).catch(fail)}>{scratchpad}</ProgressPane>;
+      pane = meta && <ProgressPane key={meta.id} meta={meta} progress={progress[meta.id]} onCancel={() => api.cancelJob(meta.id).catch(fail)}>{statusTools}</ProgressPane>;
       break;
     case "transcript":
       pane = meta && (
         <TranscriptPane
           key={meta.id}
           meta={meta}
+          tagSuggestions={tagSuggestions}
+          onTagsChange={(tags) => changeTags(meta.id, tags)}
+          carryOver={carryOver}
           searchJump={activeSearchJump}
           settings={settings}
+          onAddGlossaryTerm={async (term) => {
+            await onAddGlossaryTerm(term);
+            setToast(S.glossaryTermAdded(term));
+          }}
           annotations={annotations.get(meta.id) ?? EMPTY_ANNOTATIONS}
           onAnnotationsLoaded={openAnnotations}
           onAnnotationsStored={replaceAnnotations}
@@ -609,7 +655,7 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
       );
       break;
     case "status":
-      pane = meta && <StatusPane key={meta.id} meta={meta} onTranscribe={(n) => transcribe(meta.id, n)} onDelete={() => remove(meta.id)}>{scratchpad}</StatusPane>;
+      pane = meta && <StatusPane key={meta.id} meta={meta} onTranscribe={(n) => transcribe(meta.id, n)} onDelete={() => remove(meta.id)}>{statusTools}</StatusPane>;
       break;
     default: {
       const _exhaustive: never = paneKind;
@@ -623,6 +669,7 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
       <div className={miniHud ? "app mini-hud" : "app"} inert={needsRetentionNotice || undefined}>
         {!miniHud && <Sidebar
           meetings={meetings}
+          tags={tagSuggestions}
           selected={workspace === "meeting" ? selected : null}
           inboxOpen={paneKind === "inbox"}
           askOpen={paneKind === "ask"}
@@ -679,11 +726,13 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
             <div hidden={paneKind !== "recording"}>
               <RecordingPane
                 key={recordingMeta.id}
-                meetingId={recordingMeta.id}
+                meeting={recordingMeta}
+                tagSuggestions={tagSuggestions}
+                onTagsChange={(tags) => changeTags(recordingMeta.id, tags)}
+                carryOver={carryOver}
                 visible={paneKind === "recording"}
                 annotations={annotations.get(recordingMeta.id)}
                 onAnnotationsChange={editAnnotations}
-                title={recordingMeta.title}
                 device={recording.device}
                 systemDevice={recording.systemDevice}
                 live={recording.live}

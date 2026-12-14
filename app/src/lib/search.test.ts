@@ -4,14 +4,22 @@ import { createMeetingSearch, filterMeetings, highlightSnippet, parseMeetingQuer
 import type { SearchHit } from "../api.ts";
 
 test("filters meetings by title or a renamed speaker in library order", () => {
-  const title = { title: "Ceiba planning", speaker_names: { spk0: "Budi" } };
-  const speaker = { title: "Weekly review", speaker_names: { spk1: "José Ceiba" } };
-  const other = { title: "Roadmap", speaker_names: {} };
+  const title = { title: "Ceiba planning", tags: ["standup", "project"], speaker_names: { spk0: "Budi" } };
+  const speaker = { title: "Weekly review", tags: ["standup-weekly"], speaker_names: { spk1: "José Ceiba" } };
+  const other = { title: "Roadmap", tags: [], speaker_names: {} };
   const meetings = [title, speaker, other];
   assert.deepEqual(filterMeetings(meetings, " CeIbA "), [title, speaker]);
   assert.deepEqual(filterMeetings(meetings, "jose\u0301"), [speaker]);
   assert.deepEqual(filterMeetings(meetings, "spk0"), []);
   assert.equal(filterMeetings(meetings, "  "), meetings);
+  assert.deepEqual(filterMeetings(meetings, "tag:#STANDUP"), [title]);
+  assert.deepEqual(filterMeetings(meetings, "tag:standup tag:project planning"), [title]);
+  assert.deepEqual(filterMeetings(meetings, "project planning"), [title]);
+  assert.deepEqual(filterMeetings(meetings, "tag:standup #action"), []);
+  assert.deepEqual(filterMeetings(meetings, "tag:standup tag:missing"), []);
+  assert.deepEqual(parseMeetingQuery("tag:STANDUP #ACTION next week"), {
+    tokens: ["next", "week"], tags: ["action"], meetingTags: ["standup"],
+  });
 });
 
 test("matches each segment once and treats punctuation literally", () => {

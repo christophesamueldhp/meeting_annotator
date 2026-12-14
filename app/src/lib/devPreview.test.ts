@@ -248,3 +248,31 @@ test("every selectable note template generates and saves distinct notes in previ
   }
   assert.equal(summaries.size, Object.keys(expected).length);
 });
+
+test("preview notes save per-meeting focus, simulate shielding, and clear on regeneration", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const original = await demoApi.getSettings();
+  t.after(() => demoApi.saveSettings(original));
+  await demoApi.saveSettings({
+    ...original, notes_api_base_url: "https://notes.preview.test/v1",
+    redact_pii_for_cloud: true, redaction_terms: ["Project Layar"],
+  });
+  const id = "preview-product-sync";
+  const originalOther = (await demoApi.getMeeting("preview-support")).notes;
+  const pending = demoApi.generateNotes(id, "en", "standup", "  Project Layar\n reviewer@example.net  ");
+  t.mock.timers.tick(1300);
+  const stored = await pending;
+  assert.equal(stored.focus, "Project Layar reviewer@example.net");
+  assert.ok(stored.notes.summary.includes(S.savedNotesFocus(stored.focus)));
+  assert.equal(stored.redacted_items, 5);
+  assert.deepEqual((await demoApi.getMeeting("preview-support")).notes, originalOther);
+  assert.deepEqual((await demoApi.getMeeting(id)).notes, stored);
+  assert.equal((await demoApi.saveNotes(id, stored.notes)).focus, stored.focus);
+
+  const clearing = demoApi.generateNotes(id, "en", "standup", "  ");
+  t.mock.timers.tick(1300);
+  const cleared = await clearing;
+  assert.equal(cleared.focus, null);
+  assert.equal(cleared.redacted_items, 3);
+  assert.doesNotMatch(cleared.notes.summary, /Project Layar/);
+});

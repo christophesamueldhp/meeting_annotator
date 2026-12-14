@@ -779,6 +779,18 @@ pub fn rename_meeting(state: State<AppState>, id: String, title: String) -> Res<
 }
 
 #[tauri::command]
+pub fn set_meeting_tags(
+    app: AppHandle,
+    state: State<AppState>,
+    id: String,
+    tags: Vec<String>,
+) -> Res<MeetingView> {
+    let meta = state.library.set_tags(&id, &tags).map_err(err)?;
+    emit_updated(&app, &meta);
+    Ok(meta.into())
+}
+
+#[tauri::command]
 pub fn rename_speaker(
     app: AppHandle,
     state: State<AppState>,
@@ -1154,6 +1166,26 @@ pub fn export_meeting(
     .map_err(err)
 }
 
+#[tauri::command(async)]
+pub fn export_audio_clip(
+    state: State<'_, AppState>,
+    id: String,
+    index: usize,
+    path: String,
+) -> Res<()> {
+    export::export_segment_clip(&state.library, &id, index, Path::new(&path)).map_err(err)
+}
+
+#[tauri::command(async)]
+pub fn export_action_items_ics(
+    state: State<'_, AppState>,
+    path: String,
+    meeting_id: Option<String>,
+) -> Res<usize> {
+    export::export_action_items(&state.library, meeting_id.as_deref(), unix_now(), Path::new(&path))
+        .map_err(err)
+}
+
 struct NotesProvider<'a> {
     llm: &'a dyn LlmEngine,
     model: &'a str,
@@ -1165,6 +1197,7 @@ fn make_notes(
     id: &str,
     lang: NotesLang,
     template: NoteTemplate,
+    focus: Option<&str>,
     provider: NotesProvider<'_>,
     claim: &NotesClaim,
 ) -> anyhow::Result<StoredNotes> {
@@ -1199,19 +1232,34 @@ fn make_notes(
             })
             .collect(),
     };
-    let (notes, redacted_items) = notes::generate_with_options(
+    let focus = focus.map(|focus| {
+        focus
+            .split(['\n', '\r'])
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    let generated = notes::generate_with_metadata(
         &named.segments,
-        notes::NotesOptions { lang, template, context: &context, redaction_terms: provider.redaction_terms },
+        notes::NotesOptions {
+            lang,
+            template,
+            context: &context,
+            focus: focus.as_deref(),
+            redaction_terms: provider.redaction_terms,
+        },
         provider.llm,
         claim.cancel_token(),
     )?;
     let stored = StoredNotes {
-        notes,
+        notes: generated.notes,
         model: provider.model.to_owned(),
         created_at: unix_now(),
         edited: false,
         outdated: false,
-        redacted_items,
+        redacted_items: generated.redacted_items,
+        focus: generated.focus,
     };
     claim.save(lib, &stored)?;
     Ok(stored)
@@ -1239,6 +1287,7 @@ pub async fn generate_notes(
     id: String,
     lang: NotesLang,
     template: Option<NoteTemplate>,
+    focus: Option<String>,
 ) -> Res<StoredNotes> {
     let (asr, settings) = {
         let asr = lock(&state.asr);
@@ -1257,6 +1306,7 @@ pub async fn generate_notes(
             &job_id,
             lang,
             template.unwrap_or_default(),
+            focus.as_deref(),
             NotesProvider {
                 llm: &llm,
                 model: &model,
@@ -1724,7 +1774,12 @@ mod tests {
             id,
             lang,
             NoteTemplate::General,
-            NotesProvider { llm, model, redaction_terms: None },
+            None,
+            NotesProvider {
+                llm,
+                model,
+                redaction_terms: None,
+            },
             &jobs.begin_notes(id)?,
         )
     }
@@ -1758,10 +1813,13 @@ mod tests {
         };
         let jobs = idle_jobs(&lib);
         for (base, expected) in [
-            (remote, 2),
+            (remote, 3),
             (ApiBaseUrl::parse("http://localhost:11434/v1").unwrap(), 0),
             (ApiBaseUrl::parse("http://[::1]:1234/v1").unwrap(), 0),
-            (ApiBaseUrl::parse("http://models.internal:8000/v1").unwrap(), 2),
+            (
+                ApiBaseUrl::parse("http://models.internal:8000/v1").unwrap(),
+                3,
+            ),
         ] {
             let claim = jobs.begin_notes(&meeting.id).unwrap();
             let stored = make_notes(
@@ -1769,6 +1827,7 @@ mod tests {
                 &meeting.id,
                 NotesLang::En,
                 NoteTemplate::General,
+                Some("  Project Layar\r\n contact@example.org  "),
                 NotesProvider {
                     llm: &EchoLlm,
                     model: "test",
@@ -1776,12 +1835,18 @@ mod tests {
                         .then_some(settings.redaction_terms.as_slice()),
                 },
                 &claim,
-            ).unwrap();
+            )
+            .unwrap();
             assert_eq!(stored.redacted_items, expected);
+            assert_eq!(
+                stored.focus.as_deref(),
+                Some("Project Layar contact@example.org")
+            );
             assert!(stored.notes.summary.contains(&transcript.segments[0].text));
             assert_eq!(lib.load_notes(&meeting.id).unwrap(), Some(stored.clone()));
             let edited = lib.edit_notes(&meeting.id, stored.notes).unwrap();
             assert_eq!(edited.redacted_items, expected);
+            assert_eq!(edited.focus, stored.focus);
         }
     }
 
@@ -1802,7 +1867,12 @@ mod tests {
             &m.id,
             NotesLang::En,
             NoteTemplate::Standup,
-            NotesProvider { llm: &EchoLlm, model: "some/model", redaction_terms: None },
+            None,
+            NotesProvider {
+                llm: &EchoLlm,
+                model: "some/model",
+                redaction_terms: None,
+            },
             &jobs.begin_notes(&m.id).unwrap(),
         )
         .unwrap();
@@ -1944,7 +2014,12 @@ mod tests {
             &m.id,
             NotesLang::En,
             NoteTemplate::General,
-            NotesProvider { llm: &Cancels, model: "second", redaction_terms: None },
+            None,
+            NotesProvider {
+                llm: &Cancels,
+                model: "second",
+                redaction_terms: None,
+            },
             &claim,
         )
         .unwrap_err();
@@ -2206,6 +2281,7 @@ mod tests {
             edited: false,
             outdated: false,
             redacted_items: 0,
+            focus: None,
         };
         lib.save_notes(&m.id, &stored).unwrap();
         assert!(exportable_notes(&lib, &m.id).is_some());
@@ -2233,6 +2309,7 @@ mod tests {
                 edited: true,
                 outdated: true,
                 redacted_items: 0,
+                focus: None,
             },
         )
         .unwrap();

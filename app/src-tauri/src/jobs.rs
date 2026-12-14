@@ -31,7 +31,7 @@ pub type Notify = Arc<dyn Fn(JobEvent) + Send + Sync>;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JobEvent {
     Updated {
-        meta: Meta,
+        meta: Box<Meta>,
     },
     Progress {
         id: String,
@@ -146,7 +146,9 @@ impl Jobs {
             }
             meta
         };
-        (self.notify)(JobEvent::Updated { meta: meta.clone() });
+        (self.notify)(JobEvent::Updated {
+            meta: Box::new(meta.clone()),
+        });
         Ok(meta)
     }
 
@@ -164,7 +166,9 @@ impl Jobs {
             }
             self.library.final_pass_ended(id, PassEnd::Cancelled)?
         };
-        (self.notify)(JobEvent::Updated { meta });
+        (self.notify)(JobEvent::Updated {
+            meta: Box::new(meta),
+        });
         Ok(())
     }
 
@@ -282,14 +286,18 @@ impl Worker {
             updated
         };
         match updated {
-            Ok(meta) => (self.notify)(JobEvent::Updated { meta }),
+            Ok(meta) => (self.notify)(JobEvent::Updated {
+                meta: Box::new(meta),
+            }),
             Err(_) => crate::log::warn(&format!("meeting {id}: failed to save the final status")),
         }
     }
 
     fn transcribe(&mut self, id: &str, token: &CancelToken) -> Result<f64> {
         let meta = self.library.final_pass_started(id)?;
-        (self.notify)(JobEvent::Updated { meta: meta.clone() });
+        (self.notify)(JobEvent::Updated {
+            meta: Box::new(meta.clone()),
+        });
         let progress = |stage: &str, done: usize, total: usize| {
             (self.notify)(JobEvent::Progress {
                 id: id.to_string(),
@@ -998,6 +1006,7 @@ mod tests {
                 edited: false,
                 outdated: false,
                 redacted_items: 0,
+                focus: None,
             },
         )
         .unwrap();
@@ -1148,6 +1157,7 @@ mod tests {
             edited: false,
             outdated: false,
             redacted_items: 0,
+            focus: None,
         };
         assert!(claim.save(&s.lib, &notes).is_err());
         assert!(s.lib.load_notes(&m.id).unwrap().is_none());

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type Notes, type NotesLang, type NoteTemplate, type Segment, type Speaker, type StoredNotes } from "../api";
-import { copyMarkdown, notesToMarkdown, notesToWhatsApp } from "../lib/markdown";
+import { copyMarkdown, notesToEmail, notesToMarkdown, notesToWhatsApp } from "../lib/markdown";
 import { addNoteItem, editDecision, keyedActions, noteCitations } from "../lib/noteItems";
 import { notesSaves } from "../lib/saveQueue";
 import { assigneeIndex, speakerColor, speakerInk } from "../lib/timeline";
@@ -14,6 +14,7 @@ interface Props {
   panelId: string;
   id: string;
   title: string;
+  createdAt: number;
   segments: readonly Segment[];
   onJumpToSegment: (index: number) => void;
   onFlushAnnotations: () => Promise<void>;
@@ -35,13 +36,18 @@ interface Props {
 }
 
 export function NotesPanel({
-  panelId, id, title, segments, onJumpToSegment, onFlushAnnotations, stored, draft, saving, initialLang,
+  panelId, id, title, createdAt, segments, onJumpToSegment, onFlushAnnotations, stored, draft, saving, initialLang,
   completedActions, onActionToggle, isActionToggleDisabled, onSave, speakers, busy, transcriptEditing, onGenerating, onError, onNotice, onChange,
 }: Props) {
   const [selectedLang, setLang] = useState<NotesLang | null>(null);
   const [selectedTemplate, selectTemplate] = useState<NoteTemplate | null>(null);
   const lang = selectedLang ?? draft?.lang ?? initialLang;
   const template = selectedTemplate ?? draft?.template ?? "general";
+  const [focusDraft, setFocusDraft] = useState<string | null>(null);
+  const [focusOpen, setFocusOpen] = useState(false);
+  const focusInput = useRef<HTMLInputElement>(null);
+  const focusId = `${panelId}-focus`;
+  const focus = focusDraft ?? stored?.focus ?? "";
   const canGenerate = !busy && !transcriptEditing && segments.length > 0;
   const [confirming, setConfirming] = useState(false);
   const [cancelling, setCancelling] = useState(false);
@@ -50,6 +56,10 @@ export function NotesPanel({
   useEffect(() => {
     if (!busy) setCancelling(false);
   }, [busy]);
+
+  useEffect(() => {
+    if (focusOpen) focusInput.current?.focus();
+  }, [focusOpen]);
 
   async function generate() {
     if (busy || transcriptEditing || generation.current) return;
@@ -63,8 +73,10 @@ export function NotesPanel({
       await onFlushAnnotations();
       if (request.cancelled) return;
       request.sent = true;
-      onChange(await api.generateNotes(id, lang, template));
+      onChange(await api.generateNotes(id, lang, template, focus.trim() || null));
       selectTemplate(null);
+      setFocusDraft(null);
+      setFocusOpen(false);
     } catch (e) {
       if (!request.cancelled && e !== "cancelled") onError(e);
     } finally {
@@ -94,12 +106,23 @@ export function NotesPanel({
 
   const regenerate = () => (stored?.edited || saving ? setConfirming(true) : generate());
 
-  async function copyNotes(format: "markdown" | "whatsapp") {
+  async function copyNotes(format: "markdown" | "whatsapp" | "email") {
     if (!draft) return;
     try {
-      const whatsApp = format === "whatsapp";
-      await copyMarkdown(whatsApp ? notesToWhatsApp(draft, { title, segments }) : notesToMarkdown(draft));
-      onNotice(whatsApp ? S.whatsAppCopied : S.notesCopied);
+      switch (format) {
+        case "markdown":
+          await copyMarkdown(notesToMarkdown(draft));
+          onNotice(S.notesCopied);
+          break;
+        case "whatsapp":
+          await copyMarkdown(notesToWhatsApp(draft, { title, segments }));
+          onNotice(S.whatsAppCopied);
+          break;
+        case "email":
+          await copyMarkdown(notesToEmail(draft, { title, createdAt, completedActions }));
+          onNotice(S.emailCopied);
+          break;
+      }
     } catch {
       onNotice(S.copyFailed);
     }
@@ -113,6 +136,7 @@ export function NotesPanel({
           {draft && !busy && <div className="section-tools">
             <button className="btn btn-secondary compact" onClick={() => copyNotes("markdown")}><Icon name="copy" size={14} />{S.copyNotes}</button>
             <button className="btn btn-secondary compact" onClick={() => copyNotes("whatsapp")}><Icon name="copy" size={14} />{S.copyWhatsApp}</button>
+            <button className="btn btn-secondary compact" onClick={() => copyNotes("email")}><Icon name="copy" size={14} />{S.copyEmail}</button>
           </div>}
         </div>
         <div className="notes-generation">
@@ -129,6 +153,16 @@ export function NotesPanel({
           }}>
             {Object.entries(S.noteTemplates).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
+          <button
+            className="btn btn-secondary compact notes-focus-toggle"
+            aria-expanded={focusOpen}
+            aria-controls={focusId}
+            data-active={focus.trim() !== ""}
+            disabled={busy}
+            onClick={() => setFocusOpen((open) => !open)}
+          >
+            {S.notesFocus}
+          </button>
           {busy ? (
             <button className="btn btn-secondary compact" disabled={cancelling} onClick={cancel}>
               {cancelling ? S.cancelling : S.cancel}
@@ -150,6 +184,41 @@ export function NotesPanel({
             </button>
           )}
         </div>
+        <div className="notes-focus-field" id={focusId} hidden={!focusOpen}>
+          <input
+            ref={focusInput}
+            type="text"
+            aria-label={S.notesFocusInput}
+            placeholder={S.notesFocusPlaceholder}
+            value={focus}
+            maxLength={400}
+            disabled={busy}
+            onChange={(event) => setFocusDraft(event.target.value)}
+          />
+          <button
+            className="icon-btn small"
+            aria-label={S.clearNotesFocus}
+            title={S.clearNotesFocus}
+            disabled={busy || focus === ""}
+            onClick={() => {
+              setFocusDraft("");
+              focusInput.current?.focus();
+            }}
+          >
+            ×
+          </button>
+        </div>
+        {!focusOpen && stored?.focus && (
+          <button
+            className="notes-focus-pill"
+            title={S.savedNotesFocus(stored.focus)}
+            aria-controls={focusId}
+            disabled={busy}
+            onClick={() => setFocusOpen(true)}
+          >
+            {S.savedNotesFocus(stored.focus)}
+          </button>
+        )}
       </div>
       {!draft && !busy && <p className="notes-hint empty-notes">{S.notesEmpty}</p>}
       {busy && (

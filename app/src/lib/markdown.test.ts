@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Notes } from "../api.ts";
-import { copyMarkdown, notesToMarkdown, notesToWhatsApp, transcriptToMarkdown } from "./markdown.ts";
+import { copyMarkdown, notesToEmail, notesToMarkdown, notesToWhatsApp, transcriptToMarkdown } from "./markdown.ts";
+import { blankNotes, keyedActions } from "./noteItems.ts";
 
 test("notes Markdown uses the export headings, bullets, spacing and optional action details", () => {
   const notes: Notes = {
@@ -58,6 +59,64 @@ test("WhatsApp copy omits empty sections and works without a title or transcript
     action_items: [], topics: [],
   };
   assert.equal(notesToWhatsApp(notes), "*Summary*\nAgreed.\n\n*Decisions*\n- Ship");
+});
+
+test("English email groups the current draft by assignee and marks duplicate tasks by occurrence", () => {
+  const notes: Notes = {
+    ...blankNotes("en"),
+    summary: "  The team agreed to start the pilot.  ",
+    decisions: ["Start on Monday", "Keep support on call"],
+    decision_sources: [[], []],
+    action_items: [
+      { task: "Review access", assignee: "Maya Chen", due: "Thursday", sources: [] },
+      { task: "Share the checklist", assignee: "Rafi", due: null, sources: [] },
+      { task: "Review access", assignee: " maya chen ", due: " Friday ", sources: [1] },
+      { task: "Book a room", assignee: null, due: null, sources: [] },
+      { task: "Confirm the time", assignee: " ", due: " ", sources: [] },
+    ],
+    topics: [{ title: "Pilot scope", points: ["Three teams"], sources: [] }],
+  };
+  const createdAt = new Date(2026, 11, 14, 12).getTime() / 1000;
+  assert.equal(notesToEmail(notes, {
+    title: " Pilot\nrollout ", createdAt, completedActions: [keyedActions(notes.action_items)[2].key],
+  }), [
+    "Subject: Meeting follow-up: Pilot rollout (14 Dec 2026)", "", "Hi everyone,", "",
+    "Here’s a summary of our meeting and the next steps.", "", "Summary", "The team agreed to start the pilot.", "",
+    "Decisions", "- Start on Monday", "- Keep support on call", "",
+    "Action items", "Maya Chen", "[ ] Review access (Due: Thursday)", "[x] Review access (Due: Friday)", "",
+    "Rafi", "[ ] Share the checklist", "", "Unassigned", "[ ] Book a room", "[ ] Confirm the time", "",
+    "Key topics", "- Pilot scope", "  - Three teams", "", "Thanks, everyone.",
+  ].join("\n"));
+});
+
+test("Indonesian email localizes the subject, date, sections and action details", () => {
+  const notes: Notes = {
+    ...blankNotes("id"),
+    summary: "Tim siap uji coba.",
+    decisions: ["Mulai Senin"],
+    decision_sources: [[]],
+    action_items: [
+      { task: "Kirim daftar", assignee: "Budi", due: "Jumat", sources: [] },
+      { task: "Buka akses", assignee: null, due: null, sources: [] },
+    ],
+    topics: [{ title: "Uji coba", points: [], sources: [] }],
+  };
+  assert.equal(notesToEmail(notes, {
+    title: "Rapat uji coba", createdAt: new Date(2026, 11, 14, 12).getTime() / 1000,
+    completedActions: [keyedActions(notes.action_items)[0].key],
+  }), [
+    "Subject: Ringkasan rapat: Rapat uji coba (14 Des 2026)", "", "Halo semua,", "",
+    "Berikut ringkasan dan tindak lanjut rapat kita.", "", "Ringkasan", "Tim siap uji coba.", "",
+    "Keputusan", "- Mulai Senin", "", "Tindak lanjut", "Budi", "[x] Kirim daftar (Tenggat: Jumat)", "",
+    "Belum ditentukan", "[ ] Buka akses", "", "Topik utama", "- Uji coba", "", "Terima kasih.",
+  ].join("\n"));
+});
+
+test("email omits empty sections and can use a subject without a title or date", () => {
+  assert.equal(notesToEmail({ ...blankNotes("id"), summary: "  Selesai.  " }), [
+    "Subject: Ringkasan rapat", "", "Halo semua,", "", "Berikut ringkasan dan tindak lanjut rapat kita.", "",
+    "Ringkasan", "Selesai.", "", "Terima kasih.",
+  ].join("\n"));
 });
 
 test("transcript Markdown matches a transcript-only export and groups by displayed name", () => {

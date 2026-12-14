@@ -24,6 +24,8 @@ Select **Mini HUD** to keep the recording controls above other windows. If the a
 
 Select **Add mark** or press **M** outside a text field to mark a moment. Type in **Live scratchpad** to take notes. Select **+ [mm:ss]** to start a line with the current recording time. Marks and scratchpad timestamps use the same frozen time while paused. After stopping, open **Scratchpad** in the meeting to keep editing.
 
+Select **Carry over** in either scratchpad to bring in open action items from other meetings. The list starts with actions from meetings that share a tag. Select **All open actions** to see the rest. If no tags match, the list starts with all open actions. Choose the items and select **Insert into scratchpad** to append a checklist with the source meeting, assignee and due date where available. Items already in the scratchpad are skipped, and insertion leaves the original actions open.
+
 The app saves the scratchpad, live markers, bookmarks, and action checkboxes in the meeting folder. Markdown, Word, and Interactive HTML include the scratchpad and highlights. JSON includes all saved annotations.
 
 ## Importing a transcript
@@ -56,13 +58,15 @@ Start the local model server. Under **Notes server (optional)**, choose **Ollama
 
 Under **Processing & credentials**, turn on **Redact sensitive data before cloud notes**. The setting also applies to Ask meetings. Before sending text to a remote server, the app replaces detected emails, NIK, formatted NPWP, phone numbers, payment cards and labeled account numbers with placeholders. Enter client names or other sensitive phrases under **Extra terms to mask**, one per line. For Ask meetings, the shield checks the question and all evidence text, including meeting titles and speaker names.
 
-The app restores the original values in notes, answers and citations on your device. The badge counts distinct values it masked. Ollama and LM Studio on localhost bypass the privacy shield. Cloud transcription still sends audio according to your transcription settings.
+The shield also checks the custom focus instruction. The app restores the original values in notes, answers and citations on your device. The badge counts distinct values it masked. Ollama and LM Studio on localhost bypass the privacy shield. Cloud transcription still sends audio according to your transcription settings.
 
 Use `annotator notes transcript.json --redact` to turn on redaction in the CLI, including for local servers. `--redact-terms terms.txt` reads one extra term per line and also turns on redaction. Both output files contain the restored notes.
 
 ## Finding and playing a transcript
 
-Press Cmd+K or Ctrl+K to search all meetings in the sidebar. Search includes titles, renamed speakers, transcripts, current notes, scratchpads, live markers, and bookmarks. Every word must match within the same result. Add `#decision`, `#action`, `#question`, or `#key` to find marks with that tag. Decision and action tags also find entries in Notes.
+Use **+ Tag** under the meeting title during recording or review to group a series or project. Press Enter or type a comma to add a tag, or press Escape to cancel. Click the × on a tag to remove it. Click a tag in the sidebar to filter the library and click it again to clear the filter. JSON exports include the meeting's tags when assigned.
+
+Press Cmd+K or Ctrl+K to search all meetings in the sidebar. Search includes titles, meeting tags, renamed speakers, transcripts, current notes, scratchpads, live markers, and bookmarks. Every word must match within the same result. Use `tag:standup` to restrict results to meetings with that exact tag. Combine it with text or an annotation filter, such as `tag:standup #action renewal`. The `#decision`, `#action`, `#question`, and `#key` filters find annotations. Decision and action filters also find entries in Notes.
 
 Select a result to open its meeting and jump to the matching segment or note. The player seeks to the match when audio is available. A scratchpad result opens the scratchpad. Use the arrow keys and Enter to open a result, or Escape to clear the search.
 
@@ -84,9 +88,13 @@ The app computes suggestions on your device from the current transcript and keep
 
 Click a segment to edit its text. Press Enter or click outside the editor to save. Use **Undo** in the transcript toolbar or press Cmd+Z or Ctrl+Z outside an editor to undo a recent text edit.
 
+After a short correction, the transcript may suggest a name or term. Select **+** next to the term to add it to the glossary for future transcriptions. The saved term appears in **Settings → Glossary**. Select **×** to dismiss the suggestions.
+
 Place the cursor inside the text and choose **Split at cursor**. To combine a segment with the one after it, open **Segment actions** and choose **Merge with next**. Split and merge keep bookmarks and note citations linked to their segments.
 
 Select **Retry clip** on a failed segment or from **Segment actions**. You can add names or acronyms separated by commas, then press Enter to transcribe that clip using your current speech recognition settings. The meeting audio is required.
+
+Select **Save clip** from **Segment actions** to save the segment's audio as a mono WAV. The clip includes up to 0.35 seconds of context on each side. **Save clip** is available when the meeting has audio.
 
 ## Editing and copying notes
 
@@ -95,6 +103,10 @@ When you select **Generate notes**, the app sends the transcript, scratchpad, li
 Choose a template next to **Notes language**, then select **Generate notes** or **Regenerate** to apply it. **General** is the default. **Standup** tracks progress, plans and blockers. **1:1** focuses on feedback and growth. **Client discovery** captures goals, requirements and open questions. **Tech review** captures design trade-offs and decisions. **Executive brief** highlights outcomes and actions that need leadership attention.
 
 In the CLI, use `annotator notes transcript.json --template tech-review`. The available values are `general`, `standup`, `one-on-one`, `client-discovery`, `tech-review` and `executive-brief`.
+
+Select **Focus** to enter up to 400 characters about what to emphasize, such as timeline risks or client objections. Generate or regenerate notes to apply it. The model still follows the selected template and uses the meeting evidence. The app stores the instruction with the generated notes in the meeting folder. Select the saved focus to edit it, or clear it and regenerate to remove it.
+
+For the CLI, use `annotator notes transcript.json --focus "Emphasize timeline risks" --redact`. You can combine focus with a language, template and extra terms to mask.
 
 For a long transcript, the app generates partial notes in transcript order and combines them into one set of notes. It handles up to 50 transcript chunks.
 
@@ -106,6 +118,8 @@ Use **Copy notes** or **Copy transcript** to put that section on the clipboard a
 
 Use **Copy WhatsApp** to copy the meeting title and notes with WhatsApp formatting and evidence timestamps.
 
+Use **Copy Email** to copy a plain-text follow-up in the notes' language. Paste the subject and body into your email client. The draft groups action items by assignee and includes due dates and completion status.
+
 ## Sharing an interactive HTML file
 
 Select **Export** and then **Interactive HTML**. Open the file in a browser to search the transcript, filter by speaker or highlight, and follow timestamps from the notes and scratchpad. The file includes action item completion as it stood when exported. It works offline and can be printed from the browser.
@@ -115,6 +129,10 @@ Select **Export** and then **Interactive HTML**. Open the file in a browser to s
 Select **Action items** in the sidebar. The badge counts open items from all current meeting notes. Use the status and assignee filters or search by task, assignee, due date, or meeting title.
 
 Check off an item in the inbox or in the meeting's Notes. Both views use the same saved completion state. Select the meeting title to open its Notes, or select a timestamp to open the cited transcript segment and seek to it when audio is available.
+
+Select **Export .ics** in the inbox to save all open action items from current notes, regardless of the inbox filters. To export one meeting's open items, select **Export** and then **Action items (.ics)** in the meeting. Open the file in your calendar to import the items as all-day events.
+
+Relative due dates use the meeting's UTC date. **Next week** means the following Monday, and **end of week** means the first Friday on or after the meeting date. A missing or unrecognized due date uses the next weekday after the meeting date. The event description keeps the original due note.
 
 ## Asking questions about meetings
 

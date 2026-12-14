@@ -57,6 +57,7 @@ pub struct SearchHit {
 struct Query {
     tokens: Vec<String>,
     tags: Vec<AnnotationTag>,
+    meeting_tags: Vec<String>,
     phrase: String,
 }
 
@@ -64,6 +65,7 @@ impl Query {
     fn parse(input: &str) -> Self {
         let mut tokens = Vec::new();
         let mut tags = Vec::new();
+        let mut meeting_tags = Vec::new();
         for token in input.split_whitespace().map(fold) {
             let tag = match token.as_str() {
                 "#key" => Some(AnnotationTag::Key),
@@ -74,6 +76,12 @@ impl Query {
             };
             if let Some(tag) = tag {
                 tags.push(tag);
+            } else if let Some(tag) = token
+                .strip_prefix("tag:")
+                .map(|tag| tag.trim_start_matches('#'))
+                .filter(|tag| !tag.is_empty())
+            {
+                meeting_tags.push(tag.to_owned());
             } else {
                 tokens.push(token);
             }
@@ -82,8 +90,15 @@ impl Query {
         Self {
             tokens,
             tags,
+            meeting_tags,
             phrase,
         }
+    }
+
+    fn matches_meeting(&self, meta: &Meta) -> bool {
+        self.meeting_tags
+            .iter()
+            .all(|filter| meta.tags.iter().any(|tag| fold(tag) == *filter))
     }
 }
 
@@ -172,7 +187,11 @@ impl MeetingSearch<'_> {
         for token in &self.query.tokens {
             if let Some(offset) = folded.find(token) {
                 first_match = Some(first_match.map_or(offset, |first: usize| first.min(offset)));
-            } else if !speaker.contains(token) && !tag_name.contains(token) {
+            } else if !(speaker.contains(token)
+                || tag_name.contains(token)
+                || kind == SearchKind::Title
+                    && self.meta.tags.iter().any(|tag| fold(tag).contains(token)))
+            {
                 return;
             }
         }
@@ -261,6 +280,9 @@ impl MeetingSearch<'_> {
         };
         let id = &meta.id;
         search.add(SearchKind::Title, &meta.title, Evidence::default());
+        if query.tokens.is_empty() && query.tags.is_empty() {
+            return search.hits;
+        }
         for name in meta.speaker_names.values().collect::<BTreeSet<_>>() {
             search.add(
                 SearchKind::Speaker,
@@ -349,11 +371,17 @@ pub fn search(
 ) -> anyhow::Result<Vec<SearchHit>> {
     let limit = limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
     let query = Query::parse(input);
-    if limit == 0 || (query.tokens.is_empty() && query.tags.is_empty()) {
+    if limit == 0
+        || (query.tokens.is_empty() && query.tags.is_empty() && query.meeting_tags.is_empty())
+    {
         return Ok(Vec::new());
     }
     let mut hits = Vec::new();
-    for meta in library.list()? {
+    for meta in library
+        .list()?
+        .into_iter()
+        .filter(|meta| query.matches_meeting(meta))
+    {
         hits.extend(MeetingSearch::meeting(library, &meta, &query));
     }
     hits.sort_by_key(RankedHit::rank);
@@ -385,6 +413,41 @@ mod tests {
             .insert("spk0".into(), "Rina Wijaya".into());
         library.save(&meta).unwrap();
         meta
+    }
+
+    #[test]
+    fn meeting_tag_filters_compose_with_text_and_annotations() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::new(dir.path());
+        let meeting = fixture(&library);
+        let other = fixture(&library);
+        library
+            .set_tags(&meeting.id, &["#Team Sync".into(), "Équipe".into()])
+            .unwrap();
+        library
+            .set_tags(&other.id, &["team-sync-weekly".into()])
+            .unwrap();
+
+        let filtered = search(&library, "tag:#TEAM-SYNC tag:ÉQUIPE", None).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].kind, SearchKind::Title);
+        assert_eq!(filtered[0].meeting_id, meeting.id);
+        assert!(search(&library, "tag:team", None).unwrap().is_empty());
+        assert!(
+            search(&library, "tag:team-sync tag:unknown", None)
+                .unwrap()
+                .is_empty()
+        );
+
+        let actions = search(&library, "tag:team-sync #ACTION renewal", None).unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].meeting_id, meeting.id);
+        assert_eq!(actions[0].kind, SearchKind::Notes);
+        assert!(actions[0].snippet.contains("Send the renewal quote"));
+
+        let text = search(&library, "pricing équipe", None).unwrap();
+        assert_eq!(text.len(), 1);
+        assert_eq!(text[0].meeting_id, meeting.id);
     }
 
     fn fixture(library: &Library) -> Meta {
@@ -421,6 +484,7 @@ mod tests {
                     edited: false,
                     outdated: false,
                     redacted_items: 0,
+                    focus: None,
                 },
             )
             .unwrap();

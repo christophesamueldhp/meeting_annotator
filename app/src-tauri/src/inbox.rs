@@ -95,6 +95,7 @@ mod tests {
                 edited: false,
                 outdated,
                 redacted_items: 0,
+                focus: None,
                 notes: Notes {
                     lang: NotesLang::En,
                     template: NoteTemplate::Standup,
