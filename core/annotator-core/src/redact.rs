@@ -76,10 +76,14 @@ impl<'a> RedactionVault<'a> {
     }
 
     pub fn redact(&mut self, text: &str) -> String {
+        self.redact_prefix(text, text.len()).0
+    }
+
+    pub(crate) fn redact_prefix(&mut self, text: &str, end: usize) -> (String, usize) {
         self.reserve(text);
-        let mut output = String::with_capacity(text.len());
+        let mut output = String::with_capacity(end);
         let mut start = 0;
-        while start < text.len() {
+        while start < end {
             let tail = &text[start..];
             let before = &text[..start];
             let ch = tail.chars().next().unwrap();
@@ -107,6 +111,9 @@ impl<'a> RedactionVault<'a> {
                     .map(|end| (end, Kind::Term))
             });
             if let Some((len, kind)) = sensitive {
+                if start + len > end {
+                    break;
+                }
                 output.push_str(self.insert(&tail[..len], kind));
                 start += len;
             } else {
@@ -114,7 +121,7 @@ impl<'a> RedactionVault<'a> {
                 start += ch.len_utf8();
             }
         }
-        output
+        (output, start)
     }
 
     pub fn restore(&self, text: &str) -> String {

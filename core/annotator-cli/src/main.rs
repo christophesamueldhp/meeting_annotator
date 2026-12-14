@@ -78,6 +78,9 @@ struct NotesArgs {
     /// Note template: general, standup, one-on-one, client-discovery, tech-review, or executive-brief
     #[arg(long, default_value = "general", value_parser = parse_note_template)]
     template: NoteTemplate,
+    /// Optional emphasis for the notes (up to 400 characters)
+    #[arg(long, value_name = "TEXT")]
+    focus: Option<String>,
     /// API model ID (allowlisted model or an installed model on loopback)
     #[arg(long)]
     model: Option<String>,
@@ -403,6 +406,7 @@ fn write_notes(args: &NotesArgs) -> Result<()> {
             lang,
             template: args.template,
             context: &notes::AnnotationContext::default(),
+            focus: args.focus.as_deref(),
             redaction_terms: terms.as_deref().or(args.redact.then_some(&[])),
         },
         &llm,
