@@ -13,6 +13,7 @@ import {
   type RecordingMode,
   type Settings,
 } from "./api";
+import { BrandMark } from "./components/BrandMark";
 import { Confirm } from "./components/Confirm";
 import { Icon, type IconName } from "./components/Icon";
 import { MicBlocked, RecordingElsewhere, RecordingPane, SystemAudioBlocked } from "./components/RecordingPane";
@@ -501,7 +502,7 @@ function EmptyWorkspace({ mode, onRecord, onImport, recording }: {
   return (
     <div className="pane-body empty-workspace">
       <div className="empty-intro">
-        <span className="empty-symbol"><Icon name="brand" size={24} /></span>
+        <span className="empty-symbol"><BrandMark size={32} /></span>
         <h1>{S.emptyTitle}</h1>
         <p>{S.empty}</p>
         <div className="actions-row">

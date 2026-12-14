@@ -5,6 +5,7 @@ import { addNoteItem } from "../lib/noteItems";
 import { notesSaves } from "../lib/saveQueue";
 import { assigneeIndex, speakerColor, speakerInk } from "../lib/timeline";
 import { S } from "../strings";
+import { BrandMark } from "./BrandMark";
 import { Confirm } from "./Confirm";
 import { Icon } from "./Icon";
 import { InlineInput } from "./InlineInput";
@@ -126,10 +127,7 @@ export function NotesPanel({ panelId, id, stored, draft, saving, initialLang, co
       </div>
       {!draft && !busy && <p className="notes-hint empty-notes">{S.notesEmpty}</p>}
       {busy && (
-        <div className="note-loading" role="status">
-          <p>{S.generatingNotes}</p>
-          <div className="note-skeleton" aria-hidden="true"><span /><span /><span /><span /><span /></div>
-        </div>
+        <p className="note-loading status-line" role="status"><BrandMark active />{S.generatingNotes}</p>
       )}
       {stored?.outdated && !busy && (
         <div className="notes-outdated" role="status">

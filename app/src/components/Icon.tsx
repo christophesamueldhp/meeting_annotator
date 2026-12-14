@@ -45,7 +45,6 @@ const SHAPES = {
   help: <path d="M14 8A6 6 0 1 1 2 8a6 6 0 0 1 12 0ZM6.3 6.5a1.7 1.7 0 1 1 2.9 1.2C8.7 8.1 8 8.5 8 9m0 2h0" />,
   mic: <path d="M6 3.5a2 2 0 0 1 4 0V8a2 2 0 0 1-4 0V3.5ZM4 8a4 4 0 0 0 8 0m-4 4v2m-2 0h4" />,
   online: <path d="M2 3.5h8.5v9H2zM10.5 6.5l3.5-2v7l-3.5-2" />,
-  brand: <path d="M2 11.5V8m4 5V3m4 10V6m4 6V8" />,
   lanes: <path d="M2.5 4h3m3 0h5M2.5 8h6m3 0h2M2.5 12h2m3 0h6" />,
   copy: <path d="M5.5 5.5h8v8h-8zM10.5 2.5h-8v8" />,
   alert: <path d="M8 2.5 14 13H2L8 2.5Zm0 4v2.5m0 2h0" />,

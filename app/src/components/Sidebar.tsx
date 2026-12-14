@@ -5,6 +5,7 @@ import { groupMeetings, timeLabel } from "../lib/groups";
 import { filterMeetings } from "../lib/search";
 import { speakerColor, stripRuns, type Strip } from "../lib/timeline";
 import { S } from "../strings";
+import { BrandMark } from "./BrandMark";
 import { Icon } from "./Icon";
 
 interface Props {
@@ -55,7 +56,7 @@ export function Sidebar({ meetings, selected, recording, starting, mode, progres
   return (
     <aside className={drawerOpen ? "sidebar drawer-open" : "sidebar"}>
       <div className="brand">
-        <span className="brand-symbol"><Icon name="brand" size={20} /></span>
+        <BrandMark size={32} />
         <strong>Meeting Annotator</strong>
         <button
           type="button"

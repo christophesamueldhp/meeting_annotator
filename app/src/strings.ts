@@ -22,6 +22,7 @@ export const S = {
   setupTitle: "Download speech models",
   setupBody: "Speaker separation runs on this computer. Its models are downloaded once.",
   download: "Download",
+  downloading: "Downloading…",
   retry: "Retry",
   setupHint: "If the connection drops, press Retry. The download continues where it stopped.",
   done: "Done",

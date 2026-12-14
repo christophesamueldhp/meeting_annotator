@@ -28,6 +28,7 @@ import { currentIndex, meetingLength, speakerColor } from "../lib/timeline";
 import { S } from "../strings";
 import { Confirm } from "./Confirm";
 import { MarkerList, TagPicker } from "./AnnotationControls";
+import { BrandMark } from "./BrandMark";
 import { Icon } from "./Icon";
 import { InlineInput } from "./InlineInput";
 import { NotesPanel } from "./NotesPanel";
@@ -310,7 +311,12 @@ export function TranscriptPane({ meta, settings, annotations, onAnnotationsChang
     );
   }
   if (!detail || !transcript) {
-    return <div className="pane-body"><PaneHeader meta={meta} /><p className="muted" role="status">Loading transcript…</p></div>;
+    return (
+      <div className="pane-body">
+        <PaneHeader meta={meta} />
+        <p className="muted status-line" role="status"><BrandMark size={18} active />Loading transcript…</p>
+      </div>
+    );
   }
   const audioDeletedNote = meta.audio_deleted_at !== null ? S.audioDeleted(formatLongDate(meta.audio_deleted_at)) : undefined;
   const audioDeleted = audioDeletedNote !== undefined;

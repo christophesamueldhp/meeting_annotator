@@ -1,5 +1,6 @@
 import type { JobProgress, Meta } from "../api";
 import { S } from "../strings";
+import { BrandMark } from "./BrandMark";
 import { Icon } from "./Icon";
 import { PaneHeader } from "./PaneHeader";
 
@@ -29,7 +30,7 @@ export function ProgressPane({ meta, progress, onCancel }: Props) {
       <PaneHeader meta={meta} />
       <section className="progress" aria-label={S.transcriptionProgress}>
         <div className="progress-row">
-          <h2 className="section-title"><Icon name="lanes" size={18} />{S.transcriptionProgress}</h2>
+          <h2 className="section-title"><BrandMark size={22} active={!queued} />{S.transcriptionProgress}</h2>
           {clips && <span className="mono muted">{S.clips(clips.done, clips.total)}</span>}
         </div>
         <ol className="stage-stepper">
@@ -46,11 +47,12 @@ export function ProgressPane({ meta, progress, onCancel }: Props) {
           })}
         </ol>
         <p className="stage" role="status">{queued ? S.queued : STAGES[position]?.description ?? stage}</p>
-        <div className={queued ? "track" : clips ? "track" : "track indeterminate"}
-          role="progressbar" aria-label={S.transcriptionProgress} aria-valuemin={0} aria-valuemax={100}
-          aria-valuenow={percent === undefined ? undefined : Math.round(percent)}>
-          <div style={percent !== undefined ? { width: `${percent}%` } : undefined} />
-        </div>
+        {percent !== undefined && (
+          <div className="track" role="progressbar" aria-label={S.transcriptionProgress}
+            aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(percent)}>
+            <div style={{ width: `${percent}%` }} />
+          </div>
+        )}
         <div className="progress-footer">
           {!queued && <p className="muted">{S.keepWorking}</p>}
           <button className="btn btn-secondary" onClick={onCancel}>{S.cancel}</button>

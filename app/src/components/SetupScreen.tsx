@@ -3,7 +3,7 @@ import { api, errorText, events, type DownloadProgress, type MissingModel } from
 import { formatMegabytes } from "../format";
 import { S } from "../strings";
 import { useEvent } from "../useEvent";
-import { Icon } from "./Icon";
+import { BrandMark } from "./BrandMark";
 
 export function SetupScreen({ missing, onDone, onSettings, embedded = false }: {
   missing: MissingModel[];
@@ -50,8 +50,14 @@ export function SetupScreen({ missing, onDone, onSettings, embedded = false }: {
 
   return (
     <div className={embedded ? "settings-setup" : "setup"}>
-      {!embedded && <span className="empty-symbol"><Icon name="import" size={24} /></span>}
-      {embedded ? <h3>{S.setupTitle}</h3> : <h1>{S.setupTitle}</h1>}
+      {embedded ? (
+        <h3 className="status-line"><BrandMark size={22} active={busy} />{S.setupTitle}</h3>
+      ) : (
+        <>
+          <span className="empty-symbol"><BrandMark size={32} active={busy} /></span>
+          <h1>{S.setupTitle}</h1>
+        </>
+      )}
       {!embedded && <p className="lead">{S.setupBody}</p>}
       <ul className="downloads">
         {missing.map((m) => {
@@ -78,7 +84,7 @@ export function SetupScreen({ missing, onDone, onSettings, embedded = false }: {
       </ul>
       {error && <p className="error-text">{error}</p>}
       <button className="btn btn-primary" disabled={busy} onClick={start}>
-        {error ? S.retry : S.download}
+        {busy ? S.downloading : error ? S.retry : S.download}
       </button>
       {busy && (
         <button className="btn btn-secondary" disabled={cancelling} onClick={cancel}>
