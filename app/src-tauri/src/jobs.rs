@@ -46,6 +46,18 @@ struct Shared {
     pending: HashSet<String>,
     running: Option<(String, CancelToken)>,
     notes: HashMap<String, CancelToken>,
+    transcript_edits: HashSet<String>,
+}
+
+pub struct TranscriptEditClaim {
+    shared: Arc<Mutex<Shared>>,
+    id: String,
+}
+
+impl Drop for TranscriptEditClaim {
+    fn drop(&mut self) {
+        crate::lock(&self.shared).transcript_edits.remove(&self.id);
+    }
 }
 
 pub struct NotesClaim {
@@ -120,6 +132,9 @@ impl Jobs {
             if shared.pending.contains(id) || is_running(&shared, id) {
                 bail!("This meeting is already being transcribed.");
             }
+            if shared.transcript_edits.contains(id) {
+                bail!("A transcript edit is in progress.");
+            }
             if shared.notes.contains_key(id) {
                 bail!("Notes for this meeting are being generated. Wait for them to finish.");
             }
@@ -155,13 +170,35 @@ impl Jobs {
 
     pub fn is_busy(&self, id: &str) -> bool {
         let shared = crate::lock(&self.shared);
-        shared.pending.contains(id) || is_running(&shared, id)
+        shared.pending.contains(id)
+            || is_running(&shared, id)
+            || shared.transcript_edits.contains(id)
+    }
+
+    pub fn begin_transcript_edit(&self, id: &str) -> Result<TranscriptEditClaim> {
+        let mut shared = crate::lock(&self.shared);
+        if shared.pending.contains(id) || is_running(&shared, id) {
+            bail!("This meeting is being transcribed. Wait for it to finish.");
+        }
+        if shared.notes.contains_key(id) {
+            bail!("Notes for this meeting are being generated. Wait for them to finish.");
+        }
+        if !shared.transcript_edits.insert(id.to_owned()) {
+            bail!("A transcript edit is in progress.");
+        }
+        Ok(TranscriptEditClaim {
+            shared: self.shared.clone(),
+            id: id.to_owned(),
+        })
     }
 
     pub fn begin_notes(&self, id: &str) -> Result<NotesClaim> {
         let mut shared = crate::lock(&self.shared);
         if shared.pending.contains(id) || is_running(&shared, id) {
             bail!("This meeting is being transcribed. Wait for it to finish.");
+        }
+        if shared.transcript_edits.contains(id) {
+            bail!("A transcript edit is in progress.");
         }
         if shared.notes.contains_key(id) {
             bail!("Notes for this meeting are already being generated.");
@@ -960,6 +997,7 @@ mod tests {
                 created_at: 7,
                 edited: false,
                 outdated: false,
+                redacted_items: 0,
             },
         )
         .unwrap();
@@ -1054,6 +1092,28 @@ mod tests {
     }
 
     #[test]
+    fn clip_edit_claim_excludes_final_passes_and_notes_until_released() {
+        let (release, gate) = mpsc::channel();
+        let s = setup(Some(gate), false, false);
+        let m = meeting(&s.lib);
+        let claim = s.jobs.begin_transcript_edit(&m.id).unwrap();
+        assert!(s.jobs.is_busy(&m.id));
+        assert!(s.jobs.enqueue(&m.id, None).is_err());
+        assert!(s.jobs.begin_notes(&m.id).is_err());
+        assert!(s.jobs.begin_transcript_edit(&m.id).is_err());
+
+        drop(claim);
+        assert!(!s.jobs.is_busy(&m.id));
+        let notes = s.jobs.begin_notes(&m.id).unwrap();
+        assert!(s.jobs.begin_transcript_edit(&m.id).is_err());
+        drop(notes);
+        assert!(s.jobs.enqueue(&m.id, None).is_ok());
+        assert!(s.jobs.begin_transcript_edit(&m.id).is_err());
+        release.send(()).unwrap();
+        wait_for(&s.lib, &m.id, Status::Ready);
+    }
+
+    #[test]
     fn a_final_pass_is_refused_while_notes_are_being_generated() {
         let s = setup(None, false, false);
         let m = meeting(&s.lib);
@@ -1087,6 +1147,7 @@ mod tests {
             created_at: 1,
             edited: false,
             outdated: false,
+            redacted_items: 0,
         };
         assert!(claim.save(&s.lib, &notes).is_err());
         assert!(s.lib.load_notes(&m.id).unwrap().is_none());

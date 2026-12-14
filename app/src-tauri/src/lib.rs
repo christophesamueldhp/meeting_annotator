@@ -1,12 +1,15 @@
 pub mod commands;
 pub mod export;
+pub mod inbox;
 pub mod jobs;
 pub mod library;
 pub mod live;
 mod log;
 #[cfg(target_os = "macos")]
 mod macos_tap;
+pub mod qa;
 pub mod recorder;
+pub mod search;
 mod secrets;
 pub mod session;
 pub mod settings;
@@ -93,7 +96,7 @@ pub fn run() {
                     progress @ JobEvent::Progress { .. } => handle.emit(JOB_PROGRESS, progress),
                 };
             });
-            let secrets = Box::new(secrets::KeyringStore);
+            let secrets = Arc::new(secrets::KeyringStore);
             let asr = Arc::new(Mutex::new(setup::Asr::from_env(
                 &Settings::load(&Settings::default_path()),
                 secrets.as_ref(),
@@ -111,6 +114,8 @@ pub fn run() {
                 secrets,
                 recording: Mutex::new(None),
                 downloading: Mutex::new(None),
+                asking: Mutex::new(None),
+                hud_restore: Mutex::new(None),
             });
             Ok(())
         })
@@ -120,17 +125,27 @@ pub fn run() {
             commands::cancel_download,
             commands::processing_info,
             commands::list_meetings,
+            commands::search_meetings,
+            commands::list_action_items,
+            commands::toggle_meeting_action,
             commands::get_meeting,
             commands::meeting_strips,
             commands::start_recording,
+            commands::pause_recording,
+            commands::resume_recording,
+            commands::set_mini_hud,
             commands::stop_recording,
             commands::import_audio,
+            commands::import_transcript,
             commands::transcribe,
             commands::cancel_job,
             commands::rename_meeting,
             commands::rename_speaker,
             commands::move_segment,
             commands::edit_segment_text,
+            commands::split_segment,
+            commands::merge_segment,
+            commands::retry_segment,
             commands::delete_meeting,
             commands::delete_audio,
             commands::get_settings,
@@ -139,12 +154,16 @@ pub fn run() {
             commands::set_api_key,
             commands::clear_api_key,
             commands::list_audio_devices,
+            commands::list_notes_models,
             commands::retention_notice_counts,
             commands::answer_retention_notice,
             commands::export_meeting,
             commands::generate_notes,
             commands::cancel_notes,
+            commands::ask_meetings,
+            commands::cancel_ask,
             commands::save_notes,
+            commands::save_annotations,
             commands::open_logs_folder,
             commands::open_mic_settings,
             commands::open_system_audio_settings,

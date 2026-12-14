@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { JobProgress, Meta } from "../api";
 import { S } from "../strings";
 import { BrandMark } from "./BrandMark";
@@ -8,6 +9,7 @@ interface Props {
   meta: Meta;
   progress: JobProgress | undefined;
   onCancel: () => void;
+  children?: ReactNode;
 }
 
 const STAGES = [
@@ -19,7 +21,7 @@ const STAGES = [
   { id: "transcribe", label: "Transcribe", description: S.stages.transcribe },
 ];
 
-export function ProgressPane({ meta, progress, onCancel }: Props) {
+export function ProgressPane({ meta, progress, onCancel, children }: Props) {
   const queued = meta.status === "queued";
   const stage = progress?.stage ?? "load";
   const position = queued ? -1 : STAGES.findIndex((item) => item.id === stage);
@@ -58,6 +60,7 @@ export function ProgressPane({ meta, progress, onCancel }: Props) {
           <button className="btn btn-secondary" onClick={onCancel}>{S.cancel}</button>
         </div>
       </section>
+      {children}
     </div>
   );
 }

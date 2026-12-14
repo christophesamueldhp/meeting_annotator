@@ -1,9 +1,18 @@
 import type { OpenDialogOptions } from "@tauri-apps/plugin-dialog";
 import type {
-  DraftLine, DownloadProgress, JobProgress, Level, MeetingDetail, Meta, Notes,
-  PreviewAPI, PreviewEvents, RecordingError, Segment, Settings, Speaker, StoredNotes,
+  DraftLine, DownloadProgress, InboxActionItem, JobProgress, Level, MeetingDetail, Meta, Notes, NoteTemplate,
+  PreviewAPI, PreviewEvents, QaAnswer, QaCitation, RecordingError, RecordingPause, SearchHit, SearchKind, Segment, Settings, Speaker, StoredNotes,
 } from "../api";
-import { addLiveMarker, loadAnnotations, saveAnnotations, setSegmentBookmarkNote, toggleSegmentBookmark } from "./annotations";
+import { S } from "../strings.ts";
+import {
+  addLiveMarker, annotationCount, EMPTY_ANNOTATIONS, hasAnnotations, readLegacyAnnotations,
+  setScratchpad, setSegmentBookmarkNote, toggleActionCompleted, toggleSegmentBookmark,
+} from "./annotations.ts";
+import { keyedActions } from "./noteItems.ts";
+import { activeElapsed, recordingClock, type RecordingClock } from "./recordingClock.ts";
+import { foldSearchText, parseMeetingQuery } from "./search.ts";
+import { cleanNotesPreferences, cleanRedactionTerms } from "./settings.ts";
+import { FAILED_CLIP_TEXT } from "./transcriptEdits.ts";
 
 const now = Date.now();
 const today = new Date(now);
@@ -14,7 +23,8 @@ const recordingId = "preview-recording";
 const progressId = "preview-progress";
 const failedId = "preview-failed";
 const queuedId = "preview-queued";
-const view = new URLSearchParams(location.search).get("view") ?? "ready";
+const importedId = "preview-imported";
+const view = new URLSearchParams(globalThis.location?.search).get("view") ?? "ready";
 const namedSpeakers: Speaker[] = [
   { label: "SPEAKER_00", name: "Dina Wijaya" },
   { label: "SPEAKER_01", name: "Rafi Pratama" },
@@ -64,21 +74,78 @@ const lines: [speaker: number, start: number, end: number, text: string][] = [
 const sampleSegments: Segment[] = lines.map(([speaker, start, end, text]) => ({ speaker: namedSpeakers[speaker].label, start, end, text }));
 const sampleNotes: Notes = {
   lang: "en",
+  template: "general",
   summary: "The team agreed to pilot the revised onboarding flow with three research teams. The invite API contract will be locked on Friday. The pilot keeps the seven-day invite expiry and adds a resend action to the member list.",
   decisions: [
     "Limit the first pilot to the three teams already in the research group.",
     "Keep the seven-day invite expiry and add a resend action to the member list.",
   ],
+  decision_sources: [[3], [6, 7]],
   action_items: [
-    { task: "Update the migration checklist and run the staging handoff.", assignee: "Rafi Pratama", due: "Friday" },
-    { task: "Review the onboarding copy and share the pilot invite.", assignee: "Maya Chen", due: "Thursday" },
-    { task: "Bring the invite dashboard draft to review.", assignee: "Bagas Putra", due: "Thursday" },
+    { task: "Update the migration checklist and test it before handoff.", assignee: "Rafi Pratama", due: null, sources: [8] },
+    { task: "Review the onboarding copy and draft the pilot invite.", assignee: "Maya Chen", due: null, sources: [9, 25] },
+    { task: "Bring the invite dashboard draft to review.", assignee: "Bagas Putra", due: "Thursday", sources: [11] },
   ],
   topics: [
-    { title: "Pilot scope", points: ["Three research teams", "Support escalation owned by Dina"] },
-    { title: "Invite analytics", points: ["Track sent, accepted, and expired invites", "Exclude internal test accounts"] },
+    { title: "Pilot scope", points: ["Three research teams", "Support escalation owned by Dina"], sources: [3, 34] },
+    { title: "Invite analytics", points: ["Track sent, accepted, and expired invites", "Exclude internal test accounts"], sources: [4, 11] },
   ],
 };
+
+const previewTemplates = {
+  standup: {
+    summary: "The invite flow is ready for internal review, and the team will freeze the API contract on Friday. Cross-workspace invites and event definitions still need checking before the pilot.",
+    action_items: [
+      ...sampleNotes.action_items,
+      { task: "Check what happens when an admin invites someone from another workspace.", assignee: null, due: null, sources: [1] },
+    ],
+    topics: [
+      { title: "Progress / Done", points: ["Rafi has the invite flow ready for internal review."], sources: [1] },
+      { title: "Planned / Next", points: ["Bagas will bring the dashboard draft on Thursday. Rafi will review the API contract on Friday."], sources: [11, 31] },
+      { title: "Blockers", points: ["Rafi flagged cross-workspace invites. Bagas flagged event definitions that still rely on email status."], sources: [1, 4] },
+    ],
+  },
+  one_on_one: {
+    summary: "Rafi has the invite flow ready for review and asked Maya to check the migration before handoff. The team discussed how he can close the cross-workspace gap and get better coverage of delivery delays.",
+    topics: [
+      { title: "Wins & Progress", points: ["Rafi completed the invite flow for internal review."], sources: [1] },
+      { title: "Feedback & Discussion", points: ["Rafi flagged that local tests miss delays from real mail providers."], sources: [19] },
+      { title: "Growth & Support", points: ["Rafi asked Maya for a second pass on the migration checklist."], sources: [8] },
+      { title: "Follow-ups", points: ["Rafi will post the checklist before Friday's contract review."], sources: [31] },
+    ],
+  },
+  client_discovery: {
+    summary: "Pilot participants need clearer ways to return to their team and resend expired invites. The first rollout is limited to three research teams while the team checks adoption and support needs.",
+    topics: [
+      { title: "Client Goals & Pain Points", points: ["Participants struggled to return to the team list after closing the panel."], sources: [2] },
+      { title: "Requirements & Constraints", points: ["Keep the seven-day expiry and allow resending from the member list."], sources: [6, 7] },
+      { title: "Timeline & Stakeholders", points: ["Three research teams join the pilot. Dina owns the first after-hours escalation."], sources: [3, 34] },
+      { title: "Objections / Open Questions", points: ["Can support see the invite timestamp and last sender through its existing role?"], sources: [12, 13] },
+    ],
+  },
+  tech_review: {
+    summary: "The review covered cross-workspace invites, delivery latency and the data needed by support. The pilot keeps the existing expiry policy and rolls back the new controls with a feature flag.",
+    decisions: ["Keep the seven-day invite expiry and add resend to the member list.", "Defer export changes until the next round."],
+    decision_sources: [[6, 7], [16]],
+    topics: [
+      { title: "Problem & Context", points: ["Cross-workspace invites need coverage before the contract is frozen."], sources: [1, 5] },
+      { title: "Options Considered & Trade-offs", points: ["Reuse the member list for support if the current role can see the timestamp and last sender."], sources: [12, 13] },
+      { title: "Risks & Edge Cases", points: ["Resends could duplicate events. Local tests miss mail-provider delays."], sources: [19, 23] },
+      { title: "Architecture / Implementation Details", points: ["Turning off the flag hides the new actions and preserves pending invites."], sources: [27, 28] },
+    ],
+  },
+  executive_brief: {
+    summary: "The onboarding pilot will start with three research teams and expand once invite metrics stabilize. Friday's handoff depends on the invite contract review, and Dina owns the first support escalation.",
+    decisions: sampleNotes.decisions.slice(0, 1),
+    decision_sources: sampleNotes.decision_sources.slice(0, 1),
+    action_items: [{ task: "Own the first after-hours pilot escalation.", assignee: "Dina Wijaya", due: null, sources: [33, 34] }],
+    topics: [
+      { title: "Pilot scope", points: ["Start with three teams and review invite metrics before expanding."], sources: [3] },
+      { title: "Friday handoff", points: ["Review the invite contract and flag any schedule risk."], sources: [20, 31] },
+      { title: "Escalation owner", points: ["Dina takes the first escalation and brings in Rafi for permissions issues."], sources: [34] },
+    ],
+  },
+} satisfies Record<Exclude<NoteTemplate, "general">, Partial<Notes>>;
 
 function channel<T>() {
   const handlers = new Set<(value: T) => void>();
@@ -105,23 +172,57 @@ const jobs = new Map<string, ReturnType<typeof setInterval>>();
 const progressById = new Map<string, JobProgress>();
 const notesJobs = new Map<string, ReturnType<typeof setTimeout>>();
 const notesCancels = new Map<string, () => void>();
+let stopAsk: (() => void) | null = null;
 const meetings = new Map<string, MeetingDetail>();
 const audioUrls = new Map<number, string>();
 let missing = view === "setup";
 let setupTimer: ReturnType<typeof setInterval> | undefined;
 let keyStored = false;
 
+const NOTES_URL_KEY = "preview:notes-api-base-url";
+const NOTES_MODEL_KEY = "preview:notes-model";
+const REDACT_PII_KEY = "preview:redact-pii-for-cloud";
+const REDACTION_TERMS_KEY = "preview:redaction-terms";
+const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
+
+function savedNotesPreferences() {
+  try {
+    return {
+      notes_api_base_url: globalThis.sessionStorage?.getItem(NOTES_URL_KEY) || null,
+      notes_model: globalThis.sessionStorage?.getItem(NOTES_MODEL_KEY) || null,
+      redact_pii_for_cloud: globalThis.sessionStorage?.getItem(REDACT_PII_KEY) === "true",
+      redaction_terms: cleanRedactionTerms([globalThis.sessionStorage?.getItem(REDACTION_TERMS_KEY) ?? ""]),
+    };
+  } catch {
+    return { notes_api_base_url: null, notes_model: null, redact_pii_for_cloud: false, redaction_terms: [] };
+  }
+}
+
 function settingsDefaults(): Settings {
   return {
     retention: "days30", retention_notice_answered: view !== "retention", asr_lang: "en",
     glossary: ["UU PDP", "OpenRouter", "Onboarding"], mic_device: null, system_device: null, api_base_url: null, local_live_draft: true,
+    ...savedNotesPreferences(),
   };
 }
 
 let settings = settingsDefaults();
 
-function storedNotes(notes: Notes, edited: boolean): StoredNotes {
-  return { notes: structuredClone(notes), created_at: epoch(), model: "Preview", edited, outdated: false };
+function storedNotes(notes: Notes, edited: boolean, redacted_items = 0): StoredNotes {
+  return { notes: structuredClone(notes), created_at: epoch(), model: "Preview", edited, outdated: false, redacted_items };
+}
+
+function outdatedNotes(stored: StoredNotes): StoredNotes {
+  const { notes } = stored;
+  return {
+    ...stored, outdated: true,
+    notes: {
+      ...notes,
+      decision_sources: notes.decisions.map(() => []),
+      action_items: notes.action_items.map((item) => ({ ...item, sources: [] })),
+      topics: notes.topics.map((topic) => ({ ...topic, sources: [] })),
+    },
+  };
 }
 
 function strips(segments: Segment[], duration: number, speakers: Speaker[]) {
@@ -154,7 +255,7 @@ function detail(id: string, title: string, status: Meta["status"], created_at: n
       engine: { asr: "Preview", diarizer: "Preview" }, segments,
     } : null,
     transcript_error: null, speakers, audio_path: "", notes: status === "ready" ? storedNotes(sampleNotes, false) : null,
-    notes_busy: false, audio_deletion_at: null,
+    notes_busy: false, annotations: EMPTY_ANNOTATIONS, audio_deletion_at: null,
   };
 }
 
@@ -164,6 +265,33 @@ function put(meeting: MeetingDetail) {
   return structuredClone(meeting.meta);
 }
 
+function importedTranscript(id: string, originalName: string) {
+  const meeting = detail(id, originalName.replace(/\.[^.]+$/, ""), "ready", epoch(), 1960, false);
+  const transcript = meeting.transcript;
+  if (!transcript) throw new Error(S.transcriptUnavailable);
+  transcript.segments = transcript.segments.slice(0, 4);
+  const duration_s = Math.max(...transcript.segments.map(({ end }) => end));
+  transcript.audio = { inputs: [], duration_s };
+  meeting.speakers = meeting.speakers.filter(({ label }) => transcript.segments.some(({ speaker }) => speaker === label));
+  meeting.meta = {
+    ...meeting.meta, duration_s, source: "imported", original_name: originalName,
+    audio_file: "", can_transcribe: false, consent_confirmed_at: null,
+    speaker_names: Object.fromEntries(meeting.speakers.map(({ label, name }) => [label, name])),
+    speaker_strip: strips(transcript.segments, duration_s, meeting.speakers),
+  };
+  meeting.notes = storedNotes({
+    lang: "en", template: "general", summary: "The team reviewed the onboarding pilot.",
+    decisions: ["Review the invite flow internally."], decision_sources: [[1]],
+    action_items: [], topics: [],
+  }, false);
+  return meeting;
+}
+
+function withPreviewAudio(meeting: MeetingDetail) {
+  const { audio_file, audio_deleted_at, duration_s } = meeting.meta;
+  return structuredClone({ ...meeting, audio_path: audio_file && audio_deleted_at === null ? waveUrl(duration_s) : "" });
+}
+
 function get(id: string) {
   const meeting = meetings.get(id);
   if (!meeting) throw new Error("This meeting is no longer available.");
@@ -171,35 +299,57 @@ function get(id: string) {
 }
 
 if (view !== "empty") {
-  put(detail(primaryId, "Product sync · Onboarding pilot", "ready", epoch(today.getTime()), 1960, true));
+  const primary = detail(primaryId, "Product sync · Onboarding pilot", "ready", epoch(today.getTime()), 1960, true);
+  const introduction = primary.transcript?.segments[2];
+  if (introduction) {
+    introduction.text = `Halo, saya Maya Chen dari tim riset. ${introduction.text}`;
+    const speaker = primary.speakers.find(({ label }) => label === introduction.speaker);
+    if (speaker) primary.meta.speaker_names[speaker.label] = speaker.name = "Speaker 3";
+  }
+  put(primary);
   put(detail(progressId, "Design review · Invite flow", "transcribing", epoch(today.getTime() - 4500_000), 1380, true));
-  put(detail("preview-support", "Support handoff", "ready", epoch(now - 86_400_000), 1260, true));
+  const support = detail("preview-support", "Support handoff", "ready", epoch(now - 86_400_000), 1260, true);
+  const escalations = support.transcript?.segments[13];
+  if (escalations) escalations.text = "Route billing escalations through the regional support desk.";
+  const supportActions = [
+    { task: "Confirm the regional escalation schedule.", assignee: "Saya", due: "Friday", sources: [13] },
+    { task: "Collect test-account roles for support screenshots.", assignee: null, due: null, sources: [18] },
+    { task: "Add pending invitations to the support guide.", assignee: "Maya Chen", due: "Monday", sources: [17] },
+  ];
+  support.notes = storedNotes({ ...sampleNotes, action_items: supportActions }, false);
+  support.annotations = setScratchpad(
+    toggleActionCompleted(EMPTY_ANNOTATIONS, keyedActions(supportActions)[2].key),
+    "Verify the Jakarta escalation rota before handoff.",
+  );
+  put(support);
   put(detail(failedId, "Interview · Workspace admins", "failed", epoch(now - 172_800_000), 960, false));
-  put(detail("preview-research", "Research playback", "ready", epoch(now - 345_600_000), 1740, false));
+  const research = detail("preview-research", "Research playback", "ready", epoch(now - 345_600_000), 1740, false);
+  research.notes = storedNotes({
+    ...sampleNotes, action_items: [
+      { task: "Get pilot feedback on small screens.", assignee: "Maya Chen", due: "Tuesday", sources: [21] },
+    ],
+  }, false);
+  put(research);
   put(detail("preview-recovered", "Ops stand-up", "recovered", epoch(now - 432_000_000), 460, false));
   if (view === "queued") put(detail(queuedId, "Engineering handoff", "queued", epoch(now), 640, true));
   if (view === "outdated") {
     const meeting = get(primaryId);
-    if (meeting.notes) meeting.notes.outdated = true;
+    if (meeting.notes) meeting.notes = outdatedNotes(meeting.notes);
   }
   if (view === "no-notes") get(primaryId).notes = null;
+  if (view === "clip-retry") {
+    const segment = get(primaryId).transcript?.segments[1];
+    if (segment) Object.assign(segment, { text: FAILED_CLIP_TEXT, failed: true });
+  }
 
-  try {
-    const seededKey = "meeting-annotator:preview-seeded:v1";
-    if (!localStorage.getItem(seededKey)) {
-      let annotations = loadAnnotations(primaryId);
-      if (!annotations.bookmarks.length && !annotations.liveMarkers.length) {
-        annotations = toggleSegmentBookmark(annotations, 3, sampleSegments[3].start);
-        annotations = toggleSegmentBookmark(annotations, 5, sampleSegments[5].start, "decision");
-        annotations = setSegmentBookmarkNote(annotations, 5, "Confirm Friday API freeze with Rafi");
-        annotations = toggleSegmentBookmark(annotations, 8, sampleSegments[8].start, "action");
-        annotations = addLiveMarker(annotations, 195, "decision", "Lock invite API contract");
-        annotations = addLiveMarker(annotations, 476, "question", "Support access for expired invites");
-        saveAnnotations(primaryId, annotations);
-      }
-      localStorage.setItem(seededKey, "1");
-    }
-  } catch {
+  if (!globalThis.location || !hasAnnotations(readLegacyAnnotations(primaryId))) {
+    let annotations = toggleSegmentBookmark(EMPTY_ANNOTATIONS, 3, sampleSegments[3].start);
+    annotations = toggleSegmentBookmark(annotations, 5, sampleSegments[5].start, "decision");
+    annotations = setSegmentBookmarkNote(annotations, 5, "Confirm Friday API freeze with Rafi");
+    annotations = toggleSegmentBookmark(annotations, 8, sampleSegments[8].start, "action");
+    annotations = addLiveMarker(annotations, 195, "decision", "Lock invite API contract");
+    annotations = addLiveMarker(annotations, 476, "question", "Support access for expired invites");
+    get(primaryId).annotations = toggleActionCompleted(annotations, keyedActions(sampleNotes.action_items)[2].key);
   }
 }
 
@@ -261,50 +411,67 @@ function queueTranscription(meeting: MeetingDetail) {
       publishProgress(id, "transcribe", done, 12);
       if (done === 12) {
         stopJob(id);
-        const duration = Math.max(meeting.meta.duration_s, 5);
-        const ready = detail(id, meeting.meta.title, "ready", meeting.meta.created_at, duration, meeting.meta.online);
-        put({ ...ready, meta: { ...ready.meta, source: meeting.meta.source, original_name: meeting.meta.original_name,
-          num_speakers: meeting.meta.num_speakers }, notes: meeting.notes && { ...meeting.notes, outdated: true } });
+        const { meta, notes, annotations } = get(id);
+        const ready = detail(id, meta.title, "ready", meta.created_at, meta.duration_s, meta.online);
+        put({ ...ready, meta: { ...ready.meta, source: meta.source, original_name: meta.original_name,
+          num_speakers: meta.num_speakers }, annotations, notes: notes && outdatedNotes(notes) });
       }
     }
   }, 680));
   return next;
 }
 
-let activeRecording: { id: string; startedAt: number } | null = null;
+let activeRecording: { id: string; clock: RecordingClock } | null = null;
 let recordingTimer: ReturnType<typeof setInterval> | undefined;
 
-function simulateRecording(id: string, startedAt: number, online: boolean) {
-  activeRecording = { id, startedAt };
+function simulateRecording(id: string, clock: RecordingClock, online: boolean) {
+  activeRecording = { id, clock };
   clearInterval(recordingTimer);
   let sample = 0;
   recordingTimer = setInterval(() => {
+    const active = activeRecording;
+    if (!active || active.clock.kind === "paused") return;
     sample += 1;
     const pulsing = sample % 45;
     levels.emit({ track: "mic", rms: pulsing < 23 ? 0.06 + 0.09 * Math.abs(Math.sin(sample / 3)) : 0.003 });
     if (online) levels.emit({ track: "system", rms: pulsing > 18 ? 0.052 + 0.075 * Math.abs(Math.cos(sample / 4)) : 0.002 });
     if (sample % 24 === 2) {
-      const elapsed = (Date.now() - startedAt) / 1000;
+      const elapsed = activeElapsed(active.clock);
       const index = Math.floor(sample / 24) % lines.length;
       drafts.emit({ track: online && index % 3 !== 0 ? "system" : "mic", start: Math.max(0, elapsed - 3), end: elapsed, text: lines[index][3] });
     }
   }, 220);
 }
 
-const previewStarted = now - 252_000;
-if (view === "recording") {
-  put(detail(recordingId, "Design sync · Pilot handoff", "recording", epoch(previewStarted), 0, true));
-  simulateRecording(recordingId, previewStarted, true);
+function setRecordingPause(paused: boolean): RecordingPause {
+  if (!activeRecording) throw new Error("No recording is running.");
+  const nowMs = performance.now();
+  const state = { paused, elapsed_s: activeElapsed(activeRecording.clock, nowMs) };
+  if (paused !== (activeRecording.clock.kind === "paused")) {
+    activeRecording.clock = recordingClock(state, nowMs);
+  }
+  return state;
 }
 
-const selected = view === "empty" ? null : view === "progress" ? progressId : view === "recording" ? recordingId :
+const previewStarted = now - 252_000;
+const previewClock = recordingClock({ paused: false, elapsed_s: 252 });
+if (view === "recording") {
+  put(detail(recordingId, "Design sync · Pilot handoff", "recording", epoch(previewStarted), 0, true));
+  simulateRecording(recordingId, previewClock, true);
+}
+
+if (view === "transcript-only") put(importedTranscript(importedId, "Onboarding captions.vtt"));
+
+const selected = view === "empty" || view === "inbox" ? null : view === "transcript-only" ? importedId :
+  view === "progress" ? progressId : view === "recording" ? recordingId :
   view === "failed" ? failedId : view === "queued" ? queuedId : primaryId;
 
 export const initialPreview = {
   selected,
+  inboxOpen: view === "inbox",
   settingsOpen: view === "settings",
   recording: view === "recording" ? {
-    id: recordingId, device: "Built-in Microphone", systemDevice: "System audio", live: true, startedAt: previewStarted, speakers: null,
+    id: recordingId, device: "Built-in Microphone", systemDevice: "System audio", live: true, clock: previewClock, speakers: null,
   } : null,
 };
 
@@ -325,14 +492,195 @@ export const demoEvents: PreviewEvents = {
   notesDone: notesDone.subscribe,
 };
 
-function updateTranscript(id: string, index: number, edit: (segment: Segment, meeting: MeetingDetail) => Segment) {
+function updateTranscript(id: string, edit: (segments: Segment[], meeting: MeetingDetail) => void, publish = false) {
   const meeting = get(id);
   const segments = meeting.transcript?.segments;
-  if (!segments?.[index]) throw new Error("This transcript segment is no longer available.");
-  segments[index] = edit(segments[index], meeting);
-  meeting.meta.speaker_names = Object.fromEntries(meeting.speakers.map(({ label, name }) => [label, name]));
+  if (!segments) throw new Error("This meeting has no transcript yet.");
+  edit(segments, meeting);
+  meeting.speakers = Array.from(new Set(segments.map(({ speaker }) => speaker)), (label) => ({
+    label, name: meeting.meta.speaker_names[label] ?? label,
+  }));
   meeting.meta.speaker_strip = strips(segments, meeting.meta.duration_s, meeting.speakers);
-  return structuredClone({ ...meeting, audio_path: waveUrl(meeting.meta.duration_s) });
+  if (publish) put(meeting);
+  return withPreviewAudio(meeting);
+}
+
+function requiredSegment(segments: Segment[], index: number): Segment {
+  const segment = segments[index];
+  if (!segment) throw new Error("This transcript segment is no longer available.");
+  return segment;
+}
+
+function remapNotes(meeting: MeetingDetail, remap: (index: number) => number, deduplicate: boolean) {
+  if (!meeting.notes) return;
+  meeting.notes.outdated = true;
+  const map = (sources: number[]) => {
+    const mapped = sources.map(remap);
+    return deduplicate ? [...new Set(mapped)].sort((a, b) => a - b) : mapped;
+  };
+  const notes = meeting.notes.notes;
+  notes.decision_sources = notes.decision_sources.map(map);
+  notes.action_items = notes.action_items.map((item) => ({ ...item, sources: map(item.sources) }));
+  notes.topics = notes.topics.map((topic) => ({ ...topic, sources: map(topic.sources) }));
+}
+
+const searchPriority: Record<SearchKind, number> = {
+  title: 0, speaker: 1, marker: 2, bookmark: 2, notes: 3, scratchpad: 4, transcript: 5,
+};
+
+function searchPreview(query: string, limit = 50): SearchHit[] {
+  const { tokens, tags } = parseMeetingQuery(query);
+  if ((!tags.length && !tokens.length) || limit <= 0) return [];
+  const phrase = tokens.join(" ");
+  type RankedHit = { hit: SearchHit; exact: boolean };
+  const rank = (a: RankedHit, b: RankedHit) => Number(b.exact) - Number(a.exact)
+    || searchPriority[a.hit.kind] - searchPriority[b.hit.kind] || b.hit.created_at - a.hit.created_at;
+  const hits: RankedHit[] = [];
+  for (const { meta, transcript, notes, annotations } of meetings.values()) {
+    const segments = transcript?.segments ?? [];
+    const evidence = (index: number) => {
+      const segment = segments[index];
+      if (!segment) return {};
+      return {
+        speaker: meta.speaker_names[segment.speaker] ?? segment.speaker,
+        timestamp_s: segment.start,
+        segment_index: index,
+      };
+    };
+    const citation = (sources: number[]) => evidence(sources.find((index) => segments[index]) ?? -1);
+    function add(kind: SearchKind, content: string, target: Partial<Pick<SearchHit, "speaker" | "timestamp_s" | "segment_index" | "tag">> = {}) {
+      if (tags.some((tag) => target.tag !== tag)) return;
+      const text = content.trim();
+      const folded = foldSearchText(text);
+      const speaker = kind === "notes" ? "" : foldSearchText(target.speaker ?? "");
+      const tag = kind === "marker" || kind === "bookmark" ? target.tag ?? null : null;
+      const positions = tokens.map((token) => folded.indexOf(token));
+      if (tokens.some((token, index) => positions[index] < 0 && !speaker.includes(token) && !tag?.includes(token))) return;
+      const found = positions.filter((index) => index >= 0);
+      const first = found.length ? Math.min(...found) : 0;
+      const chars = Array.from(text);
+      let offset = 0;
+      const start = Math.max(0, chars.findIndex((char) => (offset += char.toLowerCase().length) > first) - 36);
+      const snippet = text || !tag
+        ? (start ? "…" : "") + chars.slice(start, start + 144).join("").replace(/\s+/gu, " ").trim()
+          + (chars.length > start + 144 ? "…" : "")
+        : "#" + tag;
+      hits.push({
+        hit: {
+          meeting_id: meta.id, meeting_title: meta.title, created_at: meta.created_at, kind, snippet,
+          speaker: target.speaker ?? null, timestamp_s: target.timestamp_s ?? null,
+          segment_index: target.segment_index ?? null, tag,
+        },
+        exact: phrase !== "" && folded === phrase,
+      });
+    }
+
+    add("title", meta.title);
+    for (const name of new Set(Object.values(meta.speaker_names))) add("speaker", name, { speaker: name });
+    if (!tags.length) {
+      const first = hits.length;
+      segments.forEach(({ text }, index) => add("transcript", text, evidence(index)));
+      hits.push(...hits.splice(first).sort(rank).slice(0, 5));
+    }
+    if (notes && !notes.outdated) {
+      const { summary, decisions, decision_sources, action_items, topics } = notes.notes;
+      add("notes", summary);
+      decisions.forEach((text, index) => add("notes", text, { ...citation(decision_sources[index] ?? []), tag: "decision" }));
+      for (const { task, assignee, due, sources } of action_items) {
+        add("notes", [task, assignee, due].filter(Boolean).join(" · "), { ...citation(sources), tag: "action" });
+      }
+      for (const { title, points, sources } of topics) add("notes", [title, ...points].join(" · "), citation(sources));
+    }
+    for (const line of annotations.scratchpad.split(/\r?\n/u)) add("scratchpad", line);
+    for (const { label, time, tag } of annotations.liveMarkers) add("marker", label, { timestamp_s: time, tag });
+    for (const { note, tag, start, segmentIndex } of annotations.bookmarks) {
+      const segment = segments[segmentIndex];
+      add("bookmark", [note, segment?.text].filter((text) => text?.trim()).join(" · "), {
+        ...evidence(segmentIndex), tag, segment_index: segmentIndex, timestamp_s: segment?.start ?? start,
+      });
+    }
+  }
+  return hits.sort(rank).slice(0, Math.min(limit, 100)).map(({ hit }) => hit);
+}
+
+function previewRedactedItems() {
+  const endpoint = URL.parse(settings.notes_api_base_url ?? settings.api_base_url ?? "https://openrouter.ai");
+  return settings.redact_pii_for_cloud && endpoint && !LOOPBACK_HOSTS.includes(endpoint.hostname) ? 3 : 0;
+}
+
+function previewAnswer(question: string, meetingId: string | null): QaAnswer {
+  const words = (text: string) => (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).map((word) => {
+    switch (word) {
+      case "decisions": case "keputusan": return "decision";
+      case "actions": case "tindakan": return "action";
+      case "items": return "item";
+      case "blocker": case "blockers": case "kendala": return "blocked";
+      case "clients": case "klien": return "client";
+      default: return word;
+    }
+  });
+  const broad = /\b(summari[sz]e|recap|summary|ringkas|ringkasan)\b/iu.test(question);
+  const indonesian = /\b(apa|apakah|siapa|ringkas|ringkasan|kenapa|bagaimana)\b/iu.test(question);
+  const stop = new Set(words(`about across all and are can did do does for from give how in is it last made me
+    meeting meetings of on or our recent recently should still summarize summarise summary recap the this to was we were what
+    when where which who will with yang apa apakah bagaimana dan dari di ini itu ke rapat ringkas ringkasan siapa soal tentang untuk`));
+  const terms = new Set(words(question).filter((word) => !stop.has(word)));
+  const scoped = meetingId === null ? [...meetings.values()] : [get(meetingId)];
+  const evidence: { citation: QaCitation; score: number; opening: boolean; date: number }[] = [];
+  for (const { meta, transcript, notes, annotations } of scoped) {
+    if (meetingId === null && meta.status !== "ready" && !hasAnnotations(annotations)) continue;
+    const segments = transcript?.segments ?? [];
+    function add(quote: string, sources: number[] = [], opening = false, timestamp?: number) {
+      if (!quote.trim()) return;
+      const index = sources.find((index) => segments[index] && !segments[index].failed);
+      const segment = index === undefined ? undefined : segments[index];
+      const speaker = segment && (meta.speaker_names[segment.speaker] ?? segment.speaker);
+      const matches = new Set(words([quote, speaker, meta.title].filter(Boolean).join(" ")));
+      evidence.push({
+        score: [...terms].filter((term) => matches.has(term)).length,
+        opening, date: meta.created_at,
+        citation: {
+          meeting_id: meta.id, meeting_title: meta.title, quote, speaker: speaker ?? null,
+          timestamp_s: segment?.start ?? timestamp ?? null, segment_index: index ?? null,
+        },
+      });
+    }
+    if (notes && !notes.outdated) {
+      const { summary, decisions, decision_sources, action_items, topics } = notes.notes;
+      add(summary, [], true);
+      decisions.forEach((text, index) => {
+        if (text.trim()) add(`Decision: ${text}`, decision_sources[index]);
+      });
+      for (const { item, key } of keyedActions(action_items)) {
+        if (!item.task.trim()) continue;
+        const completed = annotations.completedActions.includes(key);
+        if (completed && /\b(open|blocked)\b/iu.test(question)) continue;
+        add(`${completed ? "Completed" : "Open"} action item: ${item.task}`, item.sources);
+      }
+      for (const topic of topics) add([topic.title, ...topic.points].join(" · "), topic.sources);
+    }
+    segments.forEach((segment, index) => {
+      if (!segment.failed) add(segment.text, [index], index === 0 && (!notes || notes.outdated));
+    });
+    for (const line of annotations.scratchpad.split(/\r?\n/u)) add(line);
+    for (const marker of annotations.liveMarkers) add(marker.label || marker.tag, [], false, marker.time);
+    for (const mark of annotations.bookmarks) add(mark.note || segments[mark.segmentIndex]?.text || mark.tag, [mark.segmentIndex], false, mark.start);
+  }
+  if (!evidence.length) throw new Error("No searchable meeting content was found.");
+  const ranked = evidence.sort((a, b) => b.score - a.score || b.date - a.date);
+  const matched = ranked.filter(({ score }) => score > 0);
+  const selected = matched.length ? matched : broad && terms.size === 0 ? ranked.filter(({ opening }) => opening) : [];
+  const citations = selected.slice(0, 3).map(({ citation }) => citation);
+  const insufficient = indonesian
+    ? "Catatan dan transkrip rapat tidak memuat bukti yang cukup untuk menjawab pertanyaan ini."
+    : "The meeting evidence does not answer this question.";
+  return {
+    answer: citations.length > 1 ? citations.map(({ quote }) => `• ${quote}`).join("\n") : citations[0]?.quote ?? insufficient,
+    citations,
+    model: settings.notes_model ?? "Preview",
+    searched_meetings: new Set(evidence.map(({ citation }) => citation.meeting_id)).size,
+    redacted_items: previewRedactedItems(),
+  };
 }
 
 export const demoApi: PreviewAPI = {
@@ -355,6 +703,23 @@ export const demoApi: PreviewAPI = {
     clearInterval(setupTimer);
     setupCancelled.emit(null);
   },
+  askMeetings: async (question, meetingId) => {
+    if (!question.trim()) throw new Error("Enter a question about your meetings.");
+    if (stopAsk) throw new Error("A question is already in progress.");
+    const answer = previewAnswer(question, meetingId);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        stopAsk = null;
+        resolve(answer);
+      }, 350);
+      stopAsk = () => {
+        clearTimeout(timer);
+        stopAsk = null;
+        reject(new Error("cancelled"));
+      };
+    });
+  },
+  cancelAsk: async () => stopAsk?.(),
   processingInfo: async () => {
     const credentials = { api_key_stored: keyStored, api_key_source: keyStored ? "keychain" : "none" } satisfies Pick<Awaited<ReturnType<PreviewAPI["processingInfo"]>>, "api_key_stored" | "api_key_source">;
     if (!settings.api_base_url) return { provider: "Local", ...credentials };
@@ -362,11 +727,36 @@ export const demoApi: PreviewAPI = {
     if (host === "openrouter.ai") return { provider: "OpenRouter", ...credentials };
     return { provider: "Self-hosted", host, ...credentials };
   },
-  listMeetings: async () => Array.from(meetings.values(), ({ meta }) => structuredClone(meta)),
-  getMeeting: async (id) => {
-    const meeting = get(id);
-    return structuredClone({ ...meeting, audio_path: meeting.meta.audio_deleted_at === null ? waveUrl(meeting.meta.duration_s) : "" });
+  listMeetings: async () => ({
+    meetings: Array.from(meetings.values(), ({ meta }) => structuredClone(meta)),
+    annotation_counts: Object.fromEntries(Array.from(meetings.values()).filter(({ annotations }) => hasAnnotations(annotations)).map(({ meta, annotations }) =>
+      [meta.id, annotationCount(annotations)])),
+  }),
+  searchMeetings: async (query, limit) => searchPreview(query, limit),
+  listActionItems: async () => {
+    const items: InboxActionItem[] = [];
+    const newest = [...meetings.values()].sort((a, b) => b.meta.created_at - a.meta.created_at);
+    for (const { meta, notes, transcript, annotations } of newest) {
+      if (!notes || notes.outdated) continue;
+      const segments = transcript?.segments ?? [];
+      for (const { item, key } of keyedActions(notes.notes.action_items)) {
+        const index = item.sources.find((index) => segments[index]);
+        items.push({
+          meeting_id: meta.id, meeting_title: meta.title, created_at: meta.created_at,
+          action_key: key, task: item.task, assignee: item.assignee, due: item.due,
+          completed: annotations.completedActions.includes(key),
+          segment_index: index ?? null, timestamp_s: index === undefined ? null : segments[index].start,
+        });
+      }
+    }
+    return items.sort((a, b) => Number(a.completed) - Number(b.completed));
   },
+  toggleMeetingAction: async (id, actionKey) => {
+    const meeting = get(id);
+    meeting.annotations = toggleActionCompleted(meeting.annotations, actionKey);
+    return structuredClone(meeting.annotations);
+  },
+  getMeeting: async (id) => withPreviewAudio(get(id)),
   meetingStrips: async () => Object.fromEntries(Array.from(meetings.values()).flatMap(({ meta }) => meta.speaker_strip ? [[meta.id, meta.speaker_strip]] : [])),
   startRecording: async (title, mode, consentConfirmed) => {
     if (!consentConfirmed || activeRecording) throw new Error("Recording requires participant consent and an available recorder.");
@@ -374,16 +764,22 @@ export const demoApi: PreviewAPI = {
     const startedAt = Date.now();
     const online = mode === "online";
     const meta = put(detail(id, title, "recording", epoch(startedAt), 0, online));
-    simulateRecording(id, startedAt, online);
-    return { meta, device: "Built-in Microphone", system_device: online ? "System audio" : null, live: settings.local_live_draft };
+    simulateRecording(id, recordingClock({ paused: false, elapsed_s: 0 }), online);
+    return { meta, device: "Built-in Microphone", system_device: online ? "System audio" : null, live: settings.local_live_draft, elapsed_s: 0 };
+  },
+  pauseRecording: async () => setRecordingPause(true),
+  resumeRecording: async () => setRecordingPause(false),
+  setMiniHud: async (enabled) => {
+    if (enabled && !activeRecording) throw new Error("No recording is running.");
+    return enabled;
   },
   stopRecording: async (numSpeakers) => {
     if (!activeRecording) return null;
-    const { id, startedAt } = activeRecording;
+    const { id, clock } = activeRecording;
     activeRecording = null;
     clearInterval(recordingTimer);
     const meeting = get(id);
-    return queueTranscription({ ...meeting, meta: { ...meeting.meta, duration_s: Math.max(5, epoch() - epoch(startedAt)), num_speakers: numSpeakers } });
+    return queueTranscription({ ...meeting, meta: { ...meeting.meta, duration_s: activeElapsed(clock), num_speakers: numSpeakers } });
   },
   importAudio: async (path) => {
     const meeting = detail(crypto.randomUUID(), path.replace(/\.[^.]+$/, ""), "transcribing", epoch(), 640, false);
@@ -391,8 +787,13 @@ export const demoApi: PreviewAPI = {
     meeting.meta.original_name = path;
     return queueTranscription(meeting);
   },
+  importTranscript: async (path) => {
+    if (!/\.(vtt|srt)$/i.test(path)) throw new Error("Choose a WebVTT (.vtt) or SubRip (.srt) file.");
+    return put(importedTranscript(crypto.randomUUID(), path));
+  },
   transcribe: async (id, numSpeakers) => {
     const meeting = get(id);
+    if (!meeting.meta.audio_file) throw new Error(S.noImportedAudio);
     return queueTranscription({ ...meeting, meta: { ...meeting.meta, num_speakers: numSpeakers } });
   },
   cancelJob: async (id) => {
@@ -409,22 +810,96 @@ export const demoApi: PreviewAPI = {
     meeting.speakers = meeting.speakers.map((speaker) => speaker.label === label ? { ...speaker, name } : speaker);
     meeting.meta.speaker_names[label] = name;
     put(meeting);
-    return structuredClone({ ...meeting, audio_path: waveUrl(meeting.meta.duration_s) });
+    return withPreviewAudio(meeting);
   },
-  moveSegment: async (id, index, label) => updateTranscript(id, index, (segment, meeting) => {
-    const speaker = label ?? `SPEAKER_${meeting.speakers.length}`;
-    if (!label) meeting.speakers.push({ label: speaker, name: `Speaker ${meeting.speakers.length + 1}` });
-    return { ...segment, speaker };
+  moveSegment: async (id, index, label) => updateTranscript(id, (segments, meeting) => {
+    const segment = requiredSegment(segments, index);
+    const count = Object.keys(meeting.meta.speaker_names).length;
+    segment.speaker = label ?? `SPEAKER_${count}`;
+    if (!label) meeting.meta.speaker_names[segment.speaker] = `Speaker ${count + 1}`;
   }),
-  editSegmentText: async (id, index, text) => updateTranscript(id, index, (segment) => ({ ...segment, text })),
+  editSegmentText: async (id, index, text, restoreFailed = false) => updateTranscript(id, (segments) => {
+    segments[index] = { ...requiredSegment(segments, index), text: text.trim(), failed: restoreFailed };
+  }),
+  splitSegment: async (id, index, splitAt) => updateTranscript(id, (segments, meeting) => {
+    const segment = requiredSegment(segments, index);
+    if (!Number.isInteger(splitAt) || splitAt <= 0) throw new Error("Place the cursor inside the segment text.");
+    const chars = [...segment.text];
+    const left = chars.slice(0, splitAt).join("").trim();
+    const right = chars.slice(splitAt).join("").trim();
+    if (!left || !right) throw new Error("Both segments need text.");
+    const end = Math.max(segment.start, segment.end);
+    const boundary = segment.start + (end - segment.start) * [...left].length / ([...left].length + [...right].length);
+    segments.splice(index, 1, { ...segment, text: left, end: boundary }, { ...segment, text: right, start: boundary, end });
+    const remap = (i: number) => i > index ? i + 1 : i;
+    meeting.annotations = { ...meeting.annotations, bookmarks: meeting.annotations.bookmarks.map((bookmark) =>
+      ({ ...bookmark, segmentIndex: remap(bookmark.segmentIndex) })) };
+    remapNotes(meeting, remap, false);
+  }, true),
+  mergeSegment: async (id, index) => updateTranscript(id, (segments, meeting) => {
+    const first = requiredSegment(segments, index);
+    const next = requiredSegment(segments, index + 1);
+    const failed = Boolean(first.failed && next.failed);
+    const text = failed ? FAILED_CLIP_TEXT : [first, next].filter((segment) => !segment.failed)
+      .map((segment) => segment.text.trim()).filter(Boolean).join(" ");
+    segments.splice(index, 2, { ...first, text, failed, end: Math.max(first.end, next.end) });
+    const remap = (i: number) => i > index ? i - 1 : i;
+    const bookmarks = meeting.annotations.bookmarks;
+    const kept = bookmarks.find((bookmark) => bookmark.segmentIndex === index);
+    const removed = bookmarks.find((bookmark) => bookmark.segmentIndex === index + 1);
+    meeting.annotations = { ...meeting.annotations, bookmarks: bookmarks.flatMap((bookmark) => {
+      if (bookmark === kept && removed?.note.trim() && kept.note.trim() !== removed.note.trim()) {
+        return [{ ...kept, note: [kept.note.trim(), removed.note.trim()].filter(Boolean).join("\n") }];
+      }
+      if (bookmark === removed) return kept ? [] : [{ ...bookmark, segmentIndex: index, start: first.start }];
+      return [{ ...bookmark, segmentIndex: remap(bookmark.segmentIndex) }];
+    }) };
+    remapNotes(meeting, remap, true);
+  }, true),
+  retrySegment: async (id, index, hint) => {
+    const { meta } = get(id);
+    if (!meta.audio_file) throw new Error(S.noImportedAudio);
+    if (!meta.can_transcribe) throw new Error("The meeting audio was deleted.");
+    if (["recording", "queued", "transcribing"].includes(meta.status)) throw new Error("The meeting audio is in use.");
+    const terms = (hint ?? "").split(/[,\n]/).map((term) => term.trim()).filter(Boolean);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    return updateTranscript(id, (segments, meeting) => {
+      if (!meeting.meta.can_transcribe) throw new Error("The meeting audio was deleted.");
+      const segment = requiredSegment(segments, index);
+      const text = terms.length ? `The team discussed ${terms.join(", ")}.` : "The team continued the discussion.";
+      segments[index] = { ...segment, text, failed: false };
+      if (meeting.notes) meeting.notes.outdated = true;
+    });
+  },
   deleteMeeting: async (id) => { stopJob(id); meetings.delete(id); },
   deleteAudio: async (id) => {
     const meeting = get(id);
+    if (!meeting.meta.audio_file) throw new Error(S.noImportedAudio);
     return put({ ...meeting, meta: { ...meeting.meta, audio_deleted_at: epoch(), can_transcribe: false } });
   },
   getSettings: async () => structuredClone(settings),
   setRetention: async (retention) => { settings = { ...settings, retention }; return structuredClone(settings); },
-  saveSettings: async (next) => { settings = structuredClone(next); return structuredClone(settings); },
+  saveSettings: async (next) => {
+    const notes = cleanNotesPreferences(next);
+    settings = { ...structuredClone(next), ...notes, redaction_terms: cleanRedactionTerms(next.redaction_terms) };
+    try {
+      globalThis.sessionStorage?.setItem(NOTES_URL_KEY, notes.notes_api_base_url ?? "");
+      globalThis.sessionStorage?.setItem(NOTES_MODEL_KEY, notes.notes_model ?? "");
+      globalThis.sessionStorage?.setItem(REDACT_PII_KEY, String(settings.redact_pii_for_cloud));
+      globalThis.sessionStorage?.setItem(REDACTION_TERMS_KEY, settings.redaction_terms.join("\n"));
+    } catch {
+    }
+    return structuredClone(settings);
+  },
+  listNotesModels: async (baseUrl) => {
+    const url = new URL(baseUrl);
+    if (LOOPBACK_HOSTS.includes(url.hostname) && ["http:", "https:"].includes(url.protocol)) {
+      if (url.port === "11434") return ["deepseek-r1:14b", "gemma3:27b", "qwen2.5:14b"];
+      if (url.port === "1234") return ["google/gemma-3-12b", "qwen/qwen2.5-14b-instruct"];
+    }
+    if (url.origin === "https://openrouter.ai") return ["deepseek/deepseek-v3.2", "google/gemma-4-31b-it"];
+    throw new Error("Could not reach the notes server.");
+  },
   setApiKey: async () => { keyStored = true; },
   clearApiKey: async () => { keyStored = false; },
   listAudioDevices: async () => ({
@@ -436,15 +911,27 @@ export const demoApi: PreviewAPI = {
     settings = { ...settings, retention, retention_notice_answered: true };
     return structuredClone(settings);
   },
-  exportMeeting: async (id) => { get(id); },
-  generateNotes: (id, lang) => {
+  exportMeeting: async (id, format) => {
     const meeting = get(id);
+    switch (format) {
+      case "markdown":
+      case "json":
+      case "docx":
+      case "html":
+        if (!meeting.transcript) throw new Error(S.transcriptUnavailable);
+        return;
+    }
+  },
+  generateNotes: (id, lang, template) => {
+    const meeting = get(id);
+    const content = template === "general" ? sampleNotes : previewTemplates[template];
+    const redactedItems = previewRedactedItems();
     meeting.notes_busy = true;
     return new Promise((resolve, reject) => {
       notesCancels.set(id, () => reject("cancelled"));
       notesJobs.set(id, setTimeout(() => {
         meeting.notes_busy = false;
-        meeting.notes = storedNotes({ ...sampleNotes, lang }, false);
+        meeting.notes = storedNotes({ ...sampleNotes, ...content, lang, template }, false, redactedItems);
         notesJobs.delete(id);
         notesCancels.delete(id);
         resolve(structuredClone(meeting.notes));
@@ -462,8 +949,15 @@ export const demoApi: PreviewAPI = {
   },
   saveNotes: async (id, notes) => {
     const meeting = get(id);
-    meeting.notes = storedNotes(notes, true);
+    meeting.notes = meeting.notes
+      ? { ...meeting.notes, notes: structuredClone(notes), edited: true }
+      : storedNotes(notes, true);
     return structuredClone(meeting.notes);
+  },
+  saveAnnotations: async (id, annotations) => {
+    const meeting = get(id);
+    meeting.annotations = structuredClone(annotations);
+    return structuredClone(meeting.annotations);
   },
   openMicSettings: async () => {},
   openSystemAudioSettings: async () => {},

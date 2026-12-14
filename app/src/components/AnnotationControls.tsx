@@ -1,4 +1,5 @@
-import { ANNOTATION_TAGS, type AnnotationTag, type LiveMarker } from "../lib/annotations";
+import type { AnnotationTag, LiveMarker } from "../api";
+import { ANNOTATION_TAGS } from "../lib/annotations";
 import { formatTimestamp } from "../format";
 import { S } from "../strings";
 import { Icon } from "./Icon";
@@ -18,7 +19,7 @@ export function TagPicker({ selected, onSelect }: { selected: AnnotationTag; onS
 export function MarkerList({ markers, onJump, onRemove }: {
   markers: LiveMarker[];
   onJump?: (marker: LiveMarker) => void;
-  onRemove: (id: string) => void;
+  onRemove?: (id: string) => void;
 }) {
   return (
     <ul className="marker-list">
@@ -33,7 +34,10 @@ export function MarkerList({ markers, onJump, onRemove }: {
         return (
           <li key={marker.id} className="marker-item">
             {onJump ? <button className="marker-link" onClick={() => onJump(marker)}>{label}</button> : <span className="marker-link">{label}</span>}
-            <button className="icon-btn small" aria-label={S.removeMark} title={S.removeMark} onClick={() => onRemove(marker.id)}><Icon name="close" size={13} /></button>
+            {onRemove && (
+              <button className="icon-btn small" aria-label={S.removeMark} title={S.removeMark}
+                onClick={() => onRemove(marker.id)}><Icon name="close" size={13} /></button>
+            )}
           </li>
         );
       })}

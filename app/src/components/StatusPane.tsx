@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import type { Meta } from "../api";
 import { formatLongDate } from "../format";
 import { S } from "../strings";
@@ -12,9 +12,10 @@ interface Props {
   transcriptError?: string;
   onTranscribe: (numSpeakers: number | null) => void;
   onDelete: () => void;
+  children?: ReactNode;
 }
 
-export function StatusPane({ meta, transcriptError, onTranscribe, onDelete }: Props) {
+export function StatusPane({ meta, transcriptError, onTranscribe, onDelete, children }: Props) {
   const [speakers, setSpeakers] = useState<number | null>(meta.num_speakers);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const { title, body } = transcriptError
@@ -38,6 +39,7 @@ export function StatusPane({ meta, transcriptError, onTranscribe, onDelete }: Pr
           </button>
         </div>
       </div>
+      {children}
       {confirmDelete && (
         <Confirm
           title={S.confirmDeleteTitle}

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { filterMeetings, stepMatch, transcriptMatches } from "./search.ts";
+import { createMeetingSearch, filterMeetings, highlightSnippet, parseMeetingQuery, stepMatch, transcriptMatches, type MeetingSearchResult } from "./search.ts";
+import type { SearchHit } from "../api.ts";
 
 test("filters meetings by title or a renamed speaker in library order", () => {
   const title = { title: "Ceiba planning", speaker_names: { spk0: "Budi" } };
@@ -29,4 +30,44 @@ test("match navigation wraps and handles an empty or shortened result set", () =
   assert.equal(stepMatch(0, 3, -1), 2);
   assert.equal(stepMatch(9, 3, -1), 1);
   assert.equal(stepMatch(0, 0, -1), 0);
+});
+
+test("highlights literal case-insensitive tokens and preserves Unicode characters", () => {
+  const { tokens, tags } = parseMeetingQuery(" #DECISION  RéNcAnA (A) 🦀 i ");
+  assert.deepEqual(tags, ["decision"]);
+  assert.deepEqual(highlightSnippet("…İ RÉNCANA (a) 🦀. <b>", tokens), [
+    { text: "…", match: false }, { text: "İ", match: true },
+    { text: " ", match: false }, { text: "RÉNCANA", match: true },
+    { text: " ", match: false }, { text: "(a)", match: true },
+    { text: " ", match: false }, { text: "🦀", match: true },
+    { text: ". <b>", match: false },
+  ]);
+});
+
+test("debounces edits and ignores stale responses and errors", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const requests = new Map<string, { resolve: (hits: SearchHit[]) => void; reject: () => void }>();
+  const search = createMeetingSearch((query) => new Promise((resolve, reject) => {
+    requests.set(query, { resolve, reject: () => reject(new Error("unavailable")) });
+  }));
+  const published: MeetingSearchResult[] = [];
+  const publish = (result: MeetingSearchResult) => published.push(result);
+  search.run("a", publish)();
+  search.run("alpha", publish);
+  t.mock.timers.tick(200);
+  search.run("beta", publish);
+  t.mock.timers.tick(200);
+  requests.get("beta")?.resolve([]);
+  await Promise.resolve();
+  requests.get("alpha")?.reject();
+  await Promise.resolve();
+  assert.deepEqual([...requests.keys()], ["alpha", "beta"]);
+  assert.deepEqual(published, [{ kind: "matches", hits: [] }]);
+
+  search.run("clear while loading", publish);
+  t.mock.timers.tick(200);
+  search.invalidate();
+  requests.get("clear while loading")?.resolve([]);
+  await Promise.resolve();
+  assert.equal(published.length, 1);
 });

@@ -6,9 +6,10 @@ use std::time::Instant;
 
 use annotator_core::pipeline::CancelToken;
 use anyhow::Result;
+use serde::Serialize;
 
 use crate::library::{Library, Meta, RecordingEnd};
-use crate::recorder::{self, Recorder, Track};
+use crate::recorder::{self, ActiveClock, Recorder, Track};
 
 pub trait Capture: Send {
     fn path(&self) -> &Path;
@@ -34,7 +35,7 @@ pub type Open<'a> = &'a dyn Fn(
     &str,
     Track,
     &Path,
-    Instant,
+    Arc<ActiveClock>,
     Option<Arc<AtomicBool>>,
     &CancelToken,
 ) -> Result<Box<dyn Capture>>;
@@ -43,6 +44,7 @@ pub struct Session {
     id: String,
     mic: Box<dyn Capture>,
     system: Option<Box<dyn Capture>>,
+    clock: Arc<ActiveClock>,
     live_cancel: CancelToken,
     live_workers: Vec<JoinHandle<()>>,
 }
@@ -50,6 +52,12 @@ pub struct Session {
 pub struct Stopped {
     pub meta: Option<Meta>,
     pub queue_error: Option<anyhow::Error>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct RecordingPause {
+    pub paused: bool,
+    pub elapsed_s: f64,
 }
 
 impl Session {
@@ -78,7 +86,7 @@ impl Session {
         open: Open,
         live_cancel: &CancelToken,
     ) -> Result<Self> {
-        let t0 = Instant::now();
+        let clock = Arc::new(ActiveClock::new(Instant::now()));
         let system_path = lib.system_audio_path(meta);
         let system_sound = system_path
             .as_ref()
@@ -87,7 +95,7 @@ impl Session {
             &meta.id,
             Track::Mic,
             &lib.audio_path(meta),
-            t0,
+            clock.clone(),
             system_sound.clone(),
             live_cancel,
         )?;
@@ -96,7 +104,7 @@ impl Session {
                 &meta.id,
                 Track::System,
                 &path,
-                t0,
+                clock.clone(),
                 system_sound,
                 live_cancel,
             ) {
@@ -113,6 +121,7 @@ impl Session {
             id: meta.id.clone(),
             mic,
             system,
+            clock,
             live_cancel: live_cancel.clone(),
             live_workers: Vec::new(),
         })
@@ -128,6 +137,24 @@ impl Session {
 
     pub fn system_device(&self) -> Option<&str> {
         self.system.as_deref().map(Capture::device)
+    }
+
+    pub fn elapsed_s(&self) -> f64 {
+        self.clock.active_elapsed().as_secs_f64()
+    }
+
+    pub fn pause(&self) -> RecordingPause {
+        RecordingPause {
+            paused: true,
+            elapsed_s: self.clock.pause(),
+        }
+    }
+
+    pub fn resume(&self) -> RecordingPause {
+        RecordingPause {
+            paused: false,
+            elapsed_s: self.clock.resume(),
+        }
     }
 
     pub fn cancel_live(&self) {
@@ -158,9 +185,14 @@ impl Session {
         let had_system = self.system.is_some();
         let (mic, system_kept) = self.stop_tracks();
         if mic.is_ok() && nothing_recorded(&mic_path, had_system && system_kept) {
-            lib.delete(&id)?;
+            let meta = if lib.discard_unannotated_recording(&id)? {
+                None
+            } else {
+                let end = RecordingEnd::Failed("No audio was recorded.".into());
+                Some(lib.recording_ended(&id, system_kept, end)?)
+            };
             return Ok(Stopped {
-                meta: None,
+                meta,
                 queue_error: None,
             });
         }
@@ -278,13 +310,18 @@ mod tests {
         }
     }
 
+    struct OpenedTrack {
+        clock: Arc<ActiveClock>,
+        sound: Option<Arc<AtomicBool>>,
+    }
+
     struct Rig {
         mic: &'static [i16],
         system: &'static [i16],
         fail_start: Option<Track>,
         fail_stop: Option<Track>,
         log: Arc<Mutex<Vec<String>>>,
-        opened: Mutex<Vec<(Instant, Option<Arc<AtomicBool>>)>>,
+        opened: Mutex<Vec<OpenedTrack>>,
     }
 
     impl Rig {
@@ -303,7 +340,7 @@ mod tests {
             &self,
             track: Track,
             path: &Path,
-            t0: Instant,
+            clock: Arc<ActiveClock>,
             sound: Option<Arc<AtomicBool>>,
             live_cancel: &CancelToken,
         ) -> Result<Box<dyn Capture>> {
@@ -311,7 +348,10 @@ mod tests {
                 anyhow::bail!("no device");
             }
             self.log.lock().unwrap().push(format!("start {track:?}"));
-            self.opened.lock().unwrap().push((t0, sound));
+            self.opened
+                .lock()
+                .unwrap()
+                .push(OpenedTrack { clock, sound });
             write_wav(
                 path,
                 match track {
@@ -334,7 +374,9 @@ mod tests {
                 "T",
                 online,
                 true,
-                &|_id, track, path, t0, sound, cancel| self.open(track, path, t0, sound, cancel),
+                &|_id, track, path, clock, sound, cancel| {
+                    self.open(track, path, clock, sound, cancel)
+                },
             )
         }
 
@@ -376,9 +418,11 @@ mod tests {
         assert!(meta.online());
         assert_eq!(session.system_device(), Some("Fake speakers"));
         let opened = rig.opened.lock().unwrap();
-        assert_eq!(opened[0].0, opened[1].0);
-        let (mic_flag, system_flag) =
-            (opened[0].1.as_ref().unwrap(), opened[1].1.as_ref().unwrap());
+        assert!(Arc::ptr_eq(&opened[0].clock, &opened[1].clock));
+        let (mic_flag, system_flag) = (
+            opened[0].sound.as_ref().unwrap(),
+            opened[1].sound.as_ref().unwrap(),
+        );
         assert!(Arc::ptr_eq(mic_flag, system_flag));
     }
 
@@ -425,6 +469,62 @@ mod tests {
     }
 
     #[test]
+    fn stopping_or_quitting_while_paused_preserves_the_audio_and_saved_duration() {
+        for on_exit in [false, true] {
+            let (_d, lib) = lib();
+            let rig = Rig::new();
+            let (mut session, meta) = rig.start(&lib, true).unwrap();
+            let live_finished = add_live_worker(&mut session);
+            let paused = session.pause();
+            assert!(paused.paused);
+            assert_eq!(session.pause(), paused);
+            assert_eq!(session.elapsed_s(), paused.elapsed_s);
+            assert!(
+                rig.opened
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|track| track.clock.is_paused())
+            );
+            assert_eq!(
+                session.resume(),
+                RecordingPause {
+                    paused: false,
+                    elapsed_s: paused.elapsed_s
+                }
+            );
+            session.pause();
+            if on_exit {
+                session.save_on_exit(&lib).unwrap();
+            } else {
+                session.stop(&lib, queue(&lib)).unwrap();
+            }
+            assert!(live_finished.load(std::sync::atomic::Ordering::SeqCst));
+            let saved = lib.load(&meta.id).unwrap();
+            assert_eq!(
+                saved.status,
+                if on_exit {
+                    Status::Recovered
+                } else {
+                    Status::Queued
+                }
+            );
+            assert_eq!(saved.duration_s, 2.0);
+            for path in [
+                lib.audio_path(&saved),
+                lib.system_audio_path(&saved).unwrap(),
+            ] {
+                let pcm: Vec<_> = hound::WavReader::open(path)
+                    .unwrap()
+                    .into_samples::<i16>()
+                    .map(Result::unwrap)
+                    .collect();
+                assert_eq!(pcm, SPEECH);
+            }
+        }
+    }
+
+    #[test]
     fn a_recording_that_holds_nothing_is_deleted_without_a_final_pass() {
         let (_d, lib) = lib();
         for (online, system) in [(false, SPEECH), (true, ZEROS)] {
@@ -440,6 +540,28 @@ mod tests {
             assert!(stopped.meta.is_none() && stopped.queue_error.is_none());
             assert!(lib.list().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn a_silent_recording_keeps_its_scratchpad_without_a_final_pass() {
+        let (_d, lib) = lib();
+        let rig = Rig {
+            mic: ZEROS,
+            ..Rig::new()
+        };
+        let (session, meta) = rig.start(&lib, false).unwrap();
+        let annotations = crate::library::MeetingAnnotations {
+            scratchpad: "Check the agenda".into(),
+            ..Default::default()
+        };
+        lib.save_annotations(&meta.id, &annotations).unwrap();
+        let saved = session
+            .stop(&lib, |_| panic!("nothing to transcribe"))
+            .unwrap()
+            .meta
+            .unwrap();
+        assert_eq!(saved.status, Status::Failed);
+        assert_eq!(lib.load_annotations(&meta.id).unwrap(), annotations);
     }
 
     #[test]

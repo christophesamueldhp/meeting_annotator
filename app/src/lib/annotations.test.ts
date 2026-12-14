@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  addLiveMarker, allAnnotationTimes, clearAnnotations, filterSegments, loadAnnotations, nearestSegmentIndex,
-  removeLiveMarker, saveAnnotations, setSegmentBookmarkNote, setSegmentBookmarkTag, toggleActionCompleted,
-  toggleSegmentBookmark,
+  addLiveMarker, allAnnotationTimes, appendScratchpadTimestamp, clearLegacyAnnotations,
+  createAnnotationStore, EMPTY_ANNOTATIONS, filterSegments, nearestSegmentIndex, pendingLegacyMarkCounts, readLegacyAnnotations,
+  removeLiveMarker, setScratchpad, setSegmentBookmarkNote, setSegmentBookmarkTag, toggleActionCompleted, toggleSegmentBookmark,
 } from "./annotations.ts";
 
 const storeKey = "meeting-annotator:annotations:v1";
@@ -17,20 +17,20 @@ function memoryStorage() {
   };
 }
 
-test("stores each meeting independently and removes only the requested entry", () => {
+test("reads old annotations and removes only the migrated entry", () => {
   const storage = memoryStorage();
-  const empty = loadAnnotations("first", storage);
-  assert.deepEqual(empty, { bookmarks: [], liveMarkers: [], completedActions: [] });
+  const empty = readLegacyAnnotations("first", storage);
+  assert.deepEqual(empty, EMPTY_ANNOTATIONS);
   const first = addLiveMarker(toggleSegmentBookmark(empty, 1, 12), 8, "decision", "Lock API");
   const second = toggleActionCompleted(empty, "task");
-  saveAnnotations("first", first, storage);
-  saveAnnotations("second", second, storage);
-  assert.deepEqual(loadAnnotations("first", storage), first);
-  assert.deepEqual(loadAnnotations("second", storage), second);
-  clearAnnotations("first", storage);
-  assert.deepEqual(loadAnnotations("first", storage), empty);
-  assert.deepEqual(loadAnnotations("second", storage), second);
-  clearAnnotations("second", storage);
+  storage.setItem(storeKey, JSON.stringify({ first, second }));
+  assert.deepEqual(readLegacyAnnotations("first", storage), first);
+  assert.deepEqual(readLegacyAnnotations("second", storage), second);
+  assert.deepEqual(pendingLegacyMarkCounts(storage), { first: 2, second: 0 });
+  clearLegacyAnnotations("first", storage);
+  assert.deepEqual(readLegacyAnnotations("first", storage), empty);
+  assert.deepEqual(readLegacyAnnotations("second", storage), second);
+  clearLegacyAnnotations("second", storage);
   assert.equal(storage.getItem(storeKey), null);
 });
 
@@ -46,32 +46,29 @@ test("validates records and salvages valid items from older or damaged entries",
     },
     partial: { liveMarkers: [marker] },
   }));
-  assert.deepEqual(loadAnnotations("demo", storage), { bookmarks: [bookmark], liveMarkers: [marker], completedActions: ["task"] });
-  assert.deepEqual(loadAnnotations("partial", storage), { bookmarks: [], liveMarkers: [marker], completedActions: [] });
+  assert.deepEqual(readLegacyAnnotations("demo", storage), { ...EMPTY_ANNOTATIONS, bookmarks: [bookmark], liveMarkers: [marker], completedActions: ["task"] });
+  assert.deepEqual(readLegacyAnnotations("partial", storage), { ...EMPTY_ANNOTATIONS, liveMarkers: [marker] });
   storage.setItem(storeKey, '{"demo":');
-  assert.deepEqual(loadAnnotations("demo", storage), { bookmarks: [], liveMarkers: [], completedActions: [] });
-  saveAnnotations("demo", { bookmarks: [bookmark], liveMarkers: [marker], completedActions: [] }, storage);
-  assert.equal(loadAnnotations("demo", storage).bookmarks.length, 1);
+  assert.deepEqual(readLegacyAnnotations("demo", storage), EMPTY_ANNOTATIONS);
 });
 
 test("supports reserved meeting IDs and storage that denies reads or writes", () => {
   const storage = memoryStorage();
-  const empty = loadAnnotations("missing", storage);
-  assert.deepEqual(loadAnnotations("constructor", storage), empty);
+  const empty = readLegacyAnnotations("missing", storage);
+  assert.deepEqual(readLegacyAnnotations("constructor", storage), empty);
   const marked = toggleSegmentBookmark(empty, 0, 0);
-  saveAnnotations("__proto__", marked, storage);
-  assert.deepEqual(loadAnnotations("__proto__", storage), marked);
-  clearAnnotations("__proto__", storage);
-  assert.deepEqual(loadAnnotations("__proto__", storage), empty);
+  storage.setItem(storeKey, JSON.stringify({ ["__proto__"]: marked }));
+  assert.deepEqual(readLegacyAnnotations("__proto__", storage), marked);
+  clearLegacyAnnotations("__proto__", storage);
+  assert.deepEqual(readLegacyAnnotations("__proto__", storage), empty);
   const blocked = () => { throw new Error("storage denied"); };
   const denied = { getItem: blocked, setItem: blocked, removeItem: blocked };
-  assert.deepEqual(loadAnnotations("demo", denied), empty);
-  assert.doesNotThrow(() => saveAnnotations("demo", marked, denied));
-  assert.doesNotThrow(() => clearAnnotations("demo", denied));
+  assert.deepEqual(readLegacyAnnotations("demo", denied), empty);
+  assert.doesNotThrow(() => clearLegacyAnnotations("demo", denied));
 });
 
 test("toggles bookmarks and edits only the matching segment tag and note", () => {
-  const empty = loadAnnotations("demo", memoryStorage());
+  const empty = EMPTY_ANNOTATIONS;
   const key = toggleSegmentBookmark(empty, 0, 0);
   const marked = toggleSegmentBookmark(key, 2, 80, "action");
   const tagged = setSegmentBookmarkTag(marked, 2, "decision");
@@ -84,7 +81,7 @@ test("toggles bookmarks and edits only the matching segment tag and note", () =>
 });
 
 test("assigns unique live marker IDs and merges marks in chronological order", () => {
-  const empty = loadAnnotations("demo", memoryStorage());
+  const empty = EMPTY_ANNOTATIONS;
   const data = addLiveMarker(addLiveMarker(toggleSegmentBookmark(empty, 2, 44), 24, "question", "Review "), 76, "action", "");
   assert.notEqual(data.liveMarkers[0].id, data.liveMarkers[1].id);
   assert.equal(data.liveMarkers[0].label, "Review");
@@ -94,7 +91,7 @@ test("assigns unique live marker IDs and merges marks in chronological order", (
 });
 
 test("toggles completed actions independently", () => {
-  const empty = loadAnnotations("demo", memoryStorage());
+  const empty = EMPTY_ANNOTATIONS;
   const first = toggleActionCompleted(empty, "write");
   const both = toggleActionCompleted(first, "review");
   assert.deepEqual(both.completedActions, ["write", "review"]);
@@ -114,10 +111,119 @@ test("chooses a containing segment or the closest segment through a gap", () => 
 
 test("combines filters without renumbering segment indices", () => {
   const segments = [{ speaker: "A" }, { speaker: "B" }, { speaker: "A" }, { speaker: "B" }];
-  const data = toggleSegmentBookmark(toggleSegmentBookmark(loadAnnotations("demo", memoryStorage()), 1, 2), 2, 3);
+  const data = toggleSegmentBookmark(toggleSegmentBookmark(EMPTY_ANNOTATIONS, 1, 2), 2, 3);
   const options = { speaker: null, onlyBookmarked: false, bookmarks: data.bookmarks };
   assert.deepEqual(filterSegments(segments, options).map(({ index }) => index), [0, 1, 2, 3]);
   assert.deepEqual(filterSegments(segments, { ...options, speaker: "A" }).map(({ index }) => index), [0, 2]);
   assert.deepEqual(filterSegments(segments, { ...options, onlyBookmarked: true }).map(({ index }) => index), [1, 2]);
   assert.deepEqual(filterSegments(segments, { ...options, speaker: "A", onlyBookmarked: true }), [{ index: 2, segment: segments[2] }]);
+});
+
+test("appends a timestamp without an extra newline or changes to the existing notes", () => {
+  assert.equal(appendScratchpadTimestamp(EMPTY_ANNOTATIONS, 3.9).scratchpad, "[00:03] ");
+  for (const text of ["Check API", "Check API\n"]) {
+    const data = setScratchpad(EMPTY_ANNOTATIONS, text);
+    assert.equal(appendScratchpadTimestamp(data, 78).scratchpad, "Check API\n[01:18] ");
+    assert.equal(data.scratchpad, text);
+  }
+});
+
+test("legacy annotations survive a failed migration and clear after the next successful save", async () => {
+  const storage = memoryStorage();
+  const marked = toggleSegmentBookmark(EMPTY_ANNOTATIONS, 1, 20);
+  storage.setItem(storeKey, JSON.stringify({ old: { bookmarks: marked.bookmarks } }));
+  let available = false;
+  const store = createAnnotationStore(async (_id, data) => {
+    if (!available) throw new Error("disk full");
+    return data;
+  }, storage);
+
+  const migration = store.open("old", EMPTY_ANNOTATIONS);
+  assert.ok(migration);
+  await assert.rejects(migration, /disk full/);
+  assert.deepEqual(readLegacyAnnotations("old", storage), marked);
+  assert.deepEqual(store.get("old"), marked);
+  available = true;
+  await store.flush("old");
+  assert.equal(storage.getItem(storeKey), null);
+});
+
+test("persisted annotations take precedence over legacy storage", () => {
+  const storage = memoryStorage();
+  storage.setItem(storeKey, JSON.stringify({ old: { completedActions: ["legacy"] } }));
+  const store = createAnnotationStore(async () => assert.fail("unexpected migration"), storage);
+  const disk = setScratchpad(EMPTY_ANNOTATIONS, "Current disk text");
+  assert.equal(store.open("old", disk), undefined);
+  assert.deepEqual(store.get("old"), disk);
+});
+
+test("rapid edits serialize and flush the latest snapshot without replacing it on reopen", async () => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const written: string[] = [];
+  const store = createAnnotationStore(async (_id, data) => {
+    if (written.length === 0) {
+      started.resolve();
+      await release.promise;
+    }
+    written.push(data.scratchpad);
+    return data;
+  }, memoryStorage());
+  store.open("A", EMPTY_ANNOTATIONS);
+  const first = store.edit("A", (data) => setScratchpad(data, "first"));
+  await started.promise;
+  const second = store.edit("A", (data) => setScratchpad(data, "second"));
+  const latest = store.edit("A", (data) => appendScratchpadTimestamp(setScratchpad(data, "latest"), 9));
+  store.open("A", EMPTY_ANNOTATIONS);
+  const flushed = store.flush("A");
+  assert.equal(store.get("A")?.scratchpad, "latest\n[00:09] ");
+  assert.deepEqual(written, []);
+  release.resolve();
+  await Promise.all([first, second, latest, flushed]);
+  assert.deepEqual(written, ["first", "latest\n[00:09] "]);
+});
+
+test("an optimistic action toggle stays in a scratchpad edit queued while it saves", async () => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let disk = EMPTY_ANNOTATIONS;
+  const store = createAnnotationStore(async (_id, data) => disk = data, memoryStorage());
+  const key = '["Send report",0]';
+  store.open("pilot", disk);
+  const action = store.toggleAction({
+    id: "pilot", key, load: async () => disk,
+    toggle: async () => {
+      started.resolve();
+      await release.promise;
+      disk = toggleActionCompleted(disk, key);
+      return disk;
+    },
+  });
+  assert.ok(action);
+  await started.promise;
+  const edit = store.edit("pilot", (data) => setScratchpad(data, "Follow up"));
+  assert.equal(store.isActionPending("pilot", key), true);
+  assert.equal(store.isActionCompleted("pilot", key, false), true);
+  assert.deepEqual(store.get("pilot"), { ...EMPTY_ANNOTATIONS, completedActions: [key], scratchpad: "Follow up" });
+  assert.deepEqual(disk, EMPTY_ANNOTATIONS);
+  release.resolve();
+  await Promise.all([action, edit]);
+  assert.equal(store.isActionPending("pilot", key), false);
+  assert.deepEqual(disk, { ...EMPTY_ANNOTATIONS, completedActions: [key], scratchpad: "Follow up" });
+  assert.deepEqual(store.get("pilot"), disk);
+});
+
+test("a failed inbox toggle rolls back and a successful one seeds the unopened meeting cache", async () => {
+  const disk = setScratchpad(EMPTY_ANNOTATIONS, "Existing notes");
+  const store = createAnnotationStore(async () => assert.fail("unexpected snapshot save"), memoryStorage());
+  const key = '["Send report",0]';
+  const toggle = (persist: () => Promise<typeof disk>) =>
+    store.toggleAction({ id: "pilot", key, load: async () => disk, toggle: persist });
+  const failed = toggle(async () => { throw new Error("disk full"); });
+  assert.ok(failed);
+  assert.equal(store.isActionCompleted("pilot", key, false), true);
+  await assert.rejects(failed, /disk full/);
+  assert.equal(store.isActionCompleted("pilot", key, false), false);
+  await toggle(async () => toggleActionCompleted(disk, key));
+  assert.deepEqual(store.get("pilot"), { ...disk, completedActions: [key] });
 });

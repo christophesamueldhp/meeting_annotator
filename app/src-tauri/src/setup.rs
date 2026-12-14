@@ -13,7 +13,7 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 
 use crate::jobs::LoadedEngines;
-use crate::secrets::{ApiKeySource, SecretStore};
+use crate::secrets::{ApiKeySource, SecretStore, key_with_fallback, stored_key};
 use crate::settings::Settings;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
@@ -49,13 +49,7 @@ impl Asr {
             Ok(url) => url,
             Err(e) => return Self::Unavailable(e.to_string()),
         };
-        let stored = match secrets.get((&base_url).into()) {
-            Ok(key) => key,
-            Err(_) => {
-                crate::log::warn("could not read the API key from the system credential store");
-                None
-            }
-        };
+        let stored = stored_key(&base_url, secrets);
         Self::for_endpoint(base_url, stored, read_env)
     }
 
@@ -95,17 +89,7 @@ impl Asr {
         stored: Option<String>,
         read_env: impl FnOnce(&str) -> Option<String>,
     ) -> Self {
-        let nonempty = |key: String| {
-            let key = key.trim();
-            (!key.is_empty()).then(|| key.to_owned())
-        };
-        let (api_key, key_source) = if let Some(key) = stored.and_then(nonempty) {
-            (key, ApiKeySource::Keychain)
-        } else if let Some(key) = read_env(base_url.key_env()).and_then(nonempty) {
-            (key, ApiKeySource::Env)
-        } else {
-            (String::new(), ApiKeySource::None)
-        };
+        let (api_key, key_source) = key_with_fallback(&base_url, stored, read_env);
         if base_url.is_openrouter() && key_source == ApiKeySource::None {
             Self::Local
         } else {
@@ -213,8 +197,17 @@ pub fn load_engines(store: &ModelStore, asr: &Asr) -> Result<LoadedEngines> {
     if !missing(store, asr).is_empty() {
         bail!("Speech models are missing. Download them in Settings.");
     }
-    let threads = config::default_threads();
-    let (engine, concurrency): (Box<dyn AsrEngine>, usize) = match asr {
+    let (engine, concurrency) = load_asr(store, asr)?;
+    Ok(LoadedEngines {
+        asr: engine,
+        concurrency,
+        diarizer: Box::new(SherpaDiarizer::from_store(store)?),
+        vad: Box::new(SileroVad::new(&store.path(config::VAD_MODEL)?)?),
+    })
+}
+
+pub(crate) fn load_asr(store: &ModelStore, asr: &Asr) -> Result<(Box<dyn AsrEngine>, usize)> {
+    Ok(match asr {
         Asr::Remote {
             base_url, api_key, ..
         } => (
@@ -227,18 +220,19 @@ pub fn load_engines(store: &ModelStore, asr: &Asr) -> Result<LoadedEngines> {
         ),
         Asr::Local => {
             let key = config::default_final_model();
+            if !store.is_ready(ModelStore::find(key)?) {
+                bail!("Speech models are missing. Download them in Settings.");
+            }
             (
-                Box::new(WhisperEngine::load(&store.path(key)?, key, threads)?),
+                Box::new(WhisperEngine::load(
+                    &store.path(key)?,
+                    key,
+                    config::default_threads(),
+                )?),
                 1,
             )
         }
         Asr::Unavailable(error) => bail!("{error}"),
-    };
-    Ok(LoadedEngines {
-        asr: engine,
-        concurrency,
-        diarizer: Box::new(SherpaDiarizer::from_store(store)?),
-        vad: Box::new(SileroVad::new(&store.path(config::VAD_MODEL)?)?),
     })
 }
 

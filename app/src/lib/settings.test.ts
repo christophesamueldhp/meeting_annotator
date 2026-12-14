@@ -45,12 +45,26 @@ test("the settings payload preserves the local live draft toggle and clears a bl
     mic_device: null,
     system_device: null,
     api_base_url: " http://models.internal:8000/v1 ",
+    notes_api_base_url: " http://localhost:11434/v1 ",
+    notes_model: " gemma3:27b ",
+    redact_pii_for_cloud: true,
+    redaction_terms: [],
     local_live_draft: true,
   } satisfies Settings;
-  assert.deepEqual(settingsForSave({ draft, glossary: "Ceiba\nHelix" }), {
+  assert.deepEqual(settingsForSave({ draft, glossary: "Ceiba\nHelix", redactionTerms: " Pilot A \r\nClient\n\npilot a" }), {
     ...draft, glossary: ["Ceiba", "Helix"], api_base_url: "http://models.internal:8000/v1",
+    notes_api_base_url: "http://localhost:11434/v1", notes_model: "gemma3:27b",
+    redaction_terms: ["Pilot A", "Client"],
   });
-  const cleared = settingsForSave({ draft: { ...draft, api_base_url: " ", local_live_draft: false }, glossary: "Ceiba" });
+  const cleared = settingsForSave({ draft: { ...draft, api_base_url: " ", local_live_draft: false }, glossary: "Ceiba", redactionTerms: "" });
   assert.equal(cleared.api_base_url, null);
+  assert.equal(cleared.notes_api_base_url, "http://localhost:11434/v1");
+  assert.equal(cleared.notes_model, "gemma3:27b");
   assert.equal(cleared.local_live_draft, false);
+  assert.deepEqual(settingsForSave({
+    draft: { ...draft, notes_api_base_url: " ", notes_model: " " }, glossary: "Ceiba", redactionTerms: "",
+  }), {
+    ...draft, api_base_url: "http://models.internal:8000/v1", glossary: ["Ceiba"],
+    notes_api_base_url: null, notes_model: null,
+  });
 });

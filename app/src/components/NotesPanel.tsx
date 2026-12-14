@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type Notes, type NotesLang, type Speaker, type StoredNotes } from "../api";
-import { copyMarkdown, notesToMarkdown } from "../lib/markdown";
-import { addNoteItem } from "../lib/noteItems";
+import { api, type Notes, type NotesLang, type NoteTemplate, type Segment, type Speaker, type StoredNotes } from "../api";
+import { copyMarkdown, notesToMarkdown, notesToWhatsApp } from "../lib/markdown";
+import { addNoteItem, editDecision, keyedActions, noteCitations } from "../lib/noteItems";
 import { notesSaves } from "../lib/saveQueue";
 import { assigneeIndex, speakerColor, speakerInk } from "../lib/timeline";
-import { S } from "../strings";
+import { isNoteTemplate, S } from "../strings";
 import { BrandMark } from "./BrandMark";
 import { Confirm } from "./Confirm";
 import { Icon } from "./Icon";
@@ -13,24 +13,36 @@ import { InlineInput } from "./InlineInput";
 interface Props {
   panelId: string;
   id: string;
+  title: string;
+  segments: readonly Segment[];
+  onJumpToSegment: (index: number) => void;
+  onFlushAnnotations: () => Promise<void>;
   stored: StoredNotes | null;
   draft: Notes | null;
   saving: boolean;
   initialLang: NotesLang;
   completedActions: string[];
   onActionToggle: (key: string) => void;
+  isActionToggleDisabled: (key: string) => boolean;
   onSave: (edit: NotesEdit) => void;
   speakers: Speaker[];
   busy: boolean;
+  transcriptEditing: boolean;
   onGenerating: (generating: boolean) => void;
   onError: (e: unknown) => void;
   onNotice: (message: string) => void;
   onChange: (stored: StoredNotes) => void;
 }
 
-export function NotesPanel({ panelId, id, stored, draft, saving, initialLang, completedActions, onActionToggle, onSave, speakers, busy, onGenerating, onError, onNotice, onChange }: Props) {
+export function NotesPanel({
+  panelId, id, title, segments, onJumpToSegment, onFlushAnnotations, stored, draft, saving, initialLang,
+  completedActions, onActionToggle, isActionToggleDisabled, onSave, speakers, busy, transcriptEditing, onGenerating, onError, onNotice, onChange,
+}: Props) {
   const [selectedLang, setLang] = useState<NotesLang | null>(null);
+  const [selectedTemplate, selectTemplate] = useState<NoteTemplate | null>(null);
   const lang = selectedLang ?? draft?.lang ?? initialLang;
+  const template = selectedTemplate ?? draft?.template ?? "general";
+  const canGenerate = !busy && !transcriptEditing && segments.length > 0;
   const [confirming, setConfirming] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const generation = useRef<{ cancelled: boolean; sent: boolean } | null>(null);
@@ -40,7 +52,7 @@ export function NotesPanel({ panelId, id, stored, draft, saving, initialLang, co
   }, [busy]);
 
   async function generate() {
-    if (busy || generation.current) return;
+    if (busy || transcriptEditing || generation.current) return;
     const request = { cancelled: false, sent: false };
     generation.current = request;
     setConfirming(false);
@@ -48,10 +60,13 @@ export function NotesPanel({ panelId, id, stored, draft, saving, initialLang, co
     try {
       await notesSaves.settled(id);
       if (request.cancelled) return;
+      await onFlushAnnotations();
+      if (request.cancelled) return;
       request.sent = true;
-      onChange(await api.generateNotes(id, lang));
+      onChange(await api.generateNotes(id, lang, template));
+      selectTemplate(null);
     } catch (e) {
-      if (e !== "cancelled") onError(e);
+      if (!request.cancelled && e !== "cancelled") onError(e);
     } finally {
       if (generation.current === request) {
         generation.current = null;
@@ -79,21 +94,28 @@ export function NotesPanel({ panelId, id, stored, draft, saving, initialLang, co
 
   const regenerate = () => (stored?.edited || saving ? setConfirming(true) : generate());
 
-  async function copyNotes() {
+  async function copyNotes(format: "markdown" | "whatsapp") {
     if (!draft) return;
     try {
-      await copyMarkdown(notesToMarkdown(draft));
-      onNotice(S.notesCopied);
+      const whatsApp = format === "whatsapp";
+      await copyMarkdown(whatsApp ? notesToWhatsApp(draft, { title, segments }) : notesToMarkdown(draft));
+      onNotice(whatsApp ? S.whatsAppCopied : S.notesCopied);
     } catch {
       onNotice(S.copyFailed);
     }
   }
 
   return (
-    <section className="notes" id={panelId} aria-labelledby={`${panelId}-heading`}>
+    <section className="notes" id={panelId} tabIndex={-1} aria-labelledby={`${panelId}-heading`}>
       <div className="section-head">
-        <h2 className="section-title" id={`${panelId}-heading`}>{S.notes}</h2>
-        <div className="section-tools">
+        <div className="notes-heading">
+          <h2 className="section-title" id={`${panelId}-heading`}>{S.notes}</h2>
+          {draft && !busy && <div className="section-tools">
+            <button className="btn btn-secondary compact" onClick={() => copyNotes("markdown")}><Icon name="copy" size={14} />{S.copyNotes}</button>
+            <button className="btn btn-secondary compact" onClick={() => copyNotes("whatsapp")}><Icon name="copy" size={14} />{S.copyWhatsApp}</button>
+          </div>}
+        </div>
+        <div className="notes-generation">
           <select aria-label={S.notesLanguage} value={lang} disabled={busy} onChange={(e) => {
             const value = e.target.value;
             if (value === "id" || value === "en") setLang(value);
@@ -101,26 +123,30 @@ export function NotesPanel({ panelId, id, stored, draft, saving, initialLang, co
             <option value="id">{S.notesLangs.id}</option>
             <option value="en">{S.notesLangs.en}</option>
           </select>
-          {draft && !busy && <button className="btn btn-secondary compact" onClick={copyNotes}><Icon name="copy" size={14} />{S.copyNotes}</button>}
-          {draft ? (
+          <select aria-label={S.notesTemplate} value={template} disabled={busy} onChange={(e) => {
+            const value = e.target.value;
+            if (isNoteTemplate(value)) selectTemplate(value);
+          }}>
+            {Object.entries(S.noteTemplates).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+          {busy ? (
+            <button className="btn btn-secondary compact" disabled={cancelling} onClick={cancel}>
+              {cancelling ? S.cancelling : S.cancel}
+            </button>
+          ) : draft ? (
             <button
               className="btn btn-secondary compact"
               aria-label={S.regenerateNotesLabel}
               title={S.regenerateNotesLabel}
-              disabled={busy}
+              disabled={!canGenerate}
               onClick={regenerate}
             >
               <Icon name="regenerate" size={14} />
               {S.regenerateNotes}
             </button>
           ) : (
-            <button className="btn btn-primary" disabled={busy} onClick={generate}>
+            <button className="btn btn-primary compact" disabled={!canGenerate} onClick={generate}>
               {S.generateNotes}
-            </button>
-          )}
-          {busy && (
-            <button className="btn btn-secondary" disabled={cancelling} onClick={cancel}>
-              {cancelling ? S.cancelling : S.cancel}
             </button>
           )}
         </div>
@@ -129,16 +155,23 @@ export function NotesPanel({ panelId, id, stored, draft, saving, initialLang, co
       {busy && (
         <p className="note-loading status-line" role="status"><BrandMark active />{S.generatingNotes}</p>
       )}
+      {stored && stored.redacted_items > 0 && !busy && (
+        <p className="notes-privacy-badge">{S.shieldedItems(stored.redacted_items)}</p>
+      )}
       {stored?.outdated && !busy && (
         <div className="notes-outdated" role="status">
           <p className="notes-hint"><Icon name="alert" size={15} />{S.notesOutdated}</p>
-          <button className="btn btn-secondary" onClick={regenerate}>
+          <button className="btn btn-secondary" disabled={!canGenerate} onClick={regenerate}>
             {S.regenerateNotes}
           </button>
         </div>
       )}
-      {draft && !busy && <NotesBody notes={draft} names={speakers.map((s) => s.name)} onSave={onSave}
-        completedActions={completedActions} onActionToggle={onActionToggle} />}
+      {draft && !busy && <div className="notes-content" inert={transcriptEditing}>
+        <NotesBody notes={draft} names={speakers.map((s) => s.name)} onSave={onSave}
+          completedActions={completedActions} onActionToggle={onActionToggle}
+          isActionToggleDisabled={isActionToggleDisabled}
+          segments={segments} onJumpToSegment={onJumpToSegment} />
+      </div>}
       {confirming && (
         <Confirm
           title={S.confirmRegenerateTitle}
@@ -163,16 +196,29 @@ function replaced<T>(list: T[], i: number, edit: (item: T) => T | null): T[] {
 
 const initial = (assignee: string | null) => (assignee?.trim()[0] ?? "").toUpperCase();
 
-function NotesBody({ notes, names, onSave, completedActions, onActionToggle }: {
+type CitationProps = Pick<Props, "segments" | "onJumpToSegment">;
+
+function Citations({ sources, segments, onJumpToSegment }: CitationProps & { sources: readonly number[] }) {
+  const citations = noteCitations(sources, segments);
+  if (citations.length === 0) return null;
+  return <span className="note-citations">
+    {citations.map(({ index, timestamp }) => (
+      <button key={index} type="button" className="note-citation mono" aria-label={S.jumpToCitation(timestamp)}
+        onClick={() => onJumpToSegment(index)}>{timestamp}</button>
+    ))}
+  </span>;
+}
+
+function NotesBody({ notes, names, onSave, completedActions, onActionToggle, isActionToggleDisabled, ...citationProps }: CitationProps & {
   notes: Notes;
   names: string[];
   onSave: (edit: NotesEdit) => void;
   completedActions: string[];
   onActionToggle: (key: string) => void;
+  isActionToggleDisabled: (key: string) => boolean;
 }) {
   const h = S.notesHeadings.en;
   const [collapsed, setCollapsed] = useState<Set<number>>(() => new Set());
-  const occurrences = new Map<string, number>();
   return (
     <>
       <div className="notes-block notes-summary">
@@ -193,8 +239,11 @@ function NotesBody({ notes, names, onSave, completedActions, onActionToggle }: {
             {notes.decisions.map((d, i) => (
               <li key={i} className="note-row">
                 <Icon name="check" size={14} />
-                <Editable text={d} onSave={(text) => onSave((current) => ({ ...current, decisions: replaced(current.decisions, i, () => text || null) }))} />
-                <DeleteNote label="Delete decision" onDelete={() => onSave((current) => ({ ...current, decisions: replaced(current.decisions, i, () => null) }))} />
+                <span>
+                  <Editable text={d} onSave={(text) => onSave((current) => editDecision(current, i, text))} />
+                  <Citations sources={notes.decision_sources[i] ?? []} {...citationProps} />
+                </span>
+                <DeleteNote label="Delete decision" onDelete={() => onSave((current) => editDecision(current, i, ""))} />
               </li>
             ))}
           </ul>
@@ -208,19 +257,20 @@ function NotesBody({ notes, names, onSave, completedActions, onActionToggle }: {
         </div>
         {notes.action_items.length > 0 && (
           <ul className="action-items">
-            {notes.action_items.map((a, i) => {
+            {keyedActions(notes.action_items).map(({ item: a, key }, i) => {
               const set = (edit: (item: typeof a) => typeof a | null) =>
                 onSave((current) => ({ ...current, action_items: replaced(current.action_items, i, edit) }));
               const who = assigneeIndex(a.assignee, names);
-              const occurrence = occurrences.get(a.task) ?? 0;
-              occurrences.set(a.task, occurrence + 1);
-              const key = JSON.stringify([a.task, occurrence]);
               const checked = completedActions.includes(key);
               return (
                 <li key={key} className="action-item note-row" data-completed={checked || undefined}>
-                  <input type="checkbox" checked={checked} aria-label={`Complete: ${a.task}`} onChange={() => onActionToggle(key)} />
+                  <input type="checkbox" checked={checked} disabled={isActionToggleDisabled(key)}
+                    aria-label={S.completeAction(a.task)} onChange={() => onActionToggle(key)} />
                   <span className="action-body">
-                    <Editable className="action-task" text={a.task} onSave={(task) => set((item) => task ? { ...item, task } : null)} />
+                    <span>
+                      <Editable className="action-task" text={a.task} onSave={(task) => set((item) => task ? { ...item, task } : null)} />
+                      <Citations sources={a.sources} {...citationProps} />
+                    </span>
                     <span className="action-meta">
                       <span
                         className={who === null ? "avatar unknown" : "avatar"}
@@ -234,7 +284,7 @@ function NotesBody({ notes, names, onSave, completedActions, onActionToggle }: {
                       <Editable text={a.due ?? ""} placeholder={S.notesDue} onSave={(due) => set((item) => ({ ...item, due: due || null }))} />
                     </span>
                   </span>
-                  <DeleteNote label="Delete action item" onDelete={() => {
+                  <DeleteNote label="Delete action item" disabled={isActionToggleDisabled(key)} onDelete={() => {
                     if (checked) onActionToggle(key);
                     set(() => null);
                   }} />
@@ -264,7 +314,10 @@ function NotesBody({ notes, names, onSave, completedActions, onActionToggle }: {
                     else next.add(i);
                     return next;
                   })}><Icon name={expanded ? "down" : "right"} size={14} /></button>
-                <Editable className="topic-title" text={t.title} onSave={(title) => set((topic) => title ? { ...topic, title } : null)} />
+                <span>
+                  <Editable className="topic-title" text={t.title} onSave={(title) => set((topic) => title ? { ...topic, title } : null)} />
+                  <Citations sources={t.sources} {...citationProps} />
+                </span>
                 <Count value={t.points.length} />
                 <DeleteNote label="Delete topic" onDelete={() => {
                   setCollapsed((current) => new Set([...current].filter((index) => index !== i).map((index) => index > i ? index - 1 : index)));
@@ -296,8 +349,8 @@ function Count({ value }: { value: number }) {
   return <span className="note-count">{value}</span>;
 }
 
-function DeleteNote({ label, onDelete }: { label: string; onDelete: () => void }) {
-  return <button className="icon-btn small note-delete" aria-label={label} title={label} onClick={onDelete}><Icon name="close" size={13} /></button>;
+function DeleteNote({ label, disabled, onDelete }: { label: string; disabled?: boolean; onDelete: () => void }) {
+  return <button className="icon-btn small note-delete" aria-label={label} title={label} disabled={disabled} onClick={onDelete}><Icon name="close" size={13} /></button>;
 }
 
 function AddNote({ label, onAdd }: { label: string; onAdd: (text: string) => void }) {

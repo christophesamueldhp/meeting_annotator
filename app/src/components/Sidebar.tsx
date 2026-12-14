@@ -1,8 +1,8 @@
-import { useState } from "react";
-import type { JobProgress, Meta, ProcessingInfo, RecordingMode } from "../api";
-import { formatDuration } from "../format";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { api, type JobProgress, type Meta, type ProcessingInfo, type RecordingMode, type SearchHit } from "../api";
+import { formatDuration, formatTimestamp } from "../format";
 import { groupMeetings, timeLabel } from "../lib/groups";
-import { filterMeetings } from "../lib/search";
+import { createMeetingSearch, filterMeetings, highlightSnippet, parseMeetingQuery, type MeetingSearchResult } from "../lib/search";
 import { speakerColor, stripRuns, type Strip } from "../lib/timeline";
 import { S } from "../strings";
 import { BrandMark } from "./BrandMark";
@@ -11,6 +11,9 @@ import { Icon } from "./Icon";
 interface Props {
   meetings: Meta[];
   selected: string | null;
+  inboxOpen: boolean;
+  askOpen: boolean;
+  openActionCount: number | null;
   recording: boolean;
   starting: boolean;
   mode: RecordingMode;
@@ -20,12 +23,18 @@ interface Props {
   provider: ProcessingInfo["provider"] | undefined;
   theme: "light" | "dark";
   onThemeToggle: () => void;
-  onSelect: (selection: { id: string; fromDrawer: boolean }) => void;
+  onSelect: (selection: Selection) => void;
   onModeChange: (mode: RecordingMode) => void;
   onRecord: () => void;
   onImport: () => void;
   onSettings: () => void;
 }
+
+type Selection =
+  | { kind: "inbox" }
+  | { kind: "ask" }
+  | { kind: "meeting"; id: string; fromDrawer: boolean }
+  | { kind: "hit"; hit: SearchHit };
 
 const MODES = [
   { mode: "in-person", label: S.inPerson, icon: "mic" },
@@ -40,17 +49,85 @@ const FILTERS = [
 
 const isActive = (m: Meta) => m.status === "recording" || m.status === "queued" || m.status === "transcribing";
 
-export function Sidebar({ meetings, selected, recording, starting, mode, progress, legacyStrips, markCounts, provider, theme, onThemeToggle, onSelect, onModeChange, onRecord, onImport, onSettings }: Props) {
+export function Sidebar({ meetings, selected, inboxOpen, askOpen, openActionCount, recording, starting, mode, progress, legacyStrips, markCounts, provider, theme, onThemeToggle, onSelect, onModeChange, onRecord, onImport, onSettings }: Props) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<(typeof FILTERS)[number]["value"]>("all");
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [searchResult, setSearchResult] = useState<MeetingSearchResult | null>(null);
+  const [meetingSearch] = useState(() => createMeetingSearch(api.searchMeetings));
+  const searchInput = useRef<HTMLInputElement>(null);
+  const searchResults = useRef<HTMLElement>(null);
+  const term = query.trim();
+  const searchable = Array.from(term).length >= 2 || term.startsWith("#");
+  const { tokens } = parseMeetingQuery(term);
+
+  useEffect(() => {
+    if (searchable) return meetingSearch.run(term, setSearchResult);
+  }, [meetingSearch, searchable, term, meetings]);
+
+  useEffect(() => {
+    function focusSearch(event: globalThis.KeyboardEvent) {
+      const input = searchInput.current;
+      if (!input || input.closest("[inert]") || document.querySelector("dialog[open]")) return;
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey
+        || (!event.metaKey && !event.ctrlKey) || event.key.toLowerCase() !== "k") return;
+      event.preventDefault();
+      setDrawerOpen(true);
+      requestAnimationFrame(() => {
+        input.focus();
+        input.select();
+      });
+    }
+    window.addEventListener("keydown", focusSearch);
+    return () => window.removeEventListener("keydown", focusSearch);
+  }, []);
+
+  function updateQuery(next: string) {
+    if (next.trim() !== term) {
+      meetingSearch.invalidate();
+      setSearchResult(null);
+    }
+    setQuery(next);
+  }
+
+  function clearSearch() {
+    updateQuery("");
+    searchInput.current?.focus();
+  }
+
+  function navigateSearch(event: KeyboardEvent<HTMLDivElement>) {
+    const buttons = Array.from(searchResults.current?.querySelectorAll<HTMLButtonElement>("button.meeting") ?? []);
+    const index = buttons.findIndex((button) => button === event.target);
+    const fromSearch = event.target === searchInput.current;
+    if ((!fromSearch && index < 0) || event.nativeEvent.isComposing) return;
+    if (event.key === "Escape" && query) {
+      event.preventDefault();
+      clearSearch();
+    } else if (buttons.length && event.key === "ArrowDown") {
+      event.preventDefault();
+      buttons[(index + 1) % buttons.length]?.focus();
+    } else if (buttons.length && event.key === "ArrowUp") {
+      event.preventDefault();
+      if (index === 0) searchInput.current?.focus();
+      else buttons[index < 0 ? buttons.length - 1 : index - 1]?.focus();
+    } else if (fromSearch && term && event.key === "Enter") {
+      event.preventDefault();
+      buttons[0]?.click();
+    }
+  }
+
   const hasMarks = meetings.some(({ id }) => (markCounts.get(id) ?? 0) > 0);
   const hasActive = meetings.some(isActive);
-  const results = filterMeetings(meetings, query).filter((meeting) => {
+  const allowed = meetings.filter((meeting) => {
     if (filter === "annotated") return (markCounts.get(meeting.id) ?? 0) > 0;
     if (filter === "active") return isActive(meeting);
     return true;
   });
+  const results = filterMeetings(allowed, term);
+  const allowedIds = new Set(allowed.map(({ id }) => id));
+  const hits = searchable && searchResult?.kind === "matches" ? searchResult.hits.filter(
+    (hit) => hit.kind !== "title" && hit.kind !== "speaker" && allowedIds.has(hit.meeting_id),
+  ) : [];
   const now = new Date();
 
   return (
@@ -87,7 +164,26 @@ export function Sidebar({ meetings, selected, recording, starting, mode, progres
           <Icon name="import" /><span>{S.importFile}</span>
         </button>
       </div>
-      <div id="sidebar-library" className="rail-drawer">
+      <div id="sidebar-library" className="rail-drawer" onKeyDown={navigateSearch}>
+        <div className="rail-workspaces">
+          <button className="meeting rail-inbox" type="button" aria-current={inboxOpen ? "page" : undefined} onClick={() => {
+            setDrawerOpen(false);
+            onSelect({ kind: "inbox" });
+          }}>
+            <Icon name="check" />
+            <span>{S.actionInbox}</span>
+            {openActionCount !== null && (
+              <span className="library-count mono" aria-label={S.inboxOpenCount(openActionCount)}>{openActionCount}</span>
+            )}
+          </button>
+          <button className="meeting rail-inbox" type="button" aria-current={askOpen ? "page" : undefined} onClick={() => {
+            setDrawerOpen(false);
+            onSelect({ kind: "ask" });
+          }}>
+            <Icon name="help" />
+            <span>{S.askMeetings}</span>
+          </button>
+        </div>
         <div className="rail-tools">
           <div className="rail-library-heading">
             <h2>{S.meetings}</h2>
@@ -95,11 +191,10 @@ export function Sidebar({ meetings, selected, recording, starting, mode, progres
           </div>
           <div className="search-field">
             <Icon name="search" size={15} />
-            <input type="search" aria-label={S.searchMeetings} placeholder={S.searchMeetings} value={query}
-              onChange={(e) => setQuery(e.currentTarget.value)}
-              onKeyDown={(e) => { if (e.key === "Escape") setQuery(""); }}
+            <input ref={searchInput} type="search" aria-label={S.searchMeetings} placeholder={S.searchMeetings}
+              aria-keyshortcuts="Meta+K Control+K" value={query} onChange={(e) => updateQuery(e.currentTarget.value)}
             />
-            {query && <button className="icon-btn small" aria-label={S.clearSearch} onClick={() => setQuery("")}><Icon name="close" size={14} /></button>}
+            {query && <button className="icon-btn small" aria-label={S.clearSearch} onClick={clearSearch}><Icon name="close" size={14} /></button>}
           </div>
           {(hasMarks || hasActive || filter !== "all") && (
             <div className="rail-filters" role="group" aria-label="Filter meetings">
@@ -109,8 +204,7 @@ export function Sidebar({ meetings, selected, recording, starting, mode, progres
             </div>
           )}
         </div>
-        <nav className="groups" aria-label={S.meetings}>
-          {results.length === 0 && <p className="no-meetings">{meetings.length === 0 ? S.noMeetings : S.noMatchingMeetings}</p>}
+        <nav className="groups" aria-label={S.meetings} ref={searchResults}>
           {groupMeetings(results, now).map((group) => (
             <section key={group.label} className="group">
               <h2>{group.label}</h2>
@@ -118,11 +212,11 @@ export function Sidebar({ meetings, selected, recording, starting, mode, progres
                 const count = markCounts.get(m.id) ?? 0;
                 return (
                   <button key={m.id} className="meeting" aria-current={m.id === selected ? "true" : undefined} onClick={() => {
-                    onSelect({ id: m.id, fromDrawer: drawerOpen });
+                    onSelect({ kind: "meeting", id: m.id, fromDrawer: drawerOpen });
                     setDrawerOpen(false);
                   }}>
                     <span className="meeting-top">
-                      <span className="meeting-title">{m.title}</span>
+                      <span className="meeting-title"><SearchHighlight text={m.title} tokens={tokens} /></span>
                       {count > 0 && <span className="rail-mark mono" aria-label={S.markCount(count)}><Icon name="mark" size={12} />{count}</span>}
                     </span>
                     <span className="meeting-sub">
@@ -135,6 +229,25 @@ export function Sidebar({ meetings, selected, recording, starting, mode, progres
               })}
             </section>
           ))}
+          {hits.length > 0 && (
+            <section className="group" aria-label={S.deepSearchHits}>
+              <h2>{S.deepSearchHits}</h2>
+              {hits.map((hit, index) => (
+                <SearchResult key={hit.meeting_id + ":" + hit.kind + ":" + index} hit={hit} tokens={tokens}
+                  onSelect={() => {
+                    setDrawerOpen(false);
+                    onSelect({ kind: "hit", hit });
+                  }} />
+              ))}
+            </section>
+          )}
+          {searchable && searchResult?.kind === "failed" ? (
+            <p className="no-meetings" role="status">{S.searchFailed}</p>
+          ) : results.length === 0 && hits.length === 0 && (
+            <p className="no-meetings" role="status">
+              {meetings.length === 0 ? S.noMeetings : searchable && searchResult === null ? S.searchingMeetings : S.noMatchingMeetings}
+            </p>
+          )}
         </nav>
         <div className="rail-footer">
           <button className="import-btn settings-btn" onClick={onSettings}>
@@ -153,6 +266,27 @@ export function Sidebar({ meetings, selected, recording, starting, mode, progres
         </div>
       </div>
     </aside>
+  );
+}
+
+function SearchHighlight({ text, tokens }: { text: string; tokens: readonly string[] }) {
+  if (!tokens.length) return text;
+  return highlightSnippet(text, tokens).map((piece, index) =>
+    piece.match ? <mark key={index}>{piece.text}</mark> : piece.text,
+  );
+}
+
+function SearchResult({ hit, tokens, onSelect }: { hit: SearchHit; tokens: readonly string[]; onSelect: () => void }) {
+  return (
+    <button type="button" className="meeting meeting-search-hit" onClick={onSelect}>
+      <span className="meeting-title">{hit.meeting_title}</span>
+      <span className="meeting-search-meta">
+        <span className="meeting-search-kind">{S.searchKinds[hit.kind]}</span>
+        {hit.speaker && <span className="meeting-search-speaker"><SearchHighlight text={hit.speaker} tokens={tokens} /></span>}
+        {hit.timestamp_s !== null && <span className="mono">[{formatTimestamp(hit.timestamp_s)}]</span>}
+      </span>
+      <span className="meeting-search-snippet"><SearchHighlight text={hit.snippet} tokens={tokens} /></span>
+    </button>
   );
 }
 

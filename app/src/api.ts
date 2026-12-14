@@ -25,6 +25,11 @@ export interface Meta {
   can_transcribe: boolean;
 }
 
+export interface MeetingList {
+  meetings: Meta[];
+  annotation_counts: Record<string, number>;
+}
+
 export interface Segment {
   speaker: string;
   start: number;
@@ -47,21 +52,27 @@ export interface Speaker {
 
 export type NotesLang = "id" | "en";
 
+export type NoteTemplate = "general" | "standup" | "one_on_one" | "client_discovery" | "tech_review" | "executive_brief";
+
 export interface ActionItem {
   task: string;
   assignee: string | null;
   due: string | null;
+  sources: number[];
 }
 
 export interface Topic {
   title: string;
   points: string[];
+  sources: number[];
 }
 
 export interface Notes {
   lang: NotesLang;
+  template: NoteTemplate;
   summary: string;
   decisions: string[];
+  decision_sources: number[][];
   action_items: ActionItem[];
   topics: Topic[];
 }
@@ -72,6 +83,76 @@ export interface StoredNotes {
   created_at: number;
   edited: boolean;
   outdated: boolean;
+  redacted_items: number;
+}
+
+export type AnnotationTag = "key" | "decision" | "action" | "question";
+
+export type SearchKind = "title" | "speaker" | "transcript" | "notes" | "scratchpad" | "marker" | "bookmark";
+
+export interface SearchHit {
+  meeting_id: string;
+  meeting_title: string;
+  created_at: number;
+  kind: SearchKind;
+  snippet: string;
+  speaker: string | null;
+  timestamp_s: number | null;
+  segment_index: number | null;
+  tag: AnnotationTag | null;
+}
+
+export interface InboxActionItem {
+  meeting_id: string;
+  meeting_title: string;
+  created_at: number;
+  action_key: string;
+  task: string;
+  assignee: string | null;
+  due: string | null;
+  completed: boolean;
+  timestamp_s: number | null;
+  segment_index: number | null;
+}
+
+export interface QaCitation {
+  meeting_id: string;
+  meeting_title: string;
+  speaker: string | null;
+  timestamp_s: number | null;
+  segment_index: number | null;
+  quote: string;
+}
+
+export interface QaAnswer {
+  answer: string;
+  citations: QaCitation[];
+  model: string;
+  searched_meetings: number;
+  redacted_items: number;
+}
+
+export interface SegmentBookmark {
+  segmentIndex: number;
+  start: number;
+  tag: AnnotationTag;
+  note: string;
+  createdAt: number;
+}
+
+export interface LiveMarker {
+  id: string;
+  time: number;
+  tag: AnnotationTag;
+  label: string;
+  createdAt: number;
+}
+
+export interface MeetingAnnotations {
+  bookmarks: SegmentBookmark[];
+  liveMarkers: LiveMarker[];
+  completedActions: string[];
+  scratchpad: string;
 }
 
 export interface MeetingDetail {
@@ -82,6 +163,7 @@ export interface MeetingDetail {
   audio_path: string;
   notes: StoredNotes | null;
   notes_busy: boolean;
+  annotations: MeetingAnnotations;
   audio_deletion_at: number | null;
 }
 
@@ -96,6 +178,10 @@ export interface Settings {
   mic_device: string | null;
   system_device: string | null;
   api_base_url: string | null;
+  notes_api_base_url: string | null;
+  notes_model: string | null;
+  redact_pii_for_cloud: boolean;
+  redaction_terms: string[];
   local_live_draft: boolean;
 }
 
@@ -130,7 +216,7 @@ export interface JobProgress {
   total: number;
 }
 
-export type ExportFormat = "markdown" | "json" | "docx";
+export type ExportFormat = "markdown" | "json" | "docx" | "html";
 
 export type RecordingMode = "in-person" | "online";
 export type Track = "mic" | "system";
@@ -140,6 +226,12 @@ export interface RecordingStarted {
   device: string;
   system_device: string | null;
   live: boolean;
+  elapsed_s: number;
+}
+
+export interface RecordingPause {
+  paused: boolean;
+  elapsed_s: number;
 }
 
 export interface Level {
@@ -183,13 +275,23 @@ const nativeApi = {
   downloadModels: () => invoke<void>("download_models"),
   cancelDownload: () => invoke<void>("cancel_download"),
   processingInfo: () => invoke<ProcessingInfo>("processing_info"),
-  listMeetings: () => invoke<Meta[]>("list_meetings"),
+  listMeetings: () => invoke<MeetingList>("list_meetings"),
+  searchMeetings: (query: string, limit?: number) => invoke<SearchHit[]>("search_meetings", { query, limit }),
+  listActionItems: () => invoke<InboxActionItem[]>("list_action_items"),
+  askMeetings: (question: string, meetingId: string | null) => invoke<QaAnswer>("ask_meetings", { question, meetingId }),
+  cancelAsk: () => invoke<void>("cancel_ask"),
+  toggleMeetingAction: (id: string, actionKey: string) =>
+    invoke<MeetingAnnotations>("toggle_meeting_action", { id, actionKey }),
   getMeeting: (id: string) => invoke<MeetingDetail>("get_meeting", { id }),
   meetingStrips: () => invoke<Record<string, (number | null)[]>>("meeting_strips"),
   startRecording: (title: string, mode: RecordingMode, consentConfirmed: boolean) =>
     invoke<RecordingStarted>("start_recording", { title, mode, consentConfirmed }),
+  pauseRecording: () => invoke<RecordingPause>("pause_recording"),
+  resumeRecording: () => invoke<RecordingPause>("resume_recording"),
+  setMiniHud: (enabled: boolean) => invoke<boolean>("set_mini_hud", { enabled }),
   stopRecording: (numSpeakers: number | null) => invoke<Meta | null>("stop_recording", { numSpeakers }),
   importAudio: (path: string) => invoke<Meta>("import_audio", { path }),
+  importTranscript: (path: string) => invoke<Meta>("import_transcript", { path }),
   transcribe: (id: string, numSpeakers: number | null) => invoke<Meta>("transcribe", { id, numSpeakers }),
   cancelJob: (id: string) => invoke<void>("cancel_job", { id }),
   renameMeeting: (id: string, title: string) => invoke<Meta>("rename_meeting", { id, title }),
@@ -197,8 +299,14 @@ const nativeApi = {
     invoke<MeetingDetail>("rename_speaker", { id, label, name }),
   moveSegment: (id: string, index: number, label: string | null) =>
     invoke<MeetingDetail>("move_segment", { id, index, label }),
-  editSegmentText: (id: string, index: number, text: string) =>
-    invoke<MeetingDetail>("edit_segment_text", { id, index, text }),
+  editSegmentText: (id: string, index: number, text: string, restoreFailed = false) =>
+    invoke<MeetingDetail>("edit_segment_text", { id, index, text, restoreFailed }),
+  splitSegment: (id: string, index: number, splitAt: number) =>
+    invoke<MeetingDetail>("split_segment", { id, index, splitAt }),
+  mergeSegment: (id: string, index: number) =>
+    invoke<MeetingDetail>("merge_segment", { id, index }),
+  retrySegment: (id: string, index: number, hint: string | null = null) =>
+    invoke<MeetingDetail>("retry_segment", { id, index, hint }),
   deleteMeeting: (id: string) => invoke<void>("delete_meeting", { id }),
   deleteAudio: (id: string) => invoke<Meta>("delete_audio", { id }),
   getSettings: () => invoke<Settings>("get_settings"),
@@ -207,13 +315,17 @@ const nativeApi = {
   setApiKey: (key: string) => invoke<void>("set_api_key", { key }),
   clearApiKey: () => invoke<void>("clear_api_key"),
   listAudioDevices: () => invoke<AudioDevices>("list_audio_devices"),
+  listNotesModels: (baseUrl: string) => invoke<string[]>("list_notes_models", { baseUrl }),
   retentionNoticeCounts: () => invoke<Record<Retention, number>>("retention_notice_counts"),
   answerRetentionNotice: (retention: Retention) => invoke<Settings>("answer_retention_notice", { retention }),
   exportMeeting: (id: string, format: ExportFormat, path: string) =>
     invoke<void>("export_meeting", { id, format, path }),
-  generateNotes: (id: string, lang: NotesLang) => invoke<StoredNotes>("generate_notes", { id, lang }),
+  generateNotes: (id: string, lang: NotesLang, template: NoteTemplate) =>
+    invoke<StoredNotes>("generate_notes", { id, lang, template }),
   cancelNotes: (id: string) => invoke<void>("cancel_notes", { id }),
   saveNotes: (id: string, notes: Notes) => invoke<StoredNotes>("save_notes", { id, notes }),
+  saveAnnotations: (id: string, annotations: MeetingAnnotations) =>
+    invoke<MeetingAnnotations>("save_annotations", { id, annotations }),
   openMicSettings: () => invoke<void>("open_mic_settings"),
   openSystemAudioSettings: () => invoke<void>("open_system_audio_settings"),
   openLogsFolder: () => invoke<void>("open_logs_folder"),

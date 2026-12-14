@@ -5,7 +5,9 @@ import {
   events,
   initialPreview,
   openAudioFile,
+  type InboxActionItem,
   type JobProgress,
+  type MeetingAnnotations,
   type Meta,
   type MissingModel,
   type ProcessingInfo,
@@ -13,12 +15,15 @@ import {
   type RecordingMode,
   type Settings,
 } from "./api";
+import { ActionInboxPane } from "./components/ActionInboxPane";
+import { AskPane } from "./components/AskPane";
 import { BrandMark } from "./components/BrandMark";
 import { Confirm } from "./components/Confirm";
 import { Icon, type IconName } from "./components/Icon";
 import { MicBlocked, RecordingElsewhere, RecordingPane, SystemAudioBlocked } from "./components/RecordingPane";
 import { ProgressPane } from "./components/ProgressPane";
 import { RetentionNotice } from "./components/RetentionNotice";
+import { Scratchpad } from "./components/Scratchpad";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { SetupScreen } from "./components/SetupScreen";
 import { Sidebar } from "./components/Sidebar";
@@ -27,16 +32,20 @@ import { Toast } from "./components/Toast";
 import { TranscriptPane } from "./components/TranscriptPane";
 import { meetingTitle } from "./format";
 import { consentText } from "./lib/consent";
-import { clearAnnotations, loadAnnotations, saveAnnotations, type MeetingAnnotations } from "./lib/annotations";
+import { annotationCount, createAnnotationStore, EMPTY_ANNOTATIONS, pendingLegacyMarkCounts, setScratchpad } from "./lib/annotations";
 import { createLatestRequest } from "./lib/latestRequest";
+import type { SearchJump } from "./lib/search";
 import { choosePane } from "./lib/pane";
 import { isProblem, reactTo, recordingStartReaction, type Reaction } from "./lib/recording";
+import { activeElapsed, recordingClock, type RecordingClock } from "./lib/recordingClock";
 import { notesSaves } from "./lib/saveQueue";
 import type { Strip } from "./lib/timeline";
+import { EMPTY_UNDO, type PendingTranscriptEdit, type TextUndo } from "./lib/transcriptEdits";
 import { S } from "./strings";
 import { useEvent } from "./useEvent";
 
 const AUDIO_EXTENSIONS = ["wav", "mp3", "m4a", "aac", "mp4", "flac", "ogg"];
+const TRANSCRIPT_EXTENSIONS = ["vtt", "srt"];
 const MODE_KEY = "recording-mode";
 const THEME_KEY = "meeting-annotator:theme";
 
@@ -155,7 +164,7 @@ interface Recording {
   device: string;
   systemDevice: string | null;
   live: boolean;
-  startedAt: number;
+  clock: RecordingClock;
   speakers: number | null;
 }
 
@@ -174,6 +183,12 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
 }) {
   const [meetings, setMeetings] = useState<Meta[]>([]);
   const [selected, setSelected] = useState(initialPreview?.selected ?? null);
+  const [workspace, setWorkspace] = useState<"meeting" | "inbox" | "ask">(initialPreview?.inboxOpen ? "inbox" : "meeting");
+  const [inbox, setInbox] = useState<
+    { kind: "loading" | "failed" } | { kind: "ready"; items: InboxActionItem[] }
+  >({ kind: "loading" });
+  const [inboxRevision, setInboxRevision] = useState(0);
+  const [searchJump, setSearchJump] = useState<SearchJump | null>(null);
   const [recording, setRecording] = useState<Recording | null>(initialPreview?.recording ?? null);
   const activeRecording = useRef(recording);
   const starting = useRef<RecordingError[] | null>(null);
@@ -182,37 +197,94 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
   const [consent, setConsent] = useState<RecordingConsent | null>(null);
   const [stopping, setStopping] = useState(false);
   const isStopping = useRef(false);
+  const [togglingPause, setTogglingPause] = useState(false);
+  const isTogglingPause = useRef(false);
+  const [miniHud, setMiniHud] = useState(false);
+  const [changingHud, setChangingHud] = useState(false);
+  const pendingHud = useRef<Promise<void> | null>(null);
   const [progress, setProgress] = useState<Record<string, JobProgress>>({});
   const [toast, setToast] = useState<string | null>(null);
   const [micBlocked, setMicBlocked] = useState(false);
   const [systemBlocked, setSystemBlocked] = useState(false);
   const [mode, setMode] = useState<RecordingMode>(loadMode);
   const [legacyStrips, setLegacyStrips] = useState<Record<string, Strip>>({});
-  const annotationCache = useRef(new Map<string, MeetingAnnotations>());
+  const [annotations] = useState(() => createAnnotationStore(api.saveAnnotations));
+  const [undoHistory, setUndoHistory] = useState(() => new Map<string, readonly TextUndo[]>());
+  const [transcriptEdits] = useState(() => new Map<string, PendingTranscriptEdit>());
+  const [, renderTranscriptEdits] = useState(0);
+  const [storedMarkCounts, setStoredMarkCounts] = useState<Record<string, number>>({});
   const paneRef = useRef<HTMLElement>(null);
   const [, renderAnnotations] = useState(0);
 
-  useEffect(() => { paneRef.current?.scrollTo(0, 0); }, [selected]);
+  useEffect(() => { paneRef.current?.scrollTo(0, 0); }, [selected, workspace]);
 
-  function readAnnotations(id: string) {
-    const cached = annotationCache.current.get(id);
-    if (cached) return cached;
-    const loaded = loadAnnotations(id);
-    annotationCache.current.set(id, loaded);
-    return loaded;
-  }
+  const annotationError = useCallback((e: unknown) => setToast(S.annotationSaveFailed(errorText(e))), []);
+  const refreshInbox = useCallback(() => setInboxRevision((revision) => revision + 1), []);
+
+  const openAnnotations = useCallback((id: string, stored: MeetingAnnotations) => {
+    if (annotations.get(id)) return;
+    void annotations.open(id, stored)?.then(refreshInbox, annotationError);
+    renderAnnotations((revision) => revision + 1);
+  }, [annotations, annotationError, refreshInbox]);
+
+  const replaceAnnotations = useCallback((id: string, stored: MeetingAnnotations) => {
+    annotations.replace(id, stored);
+    renderAnnotations((revision) => revision + 1);
+  }, [annotations]);
+
+  const updateUndoHistory = useCallback((id: string, update: (history: readonly TextUndo[]) => readonly TextUndo[]) => {
+    setUndoHistory((previous) => {
+      const next = new Map(previous);
+      const history = update(previous.get(id) ?? EMPTY_UNDO);
+      if (history.length) next.set(id, history);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+
+  const setTranscriptEdit = useCallback((id: string, edit: PendingTranscriptEdit | null) => {
+    if (edit === null) transcriptEdits.delete(id);
+    else {
+      if (transcriptEdits.has(id)) return false;
+      transcriptEdits.set(id, edit);
+    }
+    renderTranscriptEdits((revision) => revision + 1);
+    return true;
+  }, [transcriptEdits]);
 
   function editAnnotations(id: string, edit: (data: MeetingAnnotations) => MeetingAnnotations) {
-    const next = edit(readAnnotations(id));
-    annotationCache.current.set(id, next);
-    saveAnnotations(id, next);
+    const active = transcriptEdits.get(id);
+    if (active && active !== "text") return;
+    void annotations.edit(id, edit)?.then(refreshInbox, annotationError);
     renderAnnotations((revision) => revision + 1);
   }
 
-  function forgetAnnotations(id: string) {
-    annotationCache.current.delete(id);
-    clearAnnotations(id);
+  function actionToggleDisabled(id: string, key: string) {
+    const active = transcriptEdits.get(id);
+    return (active !== undefined && active !== "text") || annotations.isActionPending(id, key);
   }
+
+  function toggleAction(id: string, key: string) {
+    if (actionToggleDisabled(id, key)) return;
+    const save = annotations.toggleAction({
+      id, key,
+      load: async () => (await api.getMeeting(id)).annotations,
+      toggle: () => api.toggleMeetingAction(id, key),
+    });
+    if (!save) return;
+    renderAnnotations((revision) => revision + 1);
+    void save.catch(annotationError).finally(() => {
+      renderAnnotations((revision) => revision + 1);
+      refreshInbox();
+    });
+  }
+
+  function openMeeting(id: string, hit?: SearchJump["hit"]) {
+    setWorkspace("meeting");
+    setSelected(id);
+    setSearchJump((previous) => hit ? { hit, sequence: (previous?.sequence ?? 0) + 1 } : null);
+  }
+
   function changeMode(next: RecordingMode) {
     setMode(next);
     try {
@@ -227,9 +299,24 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
   }
   const fail = (e: unknown) => setToast(errorText(e));
   useEffect(() => {
+    let current = true;
+    const timer = setTimeout(() => {
+      void api.listActionItems().then(
+        (items) => { if (current) setInbox({ kind: "ready", items }); },
+        () => { if (current) setInbox({ kind: "failed" }); },
+      );
+    }, 80);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [meetings, inboxRevision]);
+  useEvent(events.notesDone, refreshInbox);
+  useEffect(() => {
     let active = true;
-    api.listMeetings().then(async (list) => {
+    api.listMeetings().then(async ({ meetings: list, annotation_counts }) => {
       if (!active) return;
+      setStoredMarkCounts({ ...pendingLegacyMarkCounts(), ...annotation_counts });
       setMeetings((previous) => {
         const updated = new Set(previous.map((m) => m.id));
         return [...previous, ...list.filter((m) => !updated.has(m.id))].sort(newestFirst);
@@ -290,15 +377,17 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
     setSystemBlocked(false);
     try {
       const started = await api.startRecording(meetingTitle(new Date()), confirmed.mode, true);
+      openAnnotations(started.meta.id, EMPTY_ANNOTATIONS);
+      setMeetings((list) => list.some((m) => m.id === started.meta.id) ? list : upsert(list, started.meta));
       updateRecording({
         id: started.meta.id,
         device: started.device,
         systemDevice: started.system_device,
         live: started.live,
-        startedAt: Date.now(),
+        clock: recordingClock({ paused: false, elapsed_s: started.elapsed_s }),
         speakers: null,
       });
-      setSelected(started.meta.id);
+      openMeeting(started.meta.id);
       const reaction = recordingStartReaction(started.meta.id, earlyErrors);
       if (reaction) handleRecordingReaction(reaction);
     } catch (e) {
@@ -309,6 +398,33 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
     }
   }
 
+  async function toggleRecordingPause() {
+    const active = activeRecording.current;
+    if (!active || isStopping.current || isTogglingPause.current) return;
+    isTogglingPause.current = true;
+    setTogglingPause(true);
+    const pausing = active.clock.kind === "running";
+    if (pausing) {
+      updateRecording({ ...active, clock: recordingClock({ paused: true, elapsed_s: activeElapsed(active.clock) }) });
+    }
+    try {
+      const result = await (pausing ? api.pauseRecording() : api.resumeRecording());
+      const current = activeRecording.current;
+      if (current?.id === active.id && !isStopping.current) {
+        updateRecording({ ...current, clock: recordingClock(result) });
+      }
+    } catch (e) {
+      const current = activeRecording.current;
+      if (current?.id === active.id && !isStopping.current) {
+        updateRecording({ ...current, clock: active.clock });
+        fail(e);
+      }
+    } finally {
+      isTogglingPause.current = false;
+      setTogglingPause(false);
+    }
+  }
+
   async function stopRecording(numSpeakers: number | null) {
     if (isStopping.current) return;
     isStopping.current = true;
@@ -316,9 +432,11 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
     const stoppedId = active?.id ?? meetings.find((m) => m.status === "recording")?.id;
     setStopping(true);
     try {
+      if (stoppedId) await annotations.flush(stoppedId).catch(annotationError);
+      await pendingHud.current;
       const meta = await api.stopRecording(numSpeakers);
       if (meta === null && stoppedId) {
-        forgetAnnotations(stoppedId);
+        annotations.forget(stoppedId);
         setMeetings((list) => list.filter((m) => m.id !== stoppedId));
         setSelected((id) => (id === stoppedId ? null : id));
       }
@@ -328,17 +446,36 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
     } catch (e) {
       fail(e);
     } finally {
+      await api.setMiniHud(false).catch(fail);
+      setMiniHud(false);
       updateRecording(null);
       isStopping.current = false;
       setStopping(false);
     }
   }
 
+  function toggleMiniHud(enabled: boolean) {
+    if (!activeRecording.current || isStopping.current || pendingHud.current) return;
+    setChangingHud(true);
+    pendingHud.current = api.setMiniHud(enabled).then(setMiniHud, fail).finally(() => {
+      pendingHud.current = null;
+      setChangingHud(false);
+    });
+  }
+
   async function importFile() {
     try {
-      const path = await openAudioFile({ multiple: false, directory: false, filters: [{ name: S.audioFiles, extensions: AUDIO_EXTENSIONS }] });
+      const path = await openAudioFile({
+        multiple: false, directory: false,
+        filters: [
+          { name: S.audioAndTranscripts, extensions: [...AUDIO_EXTENSIONS, ...TRANSCRIPT_EXTENSIONS] },
+          { name: S.audioFiles, extensions: AUDIO_EXTENSIONS },
+          { name: S.transcriptFiles, extensions: TRANSCRIPT_EXTENSIONS },
+        ],
+      });
       if (typeof path !== "string") return;
-      setSelected((await api.importAudio(path)).id);
+      const meeting = await (/\.(vtt|srt)$/i.test(path) ? api.importTranscript(path) : api.importAudio(path));
+      openMeeting(meeting.id);
     } catch (e) {
       fail(e);
     }
@@ -347,6 +484,7 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
   async function transcribe(id: string, numSpeakers: number | null) {
     try {
       await api.transcribe(id, numSpeakers);
+      updateUndoHistory(id, () => EMPTY_UNDO);
     } catch (e) {
       fail(e);
     }
@@ -355,8 +493,10 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
   async function remove(id: string) {
     try {
       await notesSaves.settled(id);
+      await annotations.settled(id);
       await api.deleteMeeting(id);
-      forgetAnnotations(id);
+      annotations.forget(id);
+      updateUndoHistory(id, () => EMPTY_UNDO);
       setMeetings((list) => list.filter((m) => m.id !== id));
       setLegacyStrips(({ [id]: _gone, ...rest }) => rest);
       setSelected((current) => current === id ? null : current);
@@ -366,10 +506,57 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
   }
 
   const meta = meetings.find((m) => m.id === selected);
+  const activeSearchJump = searchJump?.hit.meeting_id === selected ? searchJump : null;
   const recordingMeta = recording && meetings.find((meeting) => meeting.id === recording.id);
-  const paneKind = choosePane({ micBlocked, systemBlocked, meta, recordingId: recording?.id ?? null });
+  const paneKind = miniHud ? "recording" : workspace !== "meeting" && !micBlocked && !systemBlocked ? workspace
+    : choosePane({ micBlocked, systemBlocked, meta, recordingId: recording?.id ?? null });
+  const statusId = paneKind === "progress" || paneKind === "status" ? meta?.id : undefined;
+  const loadAnnotationId = [recording?.id, statusId].find((id) => id !== undefined && !annotations.get(id));
+  useEffect(() => {
+    if (loadAnnotationId === undefined) return;
+    let current = true;
+    api.getMeeting(loadAnnotationId).then(({ annotations: stored }) => {
+      if (current) openAnnotations(loadAnnotationId, stored);
+    }).catch((e) => {
+      if (current) setToast(errorText(e));
+    });
+    return () => { current = false; };
+  }, [loadAnnotationId, openAnnotations]);
+
+  const statusAnnotations = statusId === undefined ? undefined : annotations.get(statusId);
+  const scratchpad = statusId !== undefined && statusAnnotations && (
+    <Scratchpad value={statusAnnotations.scratchpad}
+      reveal={activeSearchJump?.hit.kind === "scratchpad" ? activeSearchJump.sequence : undefined}
+      onChange={(value) => editAnnotations(statusId, (data) => setScratchpad(data, value))} />
+  );
+  const actionItems = inbox.kind === "ready" ? inbox.items.map((item) => ({
+    ...item, completed: annotations.isActionCompleted(item.meeting_id, item.action_key, item.completed),
+  })) : [];
+  const openActionCount = actionItems.filter((item) => !item.completed).length;
   let pane: ReactNode;
   switch (paneKind) {
+    case "ask":
+      pane = null;
+      break;
+    case "inbox":
+      pane = <ActionInboxPane
+        items={actionItems}
+        openCount={openActionCount}
+        loadState={inbox.kind}
+        onRetry={refreshInbox}
+        isToggleDisabled={(item) => actionToggleDisabled(item.meeting_id, item.action_key)}
+        onToggle={(item) => toggleAction(item.meeting_id, item.action_key)}
+        onOpenSource={(target) => {
+          openMeeting(target.meetingId, {
+            kind: "notes",
+            meeting_id: target.meetingId,
+            segment_index: target.kind === "citation" ? target.segmentIndex : null,
+            timestamp_s: target.kind === "citation" ? target.timestamp : null,
+          });
+          paneRef.current?.focus({ preventScroll: true });
+        }}
+      />;
+      break;
     case "mic-blocked":
       pane = <MicBlocked onOpen={() => api.openMicSettings().catch(fail)} onDismiss={() => setMicBlocked(false)} />;
       break;
@@ -392,16 +579,27 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
       pane = meta && <RecordingElsewhere key={meta.id} meta={meta} stopping={stopping} onStop={() => stopRecording(null)} />;
       break;
     case "progress":
-      pane = meta && <ProgressPane meta={meta} progress={progress[meta.id]} onCancel={() => api.cancelJob(meta.id).catch(fail)} />;
+      pane = meta && <ProgressPane meta={meta} progress={progress[meta.id]} onCancel={() => api.cancelJob(meta.id).catch(fail)}>{scratchpad}</ProgressPane>;
       break;
     case "transcript":
       pane = meta && (
         <TranscriptPane
           key={meta.id}
           meta={meta}
+          searchJump={activeSearchJump}
           settings={settings}
-          annotations={readAnnotations(meta.id)}
+          annotations={annotations.get(meta.id) ?? EMPTY_ANNOTATIONS}
+          onAnnotationsLoaded={openAnnotations}
+          onAnnotationsStored={replaceAnnotations}
+          undoHistory={undoHistory.get(meta.id) ?? EMPTY_UNDO}
+          onUndoHistoryChange={updateUndoHistory}
+          pendingEdit={transcriptEdits.get(meta.id) ?? null}
+          onTranscriptEdit={setTranscriptEdit}
           onAnnotationsChange={(edit) => editAnnotations(meta.id, edit)}
+          onActionToggle={(key) => toggleAction(meta.id, key)}
+          isActionToggleDisabled={(key) => actionToggleDisabled(meta.id, key)}
+          onFlushAnnotations={() => annotations.flush(meta.id)}
+          onNotesChanged={refreshInbox}
           onError={fail}
           onNotice={setToast}
           onTranscribe={(n) => transcribe(meta.id, n)}
@@ -411,7 +609,7 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
       );
       break;
     case "status":
-      pane = meta && <StatusPane key={meta.id} meta={meta} onTranscribe={(n) => transcribe(meta.id, n)} onDelete={() => remove(meta.id)} />;
+      pane = meta && <StatusPane key={meta.id} meta={meta} onTranscribe={(n) => transcribe(meta.id, n)} onDelete={() => remove(meta.id)}>{scratchpad}</StatusPane>;
       break;
     default: {
       const _exhaustive: never = paneKind;
@@ -422,10 +620,13 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
   const needsRetentionNotice = settings !== null && !settings.retention_notice_answered;
   return (
     <>
-      <div className="app" inert={needsRetentionNotice || undefined}>
-        <Sidebar
+      <div className={miniHud ? "app mini-hud" : "app"} inert={needsRetentionNotice || undefined}>
+        {!miniHud && <Sidebar
           meetings={meetings}
-          selected={selected}
+          selected={workspace === "meeting" ? selected : null}
+          inboxOpen={paneKind === "inbox"}
+          askOpen={paneKind === "ask"}
+          openActionCount={inbox.kind === "ready" ? openActionCount : null}
           recording={recording !== null}
           starting={startingRecording || stopping}
           mode={recording ? (recording.systemDevice ? "online" : "in-person") : mode}
@@ -435,34 +636,68 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
           theme={theme}
           onThemeToggle={onThemeToggle}
           markCounts={new Map(meetings.map(({ id }) => {
-            const data = readAnnotations(id);
-            return [id, data.bookmarks.length + data.liveMarkers.length];
+            const data = annotations.get(id);
+            return [id, data ? annotationCount(data) : storedMarkCounts[id] ?? 0];
           }))}
-          onSelect={({ id, fromDrawer }) => {
-            setSelected(id);
-            if (fromDrawer) paneRef.current?.focus({ preventScroll: true });
+          onSelect={(selection) => {
+            if (selection.kind === "inbox" || selection.kind === "ask") {
+              setWorkspace(selection.kind);
+              setSearchJump(null);
+              if (selection.kind === "inbox") refreshInbox();
+              paneRef.current?.focus({ preventScroll: true });
+            } else if (selection.kind === "hit") {
+              openMeeting(selection.hit.meeting_id, selection.hit);
+              paneRef.current?.focus({ preventScroll: true });
+            } else {
+              openMeeting(selection.id);
+              if (selection.fromDrawer) paneRef.current?.focus({ preventScroll: true });
+            }
           }}
           onModeChange={changeMode}
           onRecord={() => requestConsent(mode)}
           onImport={importFile}
           onSettings={onSettings}
-        />
+        />}
         <main className="pane" ref={paneRef} tabIndex={-1}>
+          <div hidden={paneKind !== "ask"}>
+            <AskPane currentMeeting={meta} onCitation={(citation) => {
+              const meeting = meetings.find(({ id }) => id === citation.meeting_id);
+              if (!meeting) {
+                setToast(S.askMissingMeeting);
+                return;
+              }
+              openMeeting(meeting.id, {
+                kind: meeting.status !== "ready" ? "scratchpad" : citation.segment_index === null ? "notes" : "transcript",
+                meeting_id: meeting.id,
+                segment_index: citation.segment_index,
+                timestamp_s: citation.timestamp_s,
+              });
+              paneRef.current?.focus({ preventScroll: true });
+            }} />
+          </div>
           {recording && recordingMeta && (
             <div hidden={paneKind !== "recording"}>
               <RecordingPane
                 key={recordingMeta.id}
                 meetingId={recordingMeta.id}
                 visible={paneKind === "recording"}
-                annotations={readAnnotations(recordingMeta.id)}
+                annotations={annotations.get(recordingMeta.id)}
                 onAnnotationsChange={editAnnotations}
                 title={recordingMeta.title}
                 device={recording.device}
                 systemDevice={recording.systemDevice}
                 live={recording.live}
-                startedAt={recording.startedAt}
+                clock={recording.clock}
                 speakers={recording.speakers}
-                onSpeakersChange={(n) => updateRecording({ ...recording, speakers: n })}
+                onSpeakersChange={(n) => {
+                  const current = activeRecording.current;
+                  if (current) updateRecording({ ...current, speakers: n });
+                }}
+                onTogglePause={toggleRecordingPause}
+                togglingPause={togglingPause}
+                miniHud={miniHud}
+                changingHud={changingHud}
+                onMiniHud={toggleMiniHud}
                 onStop={stopRecording}
                 stopping={stopping}
                 onOpenSystemSettings={() => api.openSystemAudioSettings().catch(fail)}
@@ -475,7 +710,7 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
       {consent && (
         <Confirm
           title={S.consentTitle}
-          body={consentText(consent.info)}
+          body={consentText(consent.info, settings?.notes_api_base_url)}
           confirmLabel={S.consentConfirm}
           focusCancel
           onConfirm={() => startRecording(consent)}
@@ -512,7 +747,7 @@ function EmptyWorkspace({ mode, onRecord, onImport, recording }: {
               <Icon name={option === "online" ? "online" : "mic"} />{option === "online" ? S.recordOnline : S.recordInPerson}
             </button>
           ))}
-          <button className="btn btn-secondary" onClick={onImport}><Icon name="import" />{S.importAudio}</button>
+          <button className="btn btn-secondary" onClick={onImport}><Icon name="import" />{S.importFile}</button>
         </div>
       </div>
       <ol className="empty-workflow">

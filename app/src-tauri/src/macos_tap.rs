@@ -1,7 +1,7 @@
 use std::ffi::{CStr, c_void};
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, mpsc::Sender};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow, ensure};
 use objc2_core_audio::{
@@ -25,7 +25,7 @@ use objc2_foundation::{
     NSUUID,
 };
 
-use crate::recorder::{Msg, SYSTEM_PERMISSION_DENIED};
+use crate::recorder::{AudioInput, SYSTEM_PERMISSION_DENIED};
 
 const NAME: &str = "Meeting Annotator";
 type Destroy = unsafe extern "C-unwind" fn(AudioObjectID) -> i32;
@@ -52,7 +52,7 @@ pub(crate) struct Tap {
 pub(crate) struct TapStream {
     tap: Tap,
     io_proc: AudioDeviceIOProcID,
-    sender: Arc<Mutex<Option<Sender<Msg>>>>,
+    sender: Arc<Mutex<Option<AudioInput>>>,
 }
 
 impl Tap {
@@ -125,7 +125,7 @@ impl Tap {
         })
     }
 
-    pub(crate) fn start(self, sender: Sender<Msg>) -> Result<TapStream> {
+    pub(crate) fn start(self, sender: AudioInput) -> Result<TapStream> {
         let sender = Arc::new(Mutex::new(Some(sender)));
         let mut io_proc = None;
         check(
@@ -276,18 +276,15 @@ unsafe extern "C-unwind" fn receive_audio(
     _: NonNull<AudioTimeStamp>,
     context: *mut c_void,
 ) -> i32 {
-    let samples = unsafe {
-        let count = (*input.as_ptr()).mNumberBuffers as usize;
-        let first = std::ptr::addr_of!((*input.as_ptr()).mBuffers).cast::<AudioBuffer>();
-        mono_audio(std::slice::from_raw_parts(first, count))
-    };
-    if !samples.is_empty() {
-        let sender = unsafe { &*context.cast::<Mutex<Option<Sender<Msg>>>>() };
-        if let Ok(sender) = sender.try_lock()
-            && let Some(sender) = sender.as_ref()
-        {
-            let _ = sender.send(Msg::Audio(samples));
-        }
+    let sender = unsafe { &*context.cast::<Mutex<Option<AudioInput>>>() };
+    if let Ok(sender) = sender.try_lock()
+        && let Some(sender) = sender.as_ref()
+    {
+        sender.send(|| unsafe {
+            let count = (*input.as_ptr()).mNumberBuffers as usize;
+            let first = std::ptr::addr_of!((*input.as_ptr()).mBuffers).cast::<AudioBuffer>();
+            mono_audio(std::slice::from_raw_parts(first, count))
+        });
     }
     0
 }

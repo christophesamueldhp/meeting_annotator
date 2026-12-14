@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Write;
@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use annotator_core::transcript::Transcript;
-use anyhow::{Context, Result, bail};
+use annotator_core::transcript::{FAILED_CLIP_TEXT, Segment, Transcript};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::recorder::has_sound;
@@ -16,10 +16,12 @@ use crate::settings::{Retention, Settings};
 const META: &str = "meta.json";
 const TRANSCRIPT: &str = "transcript.json";
 const NOTES: &str = "notes.json";
+const ANNOTATIONS: &str = "annotations.json";
 pub const SYSTEM_AUDIO: &str = "system.wav";
 pub const PLAYBACK: &str = "playback.wav";
 const SECONDS_PER_DAY: u64 = 86_400;
 pub const STRIP_BUCKETS: usize = 48;
+pub const NO_IMPORTED_AUDIO: &str = "This meeting was imported without audio.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,7 +75,7 @@ impl Meta {
     }
 
     pub fn can_transcribe(&self) -> bool {
-        self.audio_deleted_at.is_none()
+        !self.audio_file.is_empty() && self.audio_deleted_at.is_none()
     }
 }
 
@@ -112,8 +114,7 @@ pub enum PassEnd {
 
 pub fn audio_due_at(meta: &Meta, retention: Retention) -> Option<u64> {
     let days = retention.days()?;
-    meta.audio_deleted_at
-        .is_none()
+    meta.can_transcribe()
         .then(|| meta.created_at + days * SECONDS_PER_DAY)
 }
 
@@ -139,6 +140,67 @@ pub struct StoredNotes {
     /// The meeting was transcribed again after these notes were written.
     #[serde(default)]
     pub outdated: bool,
+    #[serde(default)]
+    pub redacted_items: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationTag {
+    Key,
+    Decision,
+    Action,
+    Question,
+}
+
+impl AnnotationTag {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Key => "key",
+            Self::Decision => "decision",
+            Self::Action => "action",
+            Self::Question => "question",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentBookmark {
+    pub segment_index: usize,
+    pub start: f64,
+    pub tag: AnnotationTag,
+    pub note: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveMarker {
+    pub id: String,
+    pub time: f64,
+    pub tag: AnnotationTag,
+    pub label: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MeetingAnnotations {
+    pub bookmarks: Vec<SegmentBookmark>,
+    pub live_markers: Vec<LiveMarker>,
+    pub completed_actions: Vec<String>,
+    pub scratchpad: String,
+}
+
+impl MeetingAnnotations {
+    pub fn mark_count(&self) -> usize {
+        self.bookmarks.len() + self.live_markers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.mark_count() == 0 && self.completed_actions.is_empty() && self.scratchpad.is_empty()
+    }
 }
 
 #[derive(Clone)]
@@ -200,7 +262,39 @@ impl Library {
         original_name: Option<String>,
         status: Status,
     ) -> Result<Meta> {
-        self.create_with(title, source, audio_ext, original_name, status, |_| {})
+        self.create_with(
+            title,
+            source,
+            Some(audio_ext),
+            original_name,
+            status,
+            |_| Ok(()),
+        )
+    }
+
+    pub fn import_transcript(
+        &self,
+        title: &str,
+        original_name: Option<String>,
+        transcript: &Transcript,
+        speaker_names: BTreeMap<String, String>,
+    ) -> Result<Meta> {
+        self.create_with(
+            title,
+            Source::Imported,
+            None,
+            original_name,
+            Status::Ready,
+            |meta| {
+                meta.duration_s = transcript.audio.duration_s;
+                meta.speaker_names = speaker_names;
+                meta.speaker_strip = Some(speaker_strip(transcript, STRIP_BUCKETS));
+                write_atomic(
+                    &self.dir(&meta.id)?.join(TRANSCRIPT),
+                    transcript.to_json().as_bytes(),
+                )
+            },
+        )
     }
 
     pub fn create_recording(
@@ -212,7 +306,7 @@ impl Library {
         self.create_with(
             title,
             Source::Recorded,
-            "wav",
+            Some("wav"),
             None,
             Status::Recording,
             |m| {
@@ -220,6 +314,7 @@ impl Library {
                     m.system_audio_file = Some(SYSTEM_AUDIO.into());
                 }
                 m.consent_confirmed_at = consent_confirmed.then_some(m.created_at);
+                Ok(())
             },
         )
     }
@@ -228,10 +323,10 @@ impl Library {
         &self,
         title: &str,
         source: Source,
-        audio_ext: &str,
+        audio_ext: Option<&str>,
         original_name: Option<String>,
         status: Status,
-        adjust: impl FnOnce(&mut Meta),
+        prepare: impl FnOnce(&mut Meta) -> Result<()>,
     ) -> Result<Meta> {
         fs::create_dir_all(&self.root)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
@@ -252,7 +347,7 @@ impl Library {
             duration_s: 0.0,
             source,
             original_name,
-            audio_file: format!("audio.{audio_ext}"),
+            audio_file: audio_ext.map_or_else(String::new, |ext| format!("audio.{ext}")),
             system_audio_file: None,
             status,
             error: None,
@@ -262,8 +357,10 @@ impl Library {
             audio_deleted_at: None,
             consent_confirmed_at: None,
         };
-        adjust(&mut meta);
-        self.save(&meta)?;
+        if let Err(error) = prepare(&mut meta).and_then(|()| self.save(&meta)) {
+            let _ = fs::remove_dir_all(self.root.join(&meta.id));
+            return Err(error);
+        }
         Ok(meta)
     }
 
@@ -284,7 +381,10 @@ impl Library {
         let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         let meta: Meta =
             serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
-        let names = std::iter::once(&meta.audio_file).chain(&meta.system_audio_file);
+        let names = Some(&meta.audio_file)
+            .filter(|name| !name.is_empty())
+            .into_iter()
+            .chain(&meta.system_audio_file);
         for name in names {
             if Path::new(name).file_name() != Some(OsStr::new(name)) {
                 bail!("invalid audio file {name:?} in {}", path.display());
@@ -339,6 +439,7 @@ impl Library {
     pub fn queue_final_pass(&self, id: &str, num_speakers: Option<usize>) -> Result<Meta> {
         let _guard = crate::lock(&self.lock);
         let mut meta = self.load(id)?;
+        ensure!(!meta.audio_file.is_empty(), NO_IMPORTED_AUDIO);
         if !meta.can_transcribe() {
             bail!("The audio of this meeting was deleted, so it can't be transcribed again.");
         }
@@ -475,11 +576,27 @@ impl Library {
 
     pub fn edit_notes(&self, id: &str, notes: annotator_core::notes::Notes) -> Result<StoredNotes> {
         let _guard = crate::lock(&self.lock);
-        let mut stored = self
-            .load_notes(id)?
-            .context("this meeting has no notes yet")?;
-        stored.notes = notes;
-        stored.edited = true;
+        let stored = match self.load_notes(id)? {
+            Some(stored) => StoredNotes {
+                notes,
+                edited: true,
+                ..stored
+            },
+            None => {
+                anyhow::ensure!(
+                    self.has_transcript(id),
+                    "this meeting has no transcript yet"
+                );
+                StoredNotes {
+                    notes,
+                    model: String::new(),
+                    created_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+                    edited: true,
+                    outdated: false,
+                    redacted_items: 0,
+                }
+            }
+        };
         self.save_notes_locked(id, &stored)?;
         Ok(stored)
     }
@@ -489,7 +606,57 @@ impl Library {
             return Ok(());
         };
         stored.outdated = true;
+        for sources in &mut stored.notes.decision_sources {
+            sources.clear();
+        }
+        for item in &mut stored.notes.action_items {
+            item.sources.clear();
+        }
+        for topic in &mut stored.notes.topics {
+            topic.sources.clear();
+        }
         self.save_notes_locked(id, &stored)
+    }
+
+    pub fn load_annotations(&self, id: &str) -> Result<MeetingAnnotations> {
+        let path = self.dir(id)?.join(ANNOTATIONS);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(MeetingAnnotations::default());
+            }
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        };
+        serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
+    }
+
+    pub fn save_annotations(
+        &self,
+        id: &str,
+        annotations: &MeetingAnnotations,
+    ) -> Result<MeetingAnnotations> {
+        let _guard = crate::lock(&self.lock);
+        self.load(id)?;
+        self.save_annotations_locked(id, annotations)?;
+        Ok(annotations.clone())
+    }
+
+    pub fn toggle_meeting_action(&self, id: &str, action_key: String) -> Result<MeetingAnnotations> {
+        let _guard = crate::lock(&self.lock);
+        self.load(id)?;
+        let mut annotations = self.load_annotations(id)?;
+        if annotations.completed_actions.contains(&action_key) {
+            annotations.completed_actions.retain(|key| key != &action_key);
+        } else {
+            annotations.completed_actions.push(action_key);
+        }
+        self.save_annotations_locked(id, &annotations)?;
+        Ok(annotations)
+    }
+
+    fn save_annotations_locked(&self, id: &str, annotations: &MeetingAnnotations) -> Result<()> {
+        let json = serde_json::to_string_pretty(annotations)?;
+        write_atomic(&self.dir(id)?.join(ANNOTATIONS), json.as_bytes())
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
@@ -498,9 +665,19 @@ impl Library {
         Ok(())
     }
 
+    pub(crate) fn discard_unannotated_recording(&self, id: &str) -> Result<bool> {
+        let _guard = crate::lock(&self.lock);
+        let empty = self.load_annotations(id).is_ok_and(|data| data.is_empty());
+        if empty {
+            fs::remove_dir_all(self.dir(id)?)?;
+        }
+        Ok(empty)
+    }
+
     pub fn delete_audio(&self, id: &str) -> Result<Meta> {
         let _guard = crate::lock(&self.lock);
         let mut meta = self.load(id)?;
+        ensure!(!meta.audio_file.is_empty(), NO_IMPORTED_AUDIO);
         if meta.audio_deleted_at.is_some() {
             return Ok(meta);
         }
@@ -632,6 +809,196 @@ impl Library {
         self.save_transcript_locked(id, &t)?;
         Ok(t)
     }
+
+    pub fn split_segment(&self, id: &str, index: usize, split_at_chars: usize) -> Result<()> {
+        self.restructure_transcript(id, SegmentIndexEdit::Split(index), |segments| {
+            let segment = segments.get_mut(index).context("Segment not found.")?;
+            let (byte, _) = segment
+                .text
+                .char_indices()
+                .nth(split_at_chars)
+                .context("Place the cursor inside the segment text.")?;
+            let (left, right) = segment.text.split_at(byte);
+            let (left, right) = (left.trim(), right.trim());
+            ensure!(
+                !left.is_empty() && !right.is_empty(),
+                "Both segments need text."
+            );
+            let left_len = left.chars().count();
+            let ratio = left_len as f64 / (left_len + right.chars().count()) as f64;
+            let end = segment.end.max(segment.start);
+            let boundary = segment.start + (end - segment.start) * ratio;
+            let next = Segment {
+                speaker: segment.speaker.clone(),
+                start: boundary,
+                end,
+                text: right.to_owned(),
+                failed: segment.failed,
+            };
+            segment.text = left.to_owned();
+            segment.end = boundary;
+            segments.insert(index + 1, next);
+            Ok(())
+        })
+    }
+
+    pub fn merge_segment(&self, id: &str, index: usize) -> Result<()> {
+        self.restructure_transcript(id, SegmentIndexEdit::Merge(index), |segments| {
+            ensure!(
+                index < segments.len().saturating_sub(1),
+                "There is no next segment to merge."
+            );
+            let next = segments.remove(index + 1);
+            let segment = &mut segments[index];
+            segment.end = segment.end.max(next.end);
+            segment.text = match (segment.failed, next.failed) {
+                (true, true) => FAILED_CLIP_TEXT.into(),
+                (true, false) => next.text.trim().into(),
+                (false, true) => segment.text.trim().into(),
+                (false, false) => [segment.text.trim(), next.text.trim()]
+                    .into_iter()
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            };
+            segment.failed &= next.failed;
+            Ok(())
+        })
+    }
+
+    fn restructure_transcript(
+        &self,
+        id: &str,
+        indices: SegmentIndexEdit,
+        edit: impl FnOnce(&mut Vec<Segment>) -> Result<()>,
+    ) -> Result<()> {
+        let _guard = crate::lock(&self.lock);
+        let mut transcript = self
+            .load_transcript(id)?
+            .context("This meeting has no transcript yet.")?;
+        edit(&mut transcript.segments)?;
+        let mut annotations = self.load_annotations(id)?;
+        let before = annotations.bookmarks.clone();
+        indices.remap_bookmarks(&mut annotations.bookmarks, &transcript.segments);
+        let dir = self.dir(id)?;
+        let annotations_write = (before != annotations.bookmarks)
+            .then(|| {
+                stage_atomic(
+                    &dir.join(ANNOTATIONS),
+                    &serde_json::to_vec_pretty(&annotations)?,
+                )
+            })
+            .transpose()?;
+        let notes_write = self.stage_outdated_notes(id, Some(indices))?;
+        self.save_transcript_locked(id, &transcript)?;
+        for write in [annotations_write, notes_write].into_iter().flatten() {
+            write.commit()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_retried_segment(
+        &self,
+        id: &str,
+        original: &Transcript,
+        index: usize,
+        text: &str,
+    ) -> Result<()> {
+        let _guard = crate::lock(&self.lock);
+        let meta = self.load(id)?;
+        ensure!(!meta.audio_file.is_empty(), NO_IMPORTED_AUDIO);
+        ensure!(meta.can_transcribe(), "The meeting audio was deleted.");
+        ensure!(!audio_in_use(meta.status), "The meeting audio is in use.");
+        let mut transcript = self
+            .load_transcript(id)?
+            .context("This meeting has no transcript yet.")?;
+        ensure!(
+            &transcript == original,
+            "The transcript changed. Retry the clip again."
+        );
+        set_text(&mut transcript, index, text)?;
+        let notes_write = self.stage_outdated_notes(id, None)?;
+        self.save_transcript_locked(id, &transcript)?;
+        if let Some(write) = notes_write {
+            write.commit()?;
+        }
+        Ok(())
+    }
+
+    fn stage_outdated_notes(
+        &self,
+        id: &str,
+        edit: Option<SegmentIndexEdit>,
+    ) -> Result<Option<AtomicWrite>> {
+        let Some(mut stored) = self.load_notes(id)? else {
+            return Ok(None);
+        };
+        stored.outdated = true;
+        if let Some(edit) = edit {
+            let notes = &mut stored.notes;
+            for citations in notes
+                .decision_sources
+                .iter_mut()
+                .chain(notes.action_items.iter_mut().map(|item| &mut item.sources))
+                .chain(notes.topics.iter_mut().map(|topic| &mut topic.sources))
+            {
+                for index in citations.iter_mut() {
+                    *index = edit.remap(*index);
+                }
+                if matches!(edit, SegmentIndexEdit::Merge(_)) {
+                    citations.sort_unstable();
+                    citations.dedup();
+                }
+            }
+        }
+        Ok(Some(stage_atomic(
+            &self.dir(id)?.join(NOTES),
+            &serde_json::to_vec_pretty(&stored)?,
+        )?))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SegmentIndexEdit {
+    Split(usize),
+    Merge(usize),
+}
+
+impl SegmentIndexEdit {
+    fn remap(self, index: usize) -> usize {
+        match self {
+            Self::Split(at) if index > at => index.saturating_add(1),
+            Self::Merge(at) if index > at => index - 1,
+            _ => index,
+        }
+    }
+
+    fn remap_bookmarks(self, bookmarks: &mut Vec<SegmentBookmark>, segments: &[Segment]) {
+        if let Self::Merge(at) = self
+            && let Some(next) = bookmarks.iter().position(|b| b.segment_index == at + 1)
+            && let Some(first) = bookmarks.iter().position(|b| b.segment_index == at)
+        {
+            let note = bookmarks[next].note.trim();
+            let kept = bookmarks[first].note.trim();
+            if !note.is_empty() && kept != note {
+                bookmarks[first].note = if kept.is_empty() {
+                    note.to_owned()
+                } else {
+                    format!("{kept}\n{note}")
+                };
+            }
+            bookmarks.remove(next);
+        }
+        for bookmark in bookmarks {
+            let index = bookmark.segment_index;
+            bookmark.segment_index = self.remap(index);
+            if let Self::Merge(at) = self
+                && index == at + 1
+            {
+                bookmark.start = segments[at].start;
+            }
+        }
+    }
 }
 
 pub fn move_segment(
@@ -678,47 +1045,45 @@ pub fn display_name(meta: &Meta, label: &str) -> String {
 }
 
 pub fn speakers(meta: &Meta, t: &Transcript) -> Vec<Speaker> {
-    let mut out: Vec<Speaker> = Vec::new();
-    for seg in &t.segments {
-        if !out.iter().any(|s| s.label == seg.speaker) {
-            out.push(Speaker {
-                label: seg.speaker.clone(),
-                name: display_name(meta, &seg.speaker),
-            });
-        }
-    }
-    out
+    let mut seen = HashSet::new();
+    t.segments
+        .iter()
+        .filter(|segment| seen.insert(&segment.speaker))
+        .map(|segment| Speaker {
+            label: segment.speaker.clone(),
+            name: display_name(meta, &segment.speaker),
+        })
+        .collect()
 }
 
 pub fn speaker_strip(t: &Transcript, buckets: usize) -> Vec<Option<u8>> {
-    let mut order: Vec<&str> = Vec::new();
-    for seg in &t.segments {
-        if !order.contains(&seg.speaker.as_str()) {
-            order.push(&seg.speaker);
-        }
-    }
-    let last_end = t.segments.iter().map(|s| s.end).fold(0.0, f64::max);
     let duration = if t.audio.duration_s > 0.0 {
         t.audio.duration_s
     } else {
-        last_end
+        t.segments.iter().map(|s| s.end).fold(0.0, f64::max)
     };
     if duration <= 0.0 {
         return vec![None; buckets];
     }
+    let mut order = HashMap::new();
+    let segments: Vec<_> = t
+        .segments
+        .iter()
+        .map(|segment| {
+            let next = order.len();
+            let index = *order.entry(segment.speaker.as_str()).or_insert(next);
+            (segment, index)
+        })
+        .collect();
     let width = duration / buckets as f64;
     (0..buckets)
         .map(|b| {
             let (lo, hi) = (b as f64 * width, (b + 1) as f64 * width);
             let mut talk = vec![0.0_f64; order.len()];
-            for seg in &t.segments {
+            for (seg, index) in &segments {
                 let overlap = seg.end.min(hi) - seg.start.max(lo);
                 if overlap > 0.0 {
-                    let i = order
-                        .iter()
-                        .position(|s| *s == seg.speaker)
-                        .expect("listed above");
-                    talk[i] += overlap;
+                    talk[*index] += overlap;
                 }
             }
             talk.iter()
@@ -739,12 +1104,30 @@ pub fn named(meta: &Meta, t: &Transcript) -> Transcript {
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    stage_atomic(path, bytes)?.commit()
+}
+
+struct AtomicWrite {
+    temp: PathBuf,
+    target: PathBuf,
+}
+
+impl AtomicWrite {
+    fn commit(self) -> Result<()> {
+        fs::rename(&self.temp, &self.target)?;
+        Ok(())
+    }
+}
+
+fn stage_atomic(path: &Path, bytes: &[u8]) -> Result<AtomicWrite> {
     let tmp = path.with_extension("json.tmp");
     let mut file = File::create(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    Ok(AtomicWrite {
+        temp: tmp,
+        target: path.to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -775,6 +1158,88 @@ pub(crate) mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn annotations_round_trip_in_the_meeting_folder_and_replace_the_previous_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path());
+        let meta = lib.create_recording("Planning", false, true).unwrap();
+        let path = dir.path().join(&meta.id).join(ANNOTATIONS);
+        assert_eq!(
+            lib.load_annotations(&meta.id).unwrap(),
+            MeetingAnnotations::default()
+        );
+        assert!(!path.exists());
+
+        let mut annotations = MeetingAnnotations {
+            bookmarks: vec![SegmentBookmark {
+                segment_index: 2,
+                start: 14.5,
+                tag: AnnotationTag::Decision,
+                note: "Confirm Friday".into(),
+                created_at: 100,
+            }],
+            live_markers: vec![LiveMarker {
+                id: "mark".into(),
+                time: 6.0,
+                tag: AnnotationTag::Question,
+                label: "Which pilot teams?".into(),
+                created_at: 99,
+            }],
+            completed_actions: vec!["task".into()],
+            scratchpad: "Agenda\n[00:06] Check the invite flow".into(),
+        };
+        assert_eq!(
+            lib.save_annotations(&meta.id, &annotations).unwrap(),
+            annotations
+        );
+        let mut previous = File::open(&path).unwrap();
+        let reopened = Library::new(dir.path());
+        assert_eq!(reopened.load_annotations(&meta.id).unwrap(), annotations);
+
+        let first = annotations.clone();
+        annotations.scratchpad.clear();
+        lib.save_annotations(&meta.id, &annotations).unwrap();
+        assert_eq!(
+            serde_json::from_reader::<_, MeetingAnnotations>(&mut previous).unwrap(),
+            first
+        );
+        assert_eq!(reopened.load_annotations(&meta.id).unwrap(), annotations);
+        assert!(!path.with_extension("json.tmp").exists());
+
+        lib.delete(&meta.id).unwrap();
+        assert!(!path.exists());
+        assert!(lib.save_annotations(&meta.id, &annotations).is_err());
+        assert!(lib.save_annotations("../other", &annotations).is_err());
+    }
+
+    #[test]
+    fn partial_annotations_default_missing_fields_and_unreadable_annotations_report_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path());
+        let meta = lib.create_recording("Planning", false, true).unwrap();
+        let path = dir.path().join(&meta.id).join(ANNOTATIONS);
+        fs::write(
+            &path,
+            r#"{"scratchpad":"[00:03] Hello","futureField":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            lib.load_annotations(&meta.id).unwrap(),
+            MeetingAnnotations {
+                scratchpad: "[00:03] Hello".into(),
+                ..Default::default()
+            }
+        );
+
+        fs::write(&path, "{").unwrap();
+        assert!(
+            lib.load_annotations(&meta.id)
+                .unwrap_err()
+                .to_string()
+                .contains("parse")
+        );
     }
 
     fn lib() -> (tempfile::TempDir, Library) {
@@ -1065,15 +1530,18 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn sample_notes() -> annotator_core::notes::Notes {
-        use annotator_core::notes::{ActionItem, Notes, NotesLang};
+        use annotator_core::notes::{ActionItem, NoteTemplate, Notes, NotesLang};
         Notes {
             lang: NotesLang::Id,
+            template: NoteTemplate::General,
             summary: "Ringkas.".into(),
             decisions: vec!["Mulai November".into()],
+            decision_sources: vec![vec![]],
             action_items: vec![ActionItem {
                 task: "Kirim deck".into(),
                 assignee: Some("Budi".into()),
                 due: None,
+                sources: Vec::new(),
             }],
             topics: vec![],
         }
@@ -1092,6 +1560,7 @@ pub(crate) mod tests {
             created_at: 7,
             edited: false,
             outdated: false,
+            redacted_items: 0,
         };
         lib.save_notes(&m.id, &stored).unwrap();
         assert_eq!(lib.load_notes(&m.id).unwrap(), Some(stored.clone()));
@@ -1106,12 +1575,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn editing_missing_notes_fails() {
+    fn manual_notes_can_start_from_a_transcript_without_generated_notes() {
         let (_dir, lib) = lib();
         let m = lib
             .create("T", Source::Recorded, "wav", None, Status::Ready)
             .unwrap();
         assert!(lib.edit_notes(&m.id, sample_notes()).is_err());
+        lib.save_transcript(&m.id, &transcript(&["spk0"])).unwrap();
+        let mut notes = sample_notes();
+        notes.decision_sources[0] = vec![0];
+        let stored = lib.edit_notes(&m.id, notes.clone()).unwrap();
+        assert!(stored.edited);
+        assert_eq!(stored.notes, notes);
+        assert_eq!(lib.load_notes(&m.id).unwrap(), Some(stored));
     }
 
     #[test]
@@ -1125,23 +1601,27 @@ pub(crate) mod tests {
         assert_eq!(lib.load_notes(&m.id).unwrap(), None);
 
         let stored = StoredNotes {
-            notes: sample_notes(),
+            notes: annotator_core::notes::Notes {
+                decision_sources: vec![vec![0]],
+                ..sample_notes()
+            },
             model: "m".into(),
             created_at: 7,
             edited: true,
             outdated: false,
+            redacted_items: 0,
         };
         lib.save_notes(&m.id, &stored).unwrap();
         lib.final_pass_ended(&m.id, PassEnd::Done { duration_s: 1.0 })
             .unwrap();
         let loaded = lib.load_notes(&m.id).unwrap().unwrap();
         assert!(loaded.outdated);
-        assert_eq!(loaded.notes, stored.notes);
+        assert_eq!(loaded.notes, sample_notes());
         assert!(loaded.edited);
     }
 
     #[test]
-    fn notes_saved_without_the_outdated_flag_load_as_current() {
+    fn older_notes_default_to_current_with_zero_redactions() {
         let (dir, lib) = lib();
         let m = lib
             .create("T", Source::Recorded, "wav", None, Status::Ready)
@@ -1152,15 +1632,19 @@ pub(crate) mod tests {
             created_at: 7,
             edited: false,
             outdated: false,
+            redacted_items: 0,
         })
         .unwrap();
         old.as_object_mut().unwrap().remove("outdated");
+        old.as_object_mut().unwrap().remove("redacted_items");
         fs::write(
             dir.path().join("meetings").join(&m.id).join("notes.json"),
             old.to_string(),
         )
         .unwrap();
-        assert!(!lib.load_notes(&m.id).unwrap().unwrap().outdated);
+        let stored = lib.load_notes(&m.id).unwrap().unwrap();
+        assert!(!stored.outdated);
+        assert_eq!(stored.redacted_items, 0);
     }
 
     #[test]
@@ -1277,6 +1761,228 @@ pub(crate) mod tests {
         assert_eq!(lib.load(&m.id).unwrap().speaker_strip, Some(moved));
         assert_eq!(t.segments[1].speaker, "spk0");
         assert_eq!(t.segments[2].text, "diperbaiki");
+    }
+
+    fn cited_notes(sources: Vec<usize>) -> annotator_core::notes::Notes {
+        let mut notes = sample_notes();
+        notes.decision_sources[0] = sources.clone();
+        notes.action_items[0].sources = sources.clone();
+        notes.topics.push(annotator_core::notes::Topic {
+            title: "Topic".into(),
+            points: vec![],
+            sources,
+        });
+        notes
+    }
+
+    fn bookmark(t: &Transcript, index: usize, note: &str) -> SegmentBookmark {
+        SegmentBookmark {
+            segment_index: index,
+            start: t.segments[index].start,
+            tag: AnnotationTag::Decision,
+            note: note.into(),
+            created_at: 42,
+        }
+    }
+
+    #[test]
+    fn split_uses_unicode_characters_and_remaps_evidence() {
+        let (_dir, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let mut before = transcript(&["spk0", "spk1", "spk2"]);
+        before.segments[1].text = "é🦀   京都語".into();
+        before.segments[1].start = 3.0;
+        before.segments[1].end = 8.0;
+        lib.save_transcript(&m.id, &before).unwrap();
+        let annotations = MeetingAnnotations {
+            bookmarks: vec![bookmark(&before, 1, "keep"), bookmark(&before, 2, "shift")],
+            scratchpad: "Keep me".into(),
+            ..Default::default()
+        };
+        lib.save_annotations(&m.id, &annotations).unwrap();
+        lib.edit_notes(&m.id, cited_notes(vec![0, 1, 2])).unwrap();
+
+        lib.split_segment(&m.id, 1, 3).unwrap();
+        let t = lib.load_transcript(&m.id).unwrap().unwrap();
+        assert_eq!(t.segments.len(), 4);
+        let (left, right) = (&t.segments[1], &t.segments[2]);
+        assert_eq!((&*left.text, &*right.text), ("é🦀", "京都語"));
+        assert_eq!(
+            (left.start, left.end, right.start, right.end),
+            (3.0, 5.0, 5.0, 8.0)
+        );
+        assert_eq!((&*left.speaker, &*right.speaker), ("spk1", "spk1"));
+        assert!(!left.failed && !right.failed);
+        assert_eq!(t.segments[3], before.segments[2]);
+        let mut expected = annotations;
+        expected.bookmarks[1].segment_index = 3;
+        assert_eq!(lib.load_annotations(&m.id).unwrap(), expected);
+        let notes = lib.load_notes(&m.id).unwrap().unwrap();
+        assert!(notes.outdated);
+        assert_eq!(notes.notes, cited_notes(vec![0, 1, 3]));
+        assert_eq!(
+            lib.load(&m.id).unwrap().speaker_strip,
+            Some(speaker_strip(&t, STRIP_BUCKETS))
+        );
+    }
+
+    #[test]
+    fn split_rejects_empty_halves_and_guards_reversed_timestamps() {
+        let (_dir, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let mut before = transcript(&["spk0"]);
+        before.segments[0] = Segment::failed("spk0".into(), 3.0, 1.0);
+        before.segments[0].text = " [not transcribed] ".into();
+        lib.save_transcript(&m.id, &before).unwrap();
+        for (index, split_at) in [(0, 0), (0, 1), (0, 18), (0, usize::MAX), (1, 4)] {
+            assert!(lib.split_segment(&m.id, index, split_at).is_err());
+        }
+        assert_eq!(lib.load_transcript(&m.id).unwrap(), Some(before));
+        lib.split_segment(&m.id, 0, 5).unwrap();
+        let after = lib.load_transcript(&m.id).unwrap().unwrap();
+        assert!(
+            after
+                .segments
+                .iter()
+                .all(|s| s.start == 3.0 && s.end == 3.0 && s.failed)
+        );
+        assert!(lib.load_notes(&m.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn merge_combines_bookmarks_and_deduplicates_evidence() {
+        let (_dir, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let mut t = transcript(&["spk0", "spk1", "spk2", "spk3"]);
+        t.segments[1].text = " Confirm ".into();
+        t.segments[1].end = 8.0;
+        t.segments[2].text = " Thursday ".into();
+        t.segments[2].end = 6.0;
+        lib.save_transcript(&m.id, &t).unwrap();
+        let second = bookmark(&t, 2, "second");
+        let first = bookmark(&t, 1, "first");
+        let after = bookmark(&t, 3, "after");
+        lib.save_annotations(
+            &m.id,
+            &MeetingAnnotations {
+                bookmarks: vec![second, first.clone(), after.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        lib.edit_notes(&m.id, cited_notes(vec![3, 2, 1, 0, 2]))
+            .unwrap();
+
+        lib.merge_segment(&m.id, 1).unwrap();
+        let updated = lib.load_transcript(&m.id).unwrap().unwrap();
+        assert_eq!(updated.segments.len(), 3);
+        assert_eq!(
+            updated.segments[1],
+            Segment {
+                text: "Confirm Thursday".into(),
+                ..t.segments[1].clone()
+            }
+        );
+        assert_eq!(updated.segments[2], t.segments[3]);
+        assert_eq!(
+            lib.load_annotations(&m.id).unwrap().bookmarks,
+            [
+                SegmentBookmark {
+                    note: "first\nsecond".into(),
+                    ..first
+                },
+                SegmentBookmark {
+                    segment_index: 2,
+                    ..after
+                },
+            ]
+        );
+        let notes = lib.load_notes(&m.id).unwrap().unwrap();
+        assert!(notes.outdated);
+        assert_eq!(notes.notes, cited_notes(vec![0, 1, 2]));
+        assert_eq!(
+            lib.load(&m.id).unwrap().speaker_strip,
+            Some(speaker_strip(&updated, STRIP_BUCKETS))
+        );
+        assert!(lib.merge_segment(&m.id, 2).is_err());
+        assert!(lib.merge_segment(&m.id, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn merge_moves_a_later_bookmark_and_handles_failed_clips() {
+        let (_dir, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        for (left_failed, right_failed, expected) in [
+            (false, true, "left"),
+            (true, false, "right"),
+            (true, true, FAILED_CLIP_TEXT),
+        ] {
+            let mut t = transcript(&["spk0", "spk1"]);
+            t.segments[0].failed = left_failed;
+            t.segments[0].text = " left ".into();
+            t.segments[1].failed = right_failed;
+            t.segments[1].text = " right ".into();
+            lib.save_transcript(&m.id, &t).unwrap();
+            let second = bookmark(&t, 1, "Second only");
+            lib.save_annotations(
+                &m.id,
+                &MeetingAnnotations {
+                    bookmarks: vec![second.clone()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            lib.merge_segment(&m.id, 0).unwrap();
+            assert_eq!(
+                lib.load_annotations(&m.id).unwrap().bookmarks,
+                [SegmentBookmark {
+                    segment_index: 0,
+                    start: t.segments[0].start,
+                    ..second
+                }]
+            );
+            let result = lib.load_transcript(&m.id).unwrap().unwrap();
+            assert_eq!(
+                result.segments[0],
+                Segment {
+                    end: t.segments[1].end,
+                    text: expected.into(),
+                    failed: left_failed && right_failed,
+                    ..t.segments[0].clone()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn split_leaves_transcript_and_bookmarks_intact_if_notes_cannot_be_staged() {
+        let (_dir, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let mut t = transcript(&["spk0", "spk1"]);
+        t.segments[0].text = "first second".into();
+        lib.save_transcript(&m.id, &t).unwrap();
+        let annotations = MeetingAnnotations {
+            bookmarks: vec![bookmark(&t, 1, "keep")],
+            ..Default::default()
+        };
+        lib.save_annotations(&m.id, &annotations).unwrap();
+        let notes = lib.edit_notes(&m.id, cited_notes(vec![1])).unwrap();
+        fs::create_dir(lib.dir(&m.id).unwrap().join("notes.json.tmp")).unwrap();
+
+        assert!(lib.split_segment(&m.id, 0, 5).is_err());
+        assert_eq!(lib.load_transcript(&m.id).unwrap(), Some(t));
+        assert_eq!(lib.load_annotations(&m.id).unwrap(), annotations);
+        assert_eq!(lib.load_notes(&m.id).unwrap(), Some(notes));
     }
 
     #[test]
@@ -1525,6 +2231,7 @@ pub(crate) mod tests {
             created_at: 7,
             edited: false,
             outdated: false,
+            redacted_items: 0,
         };
         lib.save_notes(&m.id, &notes).unwrap();
 
@@ -1800,6 +2507,7 @@ pub(crate) mod tests {
                 created_at: 7,
                 edited: false,
                 outdated: false,
+                redacted_items: 0,
             },
         )
         .unwrap();

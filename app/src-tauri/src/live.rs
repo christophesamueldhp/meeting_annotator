@@ -7,15 +7,16 @@ use std::time::Duration;
 use annotator_core::asr::openrouter::{LIVE_MODEL, OpenRouterEngine};
 use annotator_core::asr::whisper::WhisperEngine;
 use annotator_core::asr::{AsrEngine, AsrOptions};
+use annotator_core::audio::SAMPLE_RATE;
 use annotator_core::config;
-use annotator_core::live::LiveSession;
+use annotator_core::live::{LiveEvent, LiveSession};
 use annotator_core::models::ModelStore;
 use annotator_core::openrouter::ApiBaseUrl;
 use annotator_core::pipeline::CancelToken;
 use annotator_core::vad::{SileroStream, StreamingVad};
 use serde::Serialize;
 
-use crate::recorder::Track;
+use crate::recorder::{DraftAudio, Track};
 use crate::settings::Settings;
 use crate::setup::Asr;
 
@@ -119,24 +120,20 @@ impl Config {
     }
 }
 
-pub fn run(
+fn run(
     asr: &dyn AsrEngine,
     vad: Box<dyn StreamingVad>,
     options: AsrOptions,
     track: Track,
-    audio: Receiver<Vec<f32>>,
+    audio: Receiver<DraftAudio>,
     cancel: &CancelToken,
     emit: &dyn Fn(LiveMsg),
 ) {
     let mut session = LiveSession::new(asr, vad, options).with_cancel(cancel.clone());
     let mut failing = false;
-    while !cancel.is_cancelled() {
-        let chunk = match audio.recv_timeout(Duration::from_millis(100)) {
-            Ok(chunk) => chunk,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
-        for result in session.push(&chunk) {
+    let seconds = |frames: u64| frames as f64 / f64::from(SAMPLE_RATE);
+    let mut publish = |results: Vec<annotator_core::Result<LiveEvent>>, base, end| {
+        for result in results {
             if cancel.is_cancelled() {
                 return;
             }
@@ -145,8 +142,8 @@ pub fn run(
                     failing = false;
                     emit(LiveMsg::Line(DraftLine {
                         track,
-                        start: e.start,
-                        end: e.end,
+                        start: seconds(base) + e.start,
+                        end: (seconds(base) + e.end).min(seconds(end)),
                         text: e.text,
                     }));
                 }
@@ -158,13 +155,30 @@ pub fn run(
                 }
             }
         }
+    };
+    let mut base = 0;
+    let mut next_frame = 0;
+    let mut resumed_at = None;
+    while !cancel.is_cancelled() {
+        let chunk = match audio.recv_timeout(Duration::from_millis(100)) {
+            Ok(chunk) => chunk,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        if chunk.start_frame != next_frame || chunk.resumed_at != resumed_at {
+            publish(session.flush(), base, next_frame);
+            base = chunk.start_frame;
+            resumed_at = chunk.resumed_at;
+        }
+        next_frame = chunk.start_frame + chunk.pcm.len() as u64;
+        publish(session.push(&chunk.pcm), base, next_frame);
     }
 }
 
-pub fn spawn(
+pub(crate) fn spawn(
     track: Track,
     config: Config,
-    audio: Receiver<Vec<f32>>,
+    audio: Receiver<DraftAudio>,
     cancel: CancelToken,
     emit: impl Fn(LiveMsg) + Send + 'static,
 ) -> JoinHandle<()> {
@@ -200,6 +214,7 @@ pub fn spawn(
 mod tests {
     use std::sync::Mutex;
     use std::sync::mpsc;
+    use std::time::Instant;
 
     use annotator_core::asr::Lang;
     use annotator_core::vad::Utterance;
@@ -253,6 +268,7 @@ mod tests {
             vec![(start, pcm.to_vec())]
         }
         fn flush(&mut self) -> Vec<Utterance> {
+            self.0 = 0.0;
             Vec::new()
         }
     }
@@ -299,8 +315,13 @@ mod tests {
             None,
         ]);
         let (tx, rx) = mpsc::channel();
-        for _ in 0..5 {
-            tx.send(vec![0.0f32; 16_000]).unwrap();
+        for i in 0..5 {
+            tx.send(DraftAudio {
+                start_frame: i * 16_000,
+                resumed_at: None,
+                pcm: vec![0.0; 16_000],
+            })
+            .unwrap();
         }
         drop(tx);
         let got = Mutex::new(Vec::new());
@@ -333,6 +354,72 @@ mod tests {
     }
 
     #[test]
+    fn a_resume_boundary_flushes_the_draft_and_missing_chunks_keep_the_wav_timeline() {
+        #[derive(Default)]
+        struct WaitingVad(Vec<f32>);
+
+        impl StreamingVad for WaitingVad {
+            fn push(&mut self, pcm: &[f32]) -> Vec<Utterance> {
+                self.0.extend_from_slice(pcm);
+                if self.0.len() >= 16_000 {
+                    self.flush()
+                } else {
+                    Vec::new()
+                }
+            }
+
+            fn flush(&mut self) -> Vec<Utterance> {
+                if self.0.is_empty() {
+                    return Vec::new();
+                }
+                vec![(0.0, std::mem::take(&mut self.0))]
+            }
+        }
+
+        let asr = Script::new(vec![
+            Some("before pause"),
+            Some("after resume"),
+            Some("after dropped audio"),
+        ]);
+        let (tx, rx) = mpsc::channel();
+        let resume = Instant::now();
+        for (start_frame, resumed_at, len) in [
+            (0, None, 8_000),
+            (8_000, Some(resume), 4_000),
+            (16_000, Some(resume), 16_000),
+        ] {
+            tx.send(DraftAudio {
+                start_frame,
+                resumed_at,
+                pcm: vec![0.25; len],
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let got = Mutex::new(Vec::new());
+        run(
+            &asr,
+            Box::new(WaitingVad::default()),
+            AsrOptions::default(),
+            Track::Mic,
+            rx,
+            &CancelToken::default(),
+            &|result| match result {
+                LiveMsg::Line(line) => got.lock().unwrap().push((line.start, line.end, line.text)),
+                LiveMsg::Error(error) => panic!("{error}"),
+            },
+        );
+        assert_eq!(
+            got.into_inner().unwrap(),
+            [
+                (0.0, 0.5, "before pause".into()),
+                (0.5, 0.75, "after resume".into()),
+                (1.0, 2.0, "after dropped audio".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn cancelling_a_draft_does_not_transcribe_queued_audio() {
         let asr = Script::new(vec![Some("first line"), Some("queued line")]);
         let settings = Settings {
@@ -341,8 +428,14 @@ mod tests {
             ..Settings::default()
         };
         let (tx, rx) = mpsc::sync_channel(2);
-        tx.try_send(vec![0.0; 16_000]).unwrap();
-        tx.try_send(vec![0.0; 16_000]).unwrap();
+        for i in 0..2 {
+            tx.try_send(DraftAudio {
+                start_frame: i * 16_000,
+                resumed_at: None,
+                pcm: vec![0.0; 16_000],
+            })
+            .unwrap();
+        }
         let cancel = CancelToken::default();
         run(
             &asr,

@@ -45,6 +45,31 @@ pub(crate) trait SecretStore: Send + Sync {
     fn delete(&self, account: Account) -> Result<()>;
 }
 
+pub(crate) fn stored_key(url: &ApiBaseUrl, secrets: &dyn SecretStore) -> Option<String> {
+    secrets.get(url.into()).unwrap_or_else(|_| {
+        crate::log::warn("could not read the API key from the system credential store");
+        None
+    })
+}
+
+pub(crate) fn key_with_fallback(
+    url: &ApiBaseUrl,
+    stored: Option<String>,
+    read_env: impl FnOnce(&str) -> Option<String>,
+) -> (String, ApiKeySource) {
+    let nonempty = |key: String| {
+        let key = key.trim();
+        (!key.is_empty()).then(|| key.to_owned())
+    };
+    if let Some(key) = stored.and_then(nonempty) {
+        (key, ApiKeySource::Keychain)
+    } else if let Some(key) = read_env(url.key_env()).and_then(nonempty) {
+        (key, ApiKeySource::Env)
+    } else {
+        (String::new(), ApiKeySource::None)
+    }
+}
+
 pub(crate) struct KeyringStore;
 
 impl SecretStore for KeyringStore {

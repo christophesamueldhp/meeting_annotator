@@ -1,28 +1,11 @@
-export type AnnotationTag = "key" | "decision" | "action" | "question";
+import type { AnnotationTag, LiveMarker, MeetingAnnotations, SegmentBookmark } from "../api.ts";
+import { formatTimestamp } from "../format.ts";
+import { createSaveQueue } from "./saveQueue.ts";
 
 export const ANNOTATION_TAGS: readonly AnnotationTag[] = ["key", "decision", "action", "question"];
-
-export interface SegmentBookmark {
-  segmentIndex: number;
-  start: number;
-  tag: AnnotationTag;
-  note: string;
-  createdAt: number;
-}
-
-export interface LiveMarker {
-  id: string;
-  time: number;
-  tag: AnnotationTag;
-  label: string;
-  createdAt: number;
-}
-
-export interface MeetingAnnotations {
-  bookmarks: SegmentBookmark[];
-  liveMarkers: LiveMarker[];
-  completedActions: string[];
-}
+export const EMPTY_ANNOTATIONS: MeetingAnnotations = {
+  bookmarks: [], liveMarkers: [], completedActions: [], scratchpad: "",
+};
 
 export type AnnotationTime =
   | ({ kind: "bookmark"; time: number } & SegmentBookmark)
@@ -44,13 +27,15 @@ function isTime(value: unknown): value is number {
 }
 
 function isBookmark(value: unknown): value is SegmentBookmark {
-  return isRecord(value) && isTime(value.segmentIndex) && Number.isInteger(value.segmentIndex) &&
-    isTime(value.start) && isTag(value.tag) && typeof value.note === "string" && isTime(value.createdAt);
+  return isRecord(value) && isTime(value.segmentIndex) && Number.isSafeInteger(value.segmentIndex) &&
+    isTime(value.start) && isTag(value.tag) && typeof value.note === "string" &&
+    isTime(value.createdAt) && Number.isSafeInteger(value.createdAt);
 }
 
 function isMarker(value: unknown): value is LiveMarker {
   return isRecord(value) && typeof value.id === "string" && value.id.length > 0 &&
-    isTime(value.time) && isTag(value.tag) && typeof value.label === "string" && isTime(value.createdAt);
+    isTime(value.time) && isTag(value.tag) && typeof value.label === "string" &&
+    isTime(value.createdAt) && Number.isSafeInteger(value.createdAt);
 }
 
 function entries(storage: AnnotationStorage): Record<string, unknown> {
@@ -62,34 +47,28 @@ function entries(storage: AnnotationStorage): Record<string, unknown> {
   }
 }
 
-export function loadAnnotations(meetingId: string, storage?: AnnotationStorage): MeetingAnnotations {
+function parseLegacyAnnotations(meeting: unknown): MeetingAnnotations {
+  if (!isRecord(meeting)) return EMPTY_ANNOTATIONS;
+  return {
+    bookmarks: Array.isArray(meeting.bookmarks) ? meeting.bookmarks.filter(isBookmark) : [],
+    liveMarkers: Array.isArray(meeting.liveMarkers) ? meeting.liveMarkers.filter(isMarker) : [],
+    completedActions: Array.isArray(meeting.completedActions)
+      ? meeting.completedActions.filter((key: unknown): key is string => typeof key === "string")
+      : [],
+    scratchpad: typeof meeting.scratchpad === "string" ? meeting.scratchpad : "",
+  };
+}
+
+export function readLegacyAnnotations(meetingId: string, storage?: AnnotationStorage): MeetingAnnotations {
   try {
     const data = entries(storage ?? localStorage);
-    const meeting = Object.hasOwn(data, meetingId) ? data[meetingId] : undefined;
-    if (isRecord(meeting)) {
-      return {
-        bookmarks: Array.isArray(meeting.bookmarks) ? meeting.bookmarks.filter(isBookmark) : [],
-        liveMarkers: Array.isArray(meeting.liveMarkers) ? meeting.liveMarkers.filter(isMarker) : [],
-        completedActions: Array.isArray(meeting.completedActions)
-          ? meeting.completedActions.filter((key: unknown): key is string => typeof key === "string")
-          : [],
-      };
-    }
+    return Object.hasOwn(data, meetingId) ? parseLegacyAnnotations(data[meetingId]) : EMPTY_ANNOTATIONS;
   } catch {
-    return { bookmarks: [], liveMarkers: [], completedActions: [] };
-  }
-  return { bookmarks: [], liveMarkers: [], completedActions: [] };
-}
-
-export function saveAnnotations(meetingId: string, data: MeetingAnnotations, storage?: AnnotationStorage): void {
-  try {
-    const target = storage ?? localStorage;
-    target.setItem(STORAGE_KEY, JSON.stringify({ ...entries(target), [meetingId]: data }));
-  } catch {
+    return EMPTY_ANNOTATIONS;
   }
 }
 
-export function clearAnnotations(meetingId: string, storage?: AnnotationStorage): void {
+export function clearLegacyAnnotations(meetingId: string, storage?: AnnotationStorage): void {
   try {
     const target = storage ?? localStorage;
     const all = entries(target);
@@ -98,6 +77,145 @@ export function clearAnnotations(meetingId: string, storage?: AnnotationStorage)
     else target.removeItem(STORAGE_KEY);
   } catch {
   }
+}
+
+export function annotationCount(data: MeetingAnnotations): number {
+  return data.bookmarks.length + data.liveMarkers.length;
+}
+
+export function pendingLegacyMarkCounts(storage?: AnnotationStorage): Record<string, number> {
+  try {
+    return Object.fromEntries(Object.entries(entries(storage ?? localStorage)).map(([id, entry]) =>
+      [id, annotationCount(parseLegacyAnnotations(entry))]));
+  } catch {
+    return {};
+  }
+}
+
+export function hasAnnotations(data: MeetingAnnotations): boolean {
+  return annotationCount(data) > 0 || data.completedActions.length > 0 || data.scratchpad.length > 0;
+}
+
+interface AnnotationDraft {
+  data: MeetingAnnotations;
+  saved: MeetingAnnotations;
+  migrateLegacy: boolean;
+}
+
+export function createAnnotationStore(
+  save: (id: string, data: MeetingAnnotations) => Promise<MeetingAnnotations>,
+  storage?: AnnotationStorage,
+) {
+  const drafts = new Map<string, AnnotationDraft>();
+  const saves = createSaveQueue();
+  const pendingActions = new Map<string, Set<string>>();
+
+  async function writeDraft(id: string, draft: AnnotationDraft) {
+    const { data } = draft;
+    if (drafts.get(id) !== draft || data === draft.saved) return;
+    await save(id, data);
+    draft.saved = data;
+    if (draft.migrateLegacy) {
+      clearLegacyAnnotations(id, storage);
+      draft.migrateLegacy = false;
+    }
+  }
+
+  function persist(id: string, draft: AnnotationDraft) {
+    return saves.enqueue(id, () => writeDraft(id, draft));
+  }
+
+  function openDraft(id: string, stored: MeetingAnnotations) {
+    const legacy = hasAnnotations(stored) ? EMPTY_ANNOTATIONS : readLegacyAnnotations(id, storage);
+    const migrateLegacy = hasAnnotations(legacy);
+    const draft = { data: migrateLegacy ? legacy : stored, saved: stored, migrateLegacy };
+    drafts.set(id, draft);
+    return draft;
+  }
+
+  return {
+    get(id: string) {
+      let data = drafts.get(id)?.data;
+      if (data) {
+        for (const key of pendingActions.get(id) ?? []) data = toggleActionCompleted(data, key);
+      }
+      return data;
+    },
+    isActionCompleted(id: string, key: string, fallback: boolean) {
+      const completed = drafts.get(id)?.data.completedActions.includes(key) ?? fallback;
+      return pendingActions.get(id)?.has(key) ? !completed : completed;
+    },
+    isActionPending: (id: string, key: string) => pendingActions.get(id)?.has(key) ?? false,
+    open(id: string, stored: MeetingAnnotations) {
+      if (drafts.has(id)) return;
+      const draft = openDraft(id, stored);
+      if (draft.migrateLegacy) return persist(id, draft);
+    },
+    edit(id: string, update: (data: MeetingAnnotations) => MeetingAnnotations) {
+      const draft = drafts.get(id);
+      if (!draft) return;
+      draft.data = update(draft.data);
+      return persist(id, draft);
+    },
+    toggleAction({ id, key, load, toggle }: {
+      id: string;
+      key: string;
+      load: () => Promise<MeetingAnnotations>;
+      toggle: () => Promise<MeetingAnnotations>;
+    }) {
+      const pending = pendingActions.get(id) ?? new Set<string>();
+      if (pending.has(key)) return;
+      pending.add(key);
+      pendingActions.set(id, pending);
+      return saves.enqueue(id, async () => {
+        try {
+          if (!drafts.has(id) && hasAnnotations(readLegacyAnnotations(id, storage))) {
+            const stored = await load();
+            if (!drafts.has(id)) openDraft(id, stored);
+          }
+          const draft = drafts.get(id);
+          if (draft?.migrateLegacy) await writeDraft(id, draft);
+          const stored = await toggle();
+          const current = drafts.get(id);
+          if (current) {
+            current.data = current.data === current.saved
+              ? stored
+              : { ...current.data, completedActions: stored.completedActions };
+            current.saved = stored;
+          } else {
+            drafts.set(id, { data: stored, saved: stored, migrateLegacy: false });
+          }
+        } finally {
+          pending.delete(key);
+          if (!pending.size) pendingActions.delete(id);
+        }
+      });
+    },
+    replace(id: string, stored: MeetingAnnotations) {
+      drafts.set(id, { data: stored, saved: stored, migrateLegacy: false });
+    },
+    async flush(id: string) {
+      const draft = drafts.get(id);
+      await saves.settled(id);
+      while (draft && drafts.get(id) === draft && draft.data !== draft.saved) {
+        await persist(id, draft);
+      }
+    },
+    settled: saves.settled,
+    forget(id: string) {
+      drafts.delete(id);
+      clearLegacyAnnotations(id, storage);
+    },
+  };
+}
+
+export function setScratchpad(data: MeetingAnnotations, scratchpad: string): MeetingAnnotations {
+  return { ...data, scratchpad };
+}
+
+export function appendScratchpadTimestamp(data: MeetingAnnotations, time: number): MeetingAnnotations {
+  const separator = data.scratchpad && !data.scratchpad.endsWith("\n") ? "\n" : "";
+  return setScratchpad(data, `${data.scratchpad}${separator}[${formatTimestamp(time)}] `);
 }
 
 export function toggleSegmentBookmark(data: MeetingAnnotations, segmentIndex: number, start: number, tag: AnnotationTag = "key"): MeetingAnnotations {

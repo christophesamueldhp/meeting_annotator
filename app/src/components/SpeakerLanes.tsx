@@ -1,8 +1,9 @@
-import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import type { Segment, Speaker } from "../api";
 import { formatTimestamp } from "../format";
 import type { AnnotationTime } from "../lib/annotations";
 import { PLAYBACK_RATES, SEEK_STEP_S, type PlaybackRate } from "../lib/playback";
+import { computeSpeakerAnalytics, detectSpeakerNameHints } from "../lib/speakerInsights";
 import { lanes, MARK_SPACING_PX, markerRows, meetingLength, speakerColor, ticks } from "../lib/timeline";
 import { S } from "../strings";
 import { Icon } from "./Icon";
@@ -20,13 +21,15 @@ interface Props {
   marks: AnnotationTime[];
   markIndex: number;
   onJump: (mark: AnnotationTime) => void;
+  onJumpToSegment: (index: number) => void;
   onToggle: () => void;
   onSeek: (t: number) => void;
   onRateChange: (rate: PlaybackRate) => void;
   onSpeakerFilter: (label: string) => void;
   onFollowChange: () => void;
   onRename: (label: string, name: string) => void;
-  unavailable?: string;
+  renamePending: boolean;
+  playback: { kind: "audio" } | { kind: "deleted"; message: string } | { kind: "transcript" };
 }
 
 function markTitle(mark: AnnotationTime) {
@@ -36,16 +39,24 @@ function markTitle(mark: AnnotationTime) {
 
 export function SpeakerLanes({
   speakers, segments, duration, current, playing, rate, speakerFilter, autoFollow, marks, markIndex,
-  onJump, onToggle, onSeek, onRateChange, onSpeakerFilter, onFollowChange, onRename, unavailable,
+  onJump, onJumpToSegment, onToggle, onSeek, onRateChange, onSpeakerFilter, onFollowChange, onRename, renamePending, playback,
 }: Props) {
   const [editing, setEditing] = useState<string | null>(null);
   const [hover, setHover] = useState<number | null>(null);
   const [trackWidth, setTrackWidth] = useState(0);
+  const [showBreakdown, setShowBreakdown] = useState(false);
+  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set());
+  const breakdownId = useId();
+  const suggestionsId = useId();
   const trackArea = useRef<HTMLDivElement>(null);
   const pointer = useRef<number | null>(null);
-  const off = unavailable !== undefined;
+  const off = playback.kind !== "audio";
+  const transcriptOnly = playback.kind === "transcript";
   const total = meetingLength(segments, duration);
   const rows = useMemo(() => lanes(segments, speakers.map((speaker) => speaker.label), total), [segments, speakers, total]);
+  const analytics = useMemo(() => computeSpeakerAnalytics(speakers, segments), [speakers, segments]);
+  const nameHints = useMemo(() => detectSpeakerNameHints(speakers, segments), [speakers, segments]);
+  const visibleHints = nameHints.filter((hint) => !dismissed.has(hint.label));
   const clamp = (t: number) => Math.min(total, Math.max(0, t));
   const percent = (t: number) => total > 0 ? (100 * clamp(t)) / total : 0;
   const markPositions = marks.map((mark) => percent(mark.time));
@@ -93,16 +104,24 @@ export function SpeakerLanes({
     <section className="player" aria-label={S.whoSpoke}>
       <div className="timeline-heading">
         <h2 className="section-title"><Icon name="lanes" size={17} /> Speaker timeline</h2>
-        {marks.length > 0 && (
-          <div className="mark-nav" role="group" aria-label="Jump between annotations">
-            <Icon name="mark" size={14} />
-            <span className="mark-nav-count mono">{S.markCount(marks.length)}</span>
-            <button className="icon-btn small" aria-label={S.previousMark} title={S.previousMark} onClick={() => previousMark && onJump(previousMark)}><Icon name="left" size={14} /></button>
-            <button className="icon-btn small" aria-label={S.nextMark} title={S.nextMark} onClick={() => nextMark && onJump(nextMark)}><Icon name="right" size={14} /></button>
-          </div>
-        )}
+        <div className="timeline-tools">
+          {marks.length > 0 && (
+            <div className="mark-nav" role="group" aria-label="Jump between annotations">
+              <Icon name="mark" size={14} />
+              <span className="mark-nav-count mono">{S.markCount(marks.length)}</span>
+              <button className="icon-btn small" aria-label={S.previousMark} title={S.previousMark} onClick={() => previousMark && onJump(previousMark)}><Icon name="left" size={14} /></button>
+              <button className="icon-btn small" aria-label={S.nextMark} title={S.nextMark} onClick={() => nextMark && onJump(nextMark)}><Icon name="right" size={14} /></button>
+            </div>
+          )}
+          <button type="button" className="btn btn-secondary compact" aria-expanded={showBreakdown}
+            aria-controls={breakdownId} onClick={() => setShowBreakdown((open) => !open)}>
+            {S.talkTime}<Icon name={showBreakdown ? "up" : "down"} size={13} />
+          </button>
+        </div>
       </div>
-      <div className="player-bar">
+      {playback.kind === "transcript" ? (
+        <p className="transcript-audio-status muted">{S.importedWithoutAudio}</p>
+      ) : <div className="player-bar">
         <div className="transport">
           <button className="play-btn" aria-label={playing ? S.pause : S.play} onClick={onToggle} disabled={off}>
             <Icon name={playing ? "pause" : "play"} size={16} />
@@ -113,7 +132,7 @@ export function SpeakerLanes({
           <button className="btn btn-quiet skip-btn" aria-label={S.playbackForward} title={S.playbackForward} disabled={off} onClick={() => onSeek(clamp(current + SEEK_STEP_S))}>
             <Icon name="forward" size={14} /><span className="mono">+5s</span>
           </button>
-          {off ? <span className="muted">{unavailable}</span> : (
+          {playback.kind === "deleted" ? <span className="muted">{playback.message}</span> : (
             <span className="transport-time mono">
               <strong>{formatTimestamp(current)}</strong> <span className="muted">/ {formatTimestamp(total)}</span>
             </span>
@@ -131,7 +150,7 @@ export function SpeakerLanes({
             </button>
           </div>
         )}
-      </div>
+      </div>}
       <div className="lanes">
         <div className="lane-names" style={markerHeight > 0 ? { paddingTop: markerHeight + 4 } : undefined}>
           {speakers.map((speaker, i) => (
@@ -171,14 +190,14 @@ export function SpeakerLanes({
           <div className="track-lanes-wrap">
             <div
               className="lane-tracks"
-              role="slider"
-              tabIndex={off ? -1 : 0}
-              aria-disabled={off}
-              aria-label={S.playbackPosition}
-              aria-valuemin={0}
-              aria-valuemax={Math.round(total)}
-              aria-valuenow={Math.round(clamp(current))}
-              aria-valuetext={S.timeOf(formatTimestamp(clamp(current)), formatTimestamp(total))}
+              role={transcriptOnly ? undefined : "slider"}
+              tabIndex={transcriptOnly ? undefined : off ? -1 : 0}
+              aria-disabled={transcriptOnly ? undefined : off}
+              aria-label={transcriptOnly ? undefined : S.playbackPosition}
+              aria-valuemin={transcriptOnly ? undefined : 0}
+              aria-valuemax={transcriptOnly ? undefined : Math.round(total)}
+              aria-valuenow={transcriptOnly ? undefined : Math.round(clamp(current))}
+              aria-valuetext={transcriptOnly ? undefined : S.timeOf(formatTimestamp(clamp(current)), formatTimestamp(total))}
               onPointerDown={(e) => {
                 if (off || !e.isPrimary || e.button !== 0) return;
                 const target = e.currentTarget;
@@ -235,6 +254,80 @@ export function SpeakerLanes({
           {ruler.map((t) => <span key={t} style={{ left: `${percent(t)}%` }}>{formatTimestamp(t)}</span>)}
         </div>
       </div>
+      {visibleHints.length > 0 && (
+        <section className="name-hints" aria-labelledby={suggestionsId}>
+          <div className="name-hints-heading">
+            <h3 id={suggestionsId}>{S.nameSuggestions}</h3>
+            <p className="muted">{S.nameSuggestionPrivacy}</p>
+          </div>
+          <ul>
+            {visibleHints.map((hint) => {
+              const time = formatTimestamp(hint.start);
+              return (
+                <li className="name-hint" key={hint.label}>
+                  <div className="name-hint-evidence">
+                    <strong>{hint.currentName} <Icon name="arrow" size={12} /> {hint.suggestedName}</strong>
+                    <div>
+                      <q>{hint.quote}</q>
+                      <button type="button" className="link mono" aria-label={S.jumpToEvidence(time)}
+                        onClick={() => onJumpToSegment(hint.segmentIndex)}>[{time}]</button>
+                    </div>
+                  </div>
+                  <div className="name-hint-actions">
+                    <button type="button" className="btn btn-secondary compact" disabled={renamePending}
+                      onClick={() => onRename(hint.label, hint.suggestedName)}>{S.apply}</button>
+                    <button type="button" className="btn btn-quiet compact"
+                      onClick={() => setDismissed((previous) => new Set([...previous, hint.label]))}>{S.dismiss}</button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+      <section className="talk-time" id={breakdownId} aria-labelledby={`${breakdownId}-heading`} hidden={!showBreakdown}>
+        {showBreakdown && (
+          <>
+            <h3 id={`${breakdownId}-heading`}>{S.talkTimeBreakdown}</h3>
+            {analytics.totalTalkSeconds > 0 ? (
+              <div className="talk-time-bar" aria-hidden="true">
+                {analytics.speakers.filter((speaker) => speaker.talkSeconds > 0).map((speaker) => (
+                  <span key={speaker.label} style={{
+                    width: `${100 * speaker.talkSeconds / analytics.totalTalkSeconds}%`,
+                    background: speakerColor(speaker.index),
+                  }} />
+                ))}
+              </div>
+            ) : <p className="hint">{S.noSpokenTime}</p>}
+            <table className="talk-time-table">
+              <thead>
+                <tr>
+                  <th scope="col">{S.searchKinds.speaker}</th>
+                  {S.talkTimeMetrics.map((metric) => <th key={metric} scope="col">{metric}</th>)}
+                </tr>
+              </thead>
+              <tbody>
+                {analytics.speakers.map((speaker) => (
+                  <tr key={speaker.label} data-selected={speakerFilter === speaker.label || undefined}>
+                    <th scope="row">
+                      <button type="button" className="lane-name" title={speaker.name} aria-pressed={speakerFilter === speaker.label}
+                        onClick={() => onSpeakerFilter(speaker.label)}>
+                        <span className="dot" style={{ background: speakerColor(speaker.index) }} aria-hidden="true" />
+                        <span>{speaker.name}</span>
+                      </button>
+                    </th>
+                    <td className="mono">{speaker.sharePct}%</td>
+                    <td className="mono">{formatTimestamp(speaker.talkSeconds)}</td>
+                    <td className="mono">{speaker.turnCount}</td>
+                    <td className="mono">{formatTimestamp(speaker.longestMonologueSeconds)}</td>
+                    <td className="mono">{speaker.wordsPerMinute === null ? "—" : S.wordsPerMinute(speaker.wordsPerMinute)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </>
+        )}
+      </section>
     </section>
   );
 }
