@@ -124,7 +124,23 @@ fn whisper_transcribes_a_clip() {
 }
 
 use annotator_core::live::LiveSession;
-use annotator_core::vad::SileroStream;
+use annotator_core::vad::{SileroStream, StreamingVad};
+
+#[test]
+#[ignore]
+fn live_vad_flushes_pending_speech_and_restarts_its_sample_timeline() {
+    let pcm = audio::load_16k(&fixture("two_speakers.wav")).unwrap();
+    let model = store().path("silero-vad").unwrap();
+    let mut vad = SileroStream::for_live_draft(&model).unwrap();
+    let mut speech_through_pause = || {
+        assert!(vad.push(&pcm[..40_123]).is_empty());
+        vad.flush()
+    };
+    let before_pause = speech_through_pause();
+    assert_eq!(before_pause.len(), 1);
+    let after_resume = speech_through_pause();
+    assert_eq!(before_pause, after_resume);
+}
 
 #[test]
 #[ignore]

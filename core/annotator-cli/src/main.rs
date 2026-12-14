@@ -15,7 +15,7 @@ use annotator_core::diarize::SherpaDiarizer;
 use annotator_core::live::{LiveEvent, LiveSession};
 use annotator_core::models::{MODELS, ModelStore};
 use annotator_core::notes::openrouter::{NOTES_MODEL, NOTES_REASONING, OpenRouterLlm};
-use annotator_core::notes::{self, LlmEngine, NotesLang};
+use annotator_core::notes::{self, LlmEngine, NoteTemplate, NotesLang, NotesOptions};
 use annotator_core::openrouter::{API_BASE_URL_ENV, ApiBaseUrl};
 use annotator_core::pipeline::{self, CancelToken, Engines, Event, Inputs, Options};
 use annotator_core::transcript::{Transcript, format_timestamp};
@@ -68,6 +68,36 @@ struct AsrArgs {
     concurrency: usize,
 }
 
+#[derive(Args)]
+struct NotesArgs {
+    /// Transcript JSON written by `transcribe`
+    transcript: PathBuf,
+    /// Language of the notes: id or en
+    #[arg(long, default_value = "id")]
+    lang: String,
+    /// Note template: general, standup, one-on-one, client-discovery, tech-review, or executive-brief
+    #[arg(long, default_value = "general", value_parser = parse_note_template)]
+    template: NoteTemplate,
+    /// API model ID (allowlisted model or an installed model on loopback)
+    #[arg(long)]
+    model: Option<String>,
+    /// OpenAI-compatible API base URL [env: ANNOTATOR_API_BASE_URL]
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Let the model reason before answering on OpenRouter: true or false
+    #[arg(long, default_value_t = NOTES_REASONING, action = ArgAction::Set)]
+    reasoning: bool,
+    /// Mask sensitive values locally before sending notes requests
+    #[arg(long)]
+    redact: bool,
+    /// File with one extra term per line. Enables redaction
+    #[arg(long, value_name = "PATH")]
+    redact_terms: Option<PathBuf>,
+    /// Output directory
+    #[arg(long, default_value = ".")]
+    out: PathBuf,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Transcribe a recording into a speaker-attributed transcript (JSON + Markdown)
@@ -100,25 +130,7 @@ enum Command {
         speed: f64,
     },
     /// Write meeting notes from a transcript JSON using an OpenAI-compatible API
-    Notes {
-        /// Transcript JSON written by `transcribe`
-        transcript: PathBuf,
-        /// Language of the notes: id or en
-        #[arg(long, default_value = "id")]
-        lang: String,
-        /// API model ID (open-weight notes allowlist)
-        #[arg(long)]
-        model: Option<String>,
-        /// OpenAI-compatible API base URL [env: ANNOTATOR_API_BASE_URL]
-        #[arg(long)]
-        base_url: Option<String>,
-        /// Let the model reason before answering on OpenRouter: true or false
-        #[arg(long, default_value_t = NOTES_REASONING, action = ArgAction::Set)]
-        reasoning: bool,
-        /// Output directory
-        #[arg(long, default_value = ".")]
-        out: PathBuf,
-    },
+    Notes(NotesArgs),
     /// List or download model files
     Models {
         #[command(subcommand)]
@@ -194,21 +206,7 @@ fn main() -> Result<()> {
             &out,
         ),
         Command::Live { audio, asr, speed } => live(&store, &audio, &asr, speed),
-        Command::Notes {
-            transcript,
-            lang,
-            model,
-            base_url,
-            reasoning,
-            out,
-        } => write_notes(
-            &transcript,
-            &lang,
-            model.as_deref(),
-            endpoint(base_url.as_deref())?.unwrap_or_default(),
-            reasoning,
-            &out,
-        ),
+        Command::Notes(args) => write_notes(&args),
         Command::Models { action } => models(&store, action),
     }
 }
@@ -224,17 +222,23 @@ fn parse_speed(s: &str) -> Result<f64, String> {
 fn asr_options(args: &AsrArgs) -> Result<AsrOptions> {
     let lang = Lang::parse(&args.lang)
         .with_context(|| format!("unknown language '{}' (use id, en or auto)", args.lang))?;
-    let glossary = match &args.glossary {
-        Some(path) => std::fs::read_to_string(path)
-            .with_context(|| format!("reading {}", path.display()))?
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned)
-            .collect(),
-        None => Vec::new(),
-    };
+    let glossary = args
+        .glossary
+        .as_deref()
+        .map(read_terms)
+        .transpose()?
+        .unwrap_or_default();
     Ok(AsrOptions { lang, glossary })
+}
+
+fn read_terms(path: &Path) -> Result<Vec<String>> {
+    Ok(std::fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 fn endpoint(explicit: Option<&str>) -> Result<Option<ApiBaseUrl>> {
@@ -367,32 +371,55 @@ fn live(store: &ModelStore, audio_path: &Path, args: &AsrArgs, speed: f64) -> Re
     Ok(())
 }
 
-fn write_notes(
-    path: &Path,
-    lang: &str,
-    model: Option<&str>,
-    base_url: ApiBaseUrl,
-    reasoning: bool,
-    out: &Path,
-) -> Result<()> {
-    let lang = NotesLang::parse(lang)
-        .with_context(|| format!("unknown notes language '{lang}' (use id or en)"))?;
+fn parse_note_template(value: &str) -> Result<NoteTemplate, String> {
+    NoteTemplate::parse(value).ok_or_else(|| {
+        format!(
+            "unknown note template '{value}' (use general, standup, one-on-one, client-discovery, tech-review, or executive-brief)"
+        )
+    })
+}
+
+fn write_notes(args: &NotesArgs) -> Result<()> {
+    let path = &args.transcript;
+    let lang = NotesLang::parse(&args.lang)
+        .with_context(|| format!("unknown notes language '{}' (use id or en)", args.lang))?;
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let transcript =
         Transcript::from_json(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let terms = args.redact_terms.as_deref().map(read_terms).transpose()?;
+    let base_url = endpoint(args.base_url.as_deref())?.unwrap_or_default();
     let key = std::env::var(base_url.key_env()).unwrap_or_default();
-    let llm = OpenRouterLlm::for_endpoint(model.unwrap_or(NOTES_MODEL), &base_url, &key)?
-        .with_reasoning(reasoning);
+    let llm = OpenRouterLlm::for_endpoint(
+        args.model.as_deref().unwrap_or(NOTES_MODEL),
+        &base_url,
+        &key,
+    )?
+    .with_reasoning(args.reasoning);
     let started = Instant::now();
-    let result = notes::generate(&transcript.segments, lang, &llm);
+    let result = notes::generate_with_options(
+        &transcript.segments,
+        NotesOptions {
+            lang,
+            template: args.template,
+            context: &notes::AnnotationContext::default(),
+            redaction_terms: terms.as_deref().or(args.redact.then_some(&[])),
+        },
+        &llm,
+        &CancelToken::default(),
+    );
     let (prompt, completion) = llm.tokens();
     eprintln!(
         "API usage: {prompt} prompt + {completion} completion tokens ({}) in {:.1} s",
         llm.name(),
         started.elapsed().as_secs_f64()
     );
-    let notes = result?;
+    let (notes, redacted_items) = result?;
+    if redacted_items > 0 {
+        let item = if redacted_items == 1 { "item" } else { "items" };
+        eprintln!("Shielded {redacted_items} sensitive {item} before sending notes requests.");
+    }
+    let out = &args.out;
     std::fs::create_dir_all(out)?;
     let stem = path
         .file_stem()
@@ -485,6 +512,30 @@ mod tests {
     }
 
     #[test]
+    fn notes_command_defaults_to_general_and_accepts_template_aliases() {
+        let args = ["annotator", "notes", "meeting.json"];
+        for (flag, expected) in [
+            (vec![], NoteTemplate::General),
+            (
+                vec!["--template", "client-discovery"],
+                NoteTemplate::ClientDiscovery,
+            ),
+            (vec!["--template", "1on1"], NoteTemplate::OneOnOne),
+            (
+                vec!["--template", "executive_brief"],
+                NoteTemplate::ExecutiveBrief,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args.into_iter().chain(flag)).unwrap();
+            let Command::Notes(NotesArgs { template, .. }) = cli.command else {
+                unreachable!()
+            };
+            assert_eq!(template, expected);
+        }
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--template", "retro"])).is_err());
+    }
+
+    #[test]
     fn base_url_selects_the_api_engine_for_transcribe_and_live() {
         let custom = "http://localhost:8000/v1";
         for name in ["transcribe", "live"] {
@@ -498,7 +549,7 @@ mod tests {
         }
         let cli = Cli::try_parse_from(["annotator", "notes", "meeting.json", "--base-url", custom])
             .unwrap();
-        let Command::Notes { base_url, .. } = cli.command else {
+        let Command::Notes(NotesArgs { base_url, .. }) = cli.command else {
             unreachable!()
         };
         assert_eq!(

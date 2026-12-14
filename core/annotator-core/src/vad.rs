@@ -24,6 +24,7 @@ pub trait VoiceDetector: Send + Sync {
 /// Utterance endpointing for live audio.
 pub trait StreamingVad: Send {
     fn push(&mut self, pcm: &[f32]) -> Vec<Utterance>;
+    /// Finish the pending utterance and reset the sample timeline for the next push.
     fn flush(&mut self) -> Vec<Utterance>;
 }
 
@@ -96,7 +97,9 @@ impl StreamingVad for SileroStream {
             self.vad.accept_waveform(&rest);
         }
         self.vad.flush();
-        self.drain()
+        let result = self.drain();
+        self.vad.reset();
+        result
     }
 }
 

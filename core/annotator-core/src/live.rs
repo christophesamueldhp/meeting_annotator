@@ -51,6 +51,11 @@ impl<'a> LiveSession<'a> {
 
     /// Flush the last utterance.
     pub fn finish(mut self) -> Vec<Result<LiveEvent>> {
+        self.flush()
+    }
+
+    /// Finish the pending utterance and reset the detector's sample timeline.
+    pub fn flush(&mut self) -> Vec<Result<LiveEvent>> {
         if self.cancel.is_cancelled() {
             return Vec::new();
         }
@@ -110,11 +115,12 @@ mod tests {
             out
         }
         fn flush(&mut self) -> Vec<Utterance> {
+            let start = std::mem::take(&mut self.t);
             if self.buf.is_empty() {
                 return Vec::new();
             }
             let rest = std::mem::take(&mut self.buf);
-            vec![(self.t, rest)]
+            vec![(start, rest)]
         }
     }
 

@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::LlmEngine;
@@ -7,13 +8,24 @@ use crate::openrouter::{ApiBaseUrl, Client};
 use crate::pipeline::CancelToken;
 use crate::{Error, Result};
 
-/// Open-weight chat models allowed for notes (checked 2026-10-03): the two with the highest
+/// Open-weight chat models allowed for remote notes (checked 2026-10-03): the two with the highest
 /// Artificial Analysis Intelligence Index of the four compared by `eval/meeting_eval/notes.py`.
 /// Changing this list is a code change.
 pub const NOTES_MODELS: &[&str] = &["deepseek/deepseek-v3.2", "google/gemma-4-31b-it"];
 pub const NOTES_MODEL: &str = "deepseek/deepseek-v3.2";
 pub const NOTES_REASONING: bool = true;
 const TIMEOUT: Duration = Duration::from_secs(300);
+const LIST_MODELS_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Deserialize)]
+struct ModelList {
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModelEntry {
+    id: String,
+}
 
 pub struct OpenRouterLlm {
     client: Client,
@@ -27,7 +39,11 @@ impl OpenRouterLlm {
     }
 
     pub fn for_endpoint(model: &str, base_url: &ApiBaseUrl, api_key: &str) -> Result<Self> {
-        if !NOTES_MODELS.contains(&model) {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err(Error::OpenRouter("Choose a notes model.".into()));
+        }
+        if !base_url.is_loopback() && !NOTES_MODELS.contains(&model) {
             return Err(Error::OpenRouter(format!(
                 "model '{model}' is not on the open-weight notes allowlist: {}",
                 NOTES_MODELS.join(", ")
@@ -38,6 +54,22 @@ impl OpenRouterLlm {
             model: model.into(),
             reasoning: false,
         })
+    }
+
+    pub fn list_models(base_url: &ApiBaseUrl, api_key: &str) -> Result<Vec<String>> {
+        let client = Client::new(base_url, api_key, LIST_MODELS_TIMEOUT)?;
+        let list: ModelList = client.get_json("models")?;
+        let mut models: Vec<_> = list
+            .data
+            .into_iter()
+            .filter_map(|entry| {
+                let id = entry.id.trim();
+                (!id.is_empty()).then(|| id.to_owned())
+            })
+            .collect();
+        models.sort_unstable();
+        models.dedup();
+        Ok(models)
     }
 
     #[cfg(test)]
@@ -158,6 +190,7 @@ mod tests {
             when.method(POST)
                 .path("/v1/chat/completions")
                 .header_missing("authorization")
+                .json_body_includes(r#"{"model":"gemma3:27b"}"#)
                 .body_excludes("reasoning");
             then.status(200)
                 .json_body(json!({"choices": [{"message": {"content": "anonymous"}}]}));
@@ -165,21 +198,85 @@ mod tests {
         let with_key = server.mock(|when, then| {
             when.method(POST)
                 .path("/v1/chat/completions")
-                .header("authorization", "Bearer custom-key");
+                .header("authorization", "Bearer custom-key")
+                .json_body_includes(r#"{"model":"gemma3:27b"}"#)
+                .body_excludes("reasoning");
             then.status(200)
                 .json_body(json!({"choices": [{"message": {"content": "authenticated"}}]}));
         });
         let base = ApiBaseUrl::parse(&format!("{}/v1", server.base_url())).unwrap();
         for (key, expected) in [("", "anonymous"), (" custom-key ", "authenticated")] {
-            let llm = OpenRouterLlm::for_endpoint(NOTES_MODEL, &base, key)
+            let llm = OpenRouterLlm::for_endpoint("gemma3:27b", &base, key)
                 .unwrap()
                 .with_reasoning(true);
             assert_eq!(llm.complete("SYS", "USER").unwrap(), expected);
         }
-        assert!(OpenRouterLlm::for_endpoint("unlisted-model", &base, "").is_err());
         assert!(OpenRouterLlm::for_endpoint(NOTES_MODEL, &ApiBaseUrl::default(), "").is_err());
         anon.assert();
         with_key.assert();
+    }
+
+    #[test]
+    fn only_loopback_accepts_arbitrary_nonempty_model_tags() {
+        let local = ApiBaseUrl::parse("http://[::1]:1234/v1").unwrap();
+        let remote = ApiBaseUrl::parse("http://models.internal:8000/v1").unwrap();
+        let llm = OpenRouterLlm::for_endpoint(" gemma3:27b ", &local, "").unwrap();
+        assert_eq!(llm.name(), "self-hosted:gemma3:27b");
+        assert!(OpenRouterLlm::for_endpoint(" ", &local, "").is_err());
+        assert!(OpenRouterLlm::for_endpoint("gemma3:27b", &remote, "").is_err());
+        assert!(OpenRouterLlm::for_endpoint(NOTES_MODEL, &remote, "").is_ok());
+    }
+
+    #[test]
+    fn lists_sorted_unique_models_with_optional_authentication() {
+        let server = MockServer::start();
+        let base = ApiBaseUrl::parse(&format!("{}/v1", server.base_url())).unwrap();
+        let models = server.mock(|when, then| {
+            when.method(GET)
+                .path("/v1/models")
+                .header("authorization", "Bearer test-key");
+            then.status(200).json_body(json!({"data": [
+                {"id": "qwen2.5:14b"}, {"id": "gemma3:27b"}, {"id": "qwen2.5:14b"}, {"id": " "}
+            ]}));
+        });
+        assert_eq!(
+            OpenRouterLlm::list_models(&base, " test-key ").unwrap(),
+            ["gemma3:27b", "qwen2.5:14b"]
+        );
+        models.assert();
+    }
+
+    #[test]
+    fn model_discovery_reports_http_invalid_response_and_connection_errors() {
+        let server = MockServer::start();
+        let url = |path| ApiBaseUrl::parse(&format!("{}{path}", server.base_url())).unwrap();
+        let invalid = server.mock(|when, then| {
+            when.method(GET)
+                .path("/v1/models")
+                .header_missing("authorization");
+            then.status(200)
+                .json_body(json!({"data": [{"name": "invalid"}]}));
+        });
+        assert!(
+            OpenRouterLlm::list_models(&url("/v1"), "")
+                .unwrap_err()
+                .to_string()
+                .contains("invalid model list")
+        );
+        invalid.assert();
+        assert!(
+            OpenRouterLlm::list_models(&url("/missing"), "")
+                .unwrap_err()
+                .to_string()
+                .contains("HTTP 404")
+        );
+        let unreachable = ApiBaseUrl::parse("http://127.0.0.1:0/v1").unwrap();
+        assert!(
+            OpenRouterLlm::list_models(&unreachable, "")
+                .unwrap_err()
+                .to_string()
+                .contains("Could not reach the notes server")
+        );
     }
 
     #[test]

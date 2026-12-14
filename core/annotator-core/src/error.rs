@@ -19,6 +19,10 @@ pub enum Error {
     Notes(String),
     #[error("the model returned notes in an unexpected format: {0}")]
     NotesFormat(String),
+    #[error("{0}")]
+    Qa(String),
+    #[error("The model returned an unreadable answer. Try again.")]
+    QaFormat,
     #[error("cancelled")]
     Cancelled,
     #[error(transparent)]

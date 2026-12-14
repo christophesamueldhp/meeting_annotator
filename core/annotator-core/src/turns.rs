@@ -64,13 +64,34 @@ pub fn build_clips(turns: &[Turn], speech: &[Speech], total_s: f64, cfg: &ClipCo
     merged
         .into_iter()
         .flat_map(|c| split_long(c, speech, effective_max))
-        .map(|c| Clip {
-            start: (c.start - cfg.pad_s).max(0.0),
-            end: (c.end + cfg.pad_s).min(total_s),
-            ..c
-        })
+        .map(|clip| pad_clip(clip, total_s, cfg.pad_s))
         .filter(|c| speech_within(speech, c.start, c.end) >= cfg.min_speech_s)
         .collect()
+}
+
+pub fn clips_for_span(start: f64, end: f64, total_s: f64, cfg: &ClipConfig) -> Vec<Clip> {
+    let start = start.clamp(0.0, total_s);
+    let end = end.clamp(0.0, total_s);
+    if end <= start {
+        return Vec::new();
+    }
+    let clip = Clip {
+        speaker: 0,
+        start,
+        end,
+    };
+    split_equal(clip, cfg.max_len_s - 2.0 * cfg.pad_s)
+        .into_iter()
+        .map(|clip| pad_clip(clip, total_s, cfg.pad_s))
+        .collect()
+}
+
+fn pad_clip(clip: Clip, total_s: f64, pad_s: f64) -> Clip {
+    Clip {
+        start: (clip.start - pad_s).max(0.0),
+        end: (clip.end + pad_s).min(total_s),
+        ..clip
+    }
 }
 
 /// Seconds of VAD speech inside `[start, end]`.

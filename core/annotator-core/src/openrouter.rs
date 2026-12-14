@@ -65,6 +65,13 @@ impl ApiBaseUrl {
         self.as_str() == DEFAULT_BASE_URL
     }
 
+    pub fn is_loopback(&self) -> bool {
+        matches!(
+            self.0.host_str(),
+            Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+        )
+    }
+
     pub fn as_str(&self) -> &str {
         self.0.as_str().trim_end_matches('/')
     }
@@ -90,6 +97,8 @@ pub(crate) struct Client {
     http: reqwest::blocking::Client,
     base_url: String,
     is_openrouter: bool,
+    #[cfg(test)]
+    is_loopback: bool,
     api_key: String,
     backoff: Duration,
     retry_timeouts: bool,
@@ -106,15 +115,18 @@ type Reply = (
 impl Client {
     pub(crate) fn new(base_url: &ApiBaseUrl, api_key: &str, timeout: Duration) -> Result<Self> {
         let is_openrouter = base_url.is_openrouter();
+        let is_loopback = base_url.is_loopback();
         if is_openrouter && api_key.trim().is_empty() {
             return Err(Error::OpenRouter(
                 "OPENROUTER_API_KEY is not set (see .env.example)".into(),
             ));
         }
         Ok(Self {
-            http: http_client(timeout, is_openrouter)?,
+            http: http_client(timeout, is_openrouter, is_loopback)?,
             base_url: base_url.as_str().into(),
             is_openrouter,
+            #[cfg(test)]
+            is_loopback,
             api_key: api_key.trim().into(),
             backoff: Duration::from_secs(2),
             retry_timeouts: true,
@@ -125,7 +137,7 @@ impl Client {
 
     #[cfg(test)]
     pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.http = http_client(timeout, self.is_openrouter).unwrap();
+        self.http = http_client(timeout, self.is_openrouter, self.is_loopback).unwrap();
         self
     }
 
@@ -165,6 +177,35 @@ impl Client {
         format!("{provider}:{model}")
     }
 
+    fn authenticate(&self, request: RequestBuilder) -> RequestBuilder {
+        if self.api_key.is_empty() {
+            request
+        } else {
+            request.bearer_auth(&self.api_key)
+        }
+    }
+
+    pub(crate) fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let response = self
+            .authenticate(self.http.get(format!("{}/{path}", self.base_url)))
+            .send()
+            .map_err(|e| {
+                Error::OpenRouter(format!(
+                    "Could not reach the notes server: {}",
+                    e.without_url()
+                ))
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(Error::OpenRouter(format!(
+                "Could not list notes models: HTTP {status}"
+            )));
+        }
+        response.json().map_err(|_| {
+            Error::OpenRouter("The notes server returned an invalid model list.".into())
+        })
+    }
+
     pub(crate) fn call(
         &self,
         path: &str,
@@ -189,11 +230,7 @@ impl Client {
                 cancel.sleep(wait.take().unwrap_or(self.backoff * 2u32.pow(attempt - 1)))?;
             }
             let request = self.http.post(format!("{}/{path}", self.base_url));
-            let request = if self.api_key.is_empty() {
-                request
-            } else {
-                request.bearer_auth(&self.api_key)
-            };
+            let request = self.authenticate(request);
             let request = if self.is_openrouter {
                 request.header("X-Title", "meeting-annotator")
             } else {
@@ -304,8 +341,17 @@ impl Client {
     }
 }
 
-fn http_client(timeout: Duration, is_openrouter: bool) -> Result<reqwest::blocking::Client> {
+fn http_client(
+    timeout: Duration,
+    is_openrouter: bool,
+    is_loopback: bool,
+) -> Result<reqwest::blocking::Client> {
     let builder = reqwest::blocking::Client::builder().timeout(timeout);
+    let builder = if is_loopback {
+        builder.no_proxy()
+    } else {
+        builder
+    };
     let builder = if is_openrouter {
         builder
     } else {
@@ -381,6 +427,25 @@ enum Attempt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifies_only_loopback_hosts() {
+        for url in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:1234/v1",
+            "http://[::1]:8000/v1",
+        ] {
+            assert!(ApiBaseUrl::parse(url).unwrap().is_loopback(), "{url}");
+        }
+        for url in [
+            "https://openrouter.ai/api/v1",
+            "http://models.internal:8000/v1",
+            "http://localhost.example/v1",
+            "http://[2001:db8::1]/v1",
+        ] {
+            assert!(!ApiBaseUrl::parse(url).unwrap().is_loopback(), "{url}");
+        }
+    }
 
     #[test]
     fn validates_api_base_urls_and_displays_only_the_host_and_port() {
