@@ -6,7 +6,7 @@ Two rules depend on the layout. Deleting a meeting removes its folder and everyt
 
 The library caches the 48-bucket speaker strip in `meta.json` whenever it saves a transcript. It clears a changed strip before replacing the transcript so an interrupted save leaves a missing cache. The app fills missing strips for ready meetings by reading their transcripts.
 
-Before recording, the app asks the owner to confirm participant consent and shows where processing takes place. With OpenRouter or a self-hosted server configured, the app sends audio clips for transcription and sends the transcript if the owner generates notes. In local mode, transcription runs on the computer. Confirmed recordings store the time in `meta.json` as `consent_confirmed_at` in Unix seconds.
+Before recording, the app asks the owner to confirm participant consent and shows where processing takes place. With OpenRouter or a self-hosted server configured, the app sends audio clips for transcription. If the owner generates notes, the app sends the transcript, scratchpad, live markers and bookmarks to the provider. In local mode, transcription runs on the computer. Confirmed recordings store the time in `meta.json` as `consent_confirmed_at` in Unix seconds.
 
 Markdown, JSON, and Word exports are written and synced in the destination folder before replacing the selected file. Settings opens the app's log folder. The app rotates its diagnostic log at 2 MiB and keeps up to three previous logs.
 
