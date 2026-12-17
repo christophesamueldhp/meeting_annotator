@@ -1,20 +1,25 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, errorText, events, type DownloadProgress, type MissingModel } from "../api";
 import { formatMegabytes } from "../format";
 import { S } from "../strings";
 import { useEvent } from "../useEvent";
 import { BrandMark } from "./BrandMark";
 
-export function SetupScreen({ missing, onDone, onSettings, embedded = false }: {
+export function SetupScreen({ missing, onDone, onSettings, onBusyChange, embedded = false }: {
   missing: MissingModel[];
   onDone: () => void;
   onSettings?: () => void;
+  onBusyChange?: (busy: boolean) => void;
   embedded?: boolean;
 }) {
   const [progress, setProgress] = useState<Record<string, DownloadProgress>>({});
   const [busy, setBusy] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    onBusyChange?.(busy);
+    return () => onBusyChange?.(false);
+  }, [busy, onBusyChange]);
   useEvent(events.setupProgress, (p) => setProgress((all) => ({ ...all, [p.key]: p })));
   useEvent(events.setupDone, () => {
     setBusy(false);

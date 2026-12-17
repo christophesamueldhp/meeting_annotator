@@ -107,15 +107,15 @@ impl SherpaDiarizer {
         Self {
             segmentation: segmentation.to_path_buf(),
             embedding: embedding.to_path_buf(),
-            threads: threads as i32,
+            threads: threads.clamp(1, i32::MAX as usize) as i32,
             threshold,
             min_cluster_s,
             cached: Mutex::new(None),
         }
     }
 
-    fn build(&self, num_clusters: i32) -> Result<OfflineSpeakerDiarization> {
-        let cfg = OfflineSpeakerDiarizationConfig {
+    fn config(&self, num_clusters: i32) -> OfflineSpeakerDiarizationConfig {
+        OfflineSpeakerDiarizationConfig {
             segmentation: OfflineSpeakerSegmentationModelConfig {
                 pyannote: OfflineSpeakerSegmentationPyannoteModelConfig {
                     model: Some(self.segmentation.to_string_lossy().into_owned()),
@@ -136,8 +136,11 @@ impl SherpaDiarizer {
             },
             min_duration_on: 0.3,
             min_duration_off: 0.5,
-        };
-        OfflineSpeakerDiarization::create(&cfg).ok_or_else(|| {
+        }
+    }
+
+    fn build(&self, num_clusters: i32) -> Result<OfflineSpeakerDiarization> {
+        OfflineSpeakerDiarization::create(&self.config(num_clusters)).ok_or_else(|| {
             Error::Diarization(format!(
                 "cannot create diarizer (models: {}, {})",
                 self.segmentation.display(),
@@ -150,16 +153,22 @@ impl SherpaDiarizer {
 impl Diarizer for SherpaDiarizer {
     fn diarize(&self, pcm: &[f32], num_speakers: Option<usize>) -> Result<Vec<Turn>> {
         let num_speakers = num_speakers.filter(|&n| n > 0);
-        let clusters = num_speakers.map(|n| n as i32).unwrap_or(-1);
+        let clusters = num_speakers
+            .map(|n| n.min(i32::MAX as usize) as i32)
+            .unwrap_or(-1);
         let result = {
             let mut cached = self
                 .cached
                 .lock()
                 .map_err(|_| Error::Diarization("diarizer lock poisoned".into()))?;
-            if cached.as_ref().is_none_or(|(count, _)| *count != clusters) {
-                *cached = Some((clusters, self.build(clusters)?));
+            let (count, diarizer) = match cached.as_mut() {
+                Some(pair) => pair,
+                None => cached.insert((clusters, self.build(clusters)?)),
+            };
+            if *count != clusters {
+                diarizer.set_config(&self.config(clusters));
+                *count = clusters;
             }
-            let (_, diarizer) = cached.as_ref().expect("diarizer cached above");
             diarizer
                 .process(pcm)
                 .ok_or_else(|| Error::Diarization("processing failed".into()))?
@@ -216,5 +225,19 @@ mod tests {
     fn merge_is_a_no_op_without_large_speakers() {
         let turns = vec![t(0, 0.0, 1.0), t(1, 2.0, 3.0)];
         assert_eq!(merge_small_speakers(&turns, 5.0), turns);
+    }
+
+    #[test]
+    fn sherpa_diarizer_clamps_threads_to_positive_i32() {
+        let zero = SherpaDiarizer::new(Path::new("seg.onnx"), Path::new("emb.onnx"), 0, 0.9, 5.0);
+        assert_eq!(zero.threads, 1);
+        let huge = SherpaDiarizer::new(
+            Path::new("seg.onnx"),
+            Path::new("emb.onnx"),
+            usize::MAX,
+            0.9,
+            5.0,
+        );
+        assert_eq!(huge.threads, i32::MAX);
     }
 }

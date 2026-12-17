@@ -1,7 +1,7 @@
 use crate::Result;
 use crate::asr::{AsrEngine, AsrOptions};
 use crate::audio;
-use crate::filters::is_hallucination;
+use crate::filters::clean_transcription;
 use crate::pipeline::CancelToken;
 use crate::vad::{StreamingVad, Utterance};
 
@@ -28,7 +28,10 @@ impl<'a> LiveSession<'a> {
         Self {
             asr,
             vad,
-            opts,
+            opts: AsrOptions {
+                greedy: true,
+                ..opts
+            },
             cancel: CancelToken::default(),
         }
     }
@@ -75,8 +78,7 @@ impl<'a> LiveSession<'a> {
             }
             match result {
                 Ok(text) => {
-                    let text = text.trim().to_owned();
-                    if !is_hallucination(&text) {
+                    if let Some(text) = clean_transcription(&text) {
                         events.push(Ok(LiveEvent {
                             start,
                             end: start + audio::seconds(samples.len()),

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { currentIndex, lanes, markerRows, meetingLength, assigneeIndex, speakerColor, speakerInk, stripRuns, ticks } from "./timeline.ts";
+import { currentIndex, lanes, markerRows, meetingLength, assigneeIndex, segmentAtTime, speakerColor, speakerInk, stripRuns, ticks } from "./timeline.ts";
 
 const segs = [
   { speaker: "a", start: 0, end: 10 },
@@ -82,4 +82,25 @@ test("strip run widths come from whole bucket counts", () => {
 test("each speaker colour has its own text colour", () => {
   assert.equal(speakerInk(1), "var(--on-spk-1)");
   assert.equal(speakerInk(9), "var(--on-spk-1)");
+});
+
+test("playback lookup matches the last start across equal starts, gaps, and bounds", () => {
+  const segments = [{ start: 2 }, { start: 2 }, { start: 7 }, { start: 12 }];
+  for (const time of [-Infinity, 0, 2, 5, 7, 12, Infinity, NaN]) {
+    assert.equal(currentIndex(segments, time), segments.findLastIndex(({ start }) => start <= time));
+  }
+  assert.equal(currentIndex([], 10), -1);
+});
+
+test("the scrub preview picks the first containing segment including overlaps and shared boundaries", () => {
+  const segments = [
+    { start: 2, end: 9 },
+    { start: 3, end: 4 },
+    { start: 9, end: 13 },
+    { start: 15, end: 18 },
+  ];
+  const lookup = segmentAtTime(segments);
+  for (let time = 0; time <= 20; time += 0.5) {
+    assert.equal(lookup(time), segments.find(({ start, end }) => start <= time && end >= time));
+  }
 });

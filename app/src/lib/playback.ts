@@ -15,27 +15,46 @@ export function transcriptShortcut(event: PlaybackKeys, blocked: boolean): "sear
 
 export const SEEK_STEP_S = 5;
 
+export function isApplePlatform(
+  nav: { platform?: string; userAgent?: string } | undefined = typeof navigator === "undefined" ? undefined : navigator,
+): boolean {
+  const platform = nav?.platform ?? "";
+  const userAgent = nav?.userAgent ?? "";
+  return /Mac|iPhone|iPad|iPod/i.test(platform) || /Mac OS X|Macintosh|iPhone|iPad|iPod/i.test(userAgent);
+}
+
+export function shortcutLabel(key: string, nav?: { platform?: string; userAgent?: string }): string {
+  return isApplePlatform(nav) ? `⌘${key}` : `Ctrl+${key}`;
+}
+
 export function isEditingTarget(target: EventTarget | null): boolean {
-  return target instanceof HTMLElement &&
+  return typeof HTMLElement !== "undefined" && target instanceof HTMLElement &&
     (target.isContentEditable || target.closest("input, textarea, select") !== null);
 }
 
 export function shortcutTargetBlocked(target: EventTarget | null): boolean {
-  return isEditingTarget(target) || target instanceof Element && target.closest("button, summary, a, [role=slider]") !== null;
+  return isEditingTarget(target) || (typeof Element !== "undefined" && target instanceof Element &&
+    target.closest("button, summary, a, [role=slider], #library, .ask-dock, details[open]") !== null);
 }
 
-export function annotatorShortcut(event: PlaybackKeys, blocked: boolean): "skip-back" | "skip-forward" | "bookmark" | "toggle-follow" | undefined {
+export function annotatorShortcut(
+  event: PlaybackKeys,
+  blocked: boolean,
+  transcriptVisible = true,
+): "skip-back" | "skip-forward" | "bookmark" | "toggle-follow" | undefined {
   if (blocked || event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey || event.metaKey || event.ctrlKey) return;
   switch (event.key.toLowerCase()) {
     case "arrowleft":
-    case "j":
       return "skip-back";
+    case "j":
+      return transcriptVisible ? "skip-back" : undefined;
     case "arrowright":
-    case "k":
       return "skip-forward";
+    case "k":
+      return transcriptVisible ? "skip-forward" : undefined;
     case "b":
-      return event.repeat ? undefined : "bookmark";
+      return !transcriptVisible || event.repeat ? undefined : "bookmark";
     case "f":
-      return event.repeat ? undefined : "toggle-follow";
+      return !transcriptVisible || event.repeat ? undefined : "toggle-follow";
   }
 }

@@ -1,6 +1,6 @@
 # Meeting Annotator
 
-Meeting Annotator records or imports meeting audio, transcribes it by speaker, and generates editable notes from the transcript. The desktop app stores meetings on the computer. Voice detection and speaker separation run locally. Transcription can use local Whisper, OpenRouter, or a self-hosted server.
+Meeting Annotator records or imports meeting audio, transcribes it by speaker, and generates editable notes from the transcript. The desktop app stores meetings on the computer. Voice detection and speaker separation run locally. Transcription can use local Whisper, OpenAI, OpenRouter, or a self-hosted server.
 
 ## Repository layout
 
@@ -25,16 +25,19 @@ git config core.hooksPath .githooks
 
 ## Configuration
 
-Copy [`.env.example`](.env.example) to `.env` in the repository root for development. An installed desktop app can load `.env` from its user data directory under `meeting-annotator/` if the file is absent from its working directory and parents.
+Copy [`.env.example`](.env.example) to `.env` in the repository root for development. An installed desktop app can load `.env` from its user data directory under `meeting-annotator/` if the file is absent from its working directory and parents. Provider and model selection are configured by the developer via `.env`, not exposed in user Settings.
 
 | Variable | Use |
 | --- | --- |
-| `OPENROUTER_API_KEY` | Enables desktop transcription and notes at the default OpenRouter endpoint. Also used by CLI `notes` and `--engine openrouter` at that endpoint. |
-| `ANNOTATOR_API_BASE_URL` | Selects an OpenAI-compatible server for transcription and notes. The desktop API base URL setting and CLI `--base-url` take precedence. |
+| `OPENAI_API_KEY` | Default cloud provider when set: uses OpenAI Whisper (`whisper-1`) for transcription and GPT Luna (`gpt-6-luna`) for notes and Ask meetings. |
+| `ANNOTATOR_PROVIDER` | Optional developer switch: `openai`, `openrouter`, or `local`. When omitted, uses `ANNOTATOR_API_BASE_URL` if set, then `OPENAI_API_KEY`, then `OPENROUTER_API_KEY`, otherwise local Whisper. |
+| `OPENROUTER_API_KEY` | Enables OpenRouter transcription (`openai/whisper-large-v3`) and notes (`deepseek/deepseek-v3.2`) when selected by the developer. |
+| `ANNOTATOR_ASR_MODEL` / `ANNOTATOR_NOTES_MODEL` | Optional developer model overrides for the active provider. |
+| `ANNOTATOR_API_BASE_URL` | Optional OpenAI-compatible server for self-hosted transcription and notes. |
 | `ANNOTATOR_API_KEY` | Optional bearer token for a self-hosted server. |
 | `ANNOTATOR_MODELS_DIR` | Overrides the local model directory, which defaults to `meeting-annotator/models` under the user data directory. |
 
-Use desktop Settings to choose audio devices, audio retention, transcription language, glossary, and the local live draft. Set the API base URL and save an API key in Settings to change processing for new work without restarting. The desktop app stores OpenRouter and self-hosted keys separately in macOS Keychain, Windows Credential Manager, or a Linux Secret Service provider. A stored key takes precedence over the matching environment variable. CLI credentials come from the environment. Notes require OpenRouter or a self-hosted server.
+Use desktop Settings to choose audio devices, transcription language, UU PDP privacy redaction, and audio retention. Notes and Ask meetings require `OPENAI_API_KEY` or `OPENROUTER_API_KEY` (or a configured server) in `.env`.
 
 ## Desktop app
 
@@ -43,9 +46,9 @@ cd app
 npm run tauri dev
 ```
 
-Download the required speech models when prompted. Online recording uses a Core Audio process tap on macOS 14.2 or later and WASAPI loopback on Windows. On macOS, system audio works with speakers, AirPods, Bluetooth headsets, and USB headsets. On Linux, use microphone recording or import an audio file. Linux builds require the D-Bus development libraries for Secret Service support.
+Download the required speech models when prompted. Online recording uses a Core Audio process tap on macOS 14.2 or later and WASAPI loopback on Windows. On macOS, system audio works with speakers, AirPods, Bluetooth headsets, and USB headsets. On Linux, use microphone recording or import an audio file.
 
-Run `npm run tauri build` from `app/` on the target OS. Tauri is configured for `.app` and DMG on macOS, MSI and NSIS on Windows, and DEB, RPM, and AppImage on Linux. CI runs the Rust workspace checks on macOS.
+Run `npm run tauri build` from `app/` on the target OS. Tauri is configured for `.app` and DMG on macOS, MSI and NSIS on Windows, and DEB, RPM, and AppImage on Linux.
 
 ## CLI
 
@@ -59,7 +62,7 @@ cargo run -p annotator-cli -- live meeting.wav
 cargo run -p annotator-cli -- notes output/meeting.json --out output
 ```
 
-`transcribe` and `live` default to local Whisper unless an API base URL is configured. `notes` uses the configured server or OpenRouter. Run any subcommand with `--help` for its options.
+`transcribe` and `live` default to local Whisper unless `--engine openai`, `--engine openrouter`, `--base-url`, or `ANNOTATOR_API_BASE_URL` selects an API endpoint. `notes` uses `--base-url` or `ANNOTATOR_API_BASE_URL` if set, then `ANNOTATOR_PROVIDER`, then OpenAI (`OPENAI_API_KEY`), then OpenRouter (`OPENROUTER_API_KEY`). Run any subcommand with `--help` for its options.
 
 ## Checks and evaluation
 
@@ -69,6 +72,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 (cd app && npm test && npm run typecheck && npm run build)
 (cd eval && uv run --locked pytest -q)
 ```
+
+`npm run typecheck` checks the frontend and its Node test files. The production build runs the same checks before bundling.
 
 From `eval/`, run `uv run --locked -m meeting_eval.run --help` for the benchmark commands.
 

@@ -1,11 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use annotator_app::commands::{ApiKeySource, ProcessingInfo, detail};
+use annotator_app::commands::{
+    FileFilter, Level, MeetingList, ProcessingInfo, RecordingError, RecordingStarted, detail,
+};
 use annotator_app::inbox::InboxActionItem;
 use annotator_app::jobs::{JobEvent, Jobs};
 use annotator_app::library::{
     AnnotationTag, Library, LiveMarker, MeetingAnnotations, MeetingView, Meta, SegmentBookmark,
-    Source, Status, StoredNotes,
+    Source, Speaker, Status, StoredNotes,
 };
 use annotator_app::live::DraftLine;
 use annotator_app::recorder::{AudioDeviceInfo, AudioDevices, Problem, Track};
@@ -15,6 +17,7 @@ use annotator_app::settings::Settings;
 use annotator_app::setup::{DownloadProgress, MissingModel};
 use annotator_core::notes::{ActionItem, NoteTemplate, Notes, NotesLang, Topic};
 use annotator_core::qa::{QaAnswer, QaCitation};
+use annotator_core::transcript::{AudioInfo, EngineInfo, Segment, Transcript};
 use serde::Serialize;
 use serde_json::{Value, json, to_value};
 
@@ -137,18 +140,8 @@ fn recording_pause_commands_and_payload_match_typescript() {
 }
 
 #[test]
-fn mini_hud_and_notes_settings_match_typescript() {
-    for call in [
-        r#"invoke<boolean>("set_mini_hud", { enabled })"#,
-        r#"invoke<string[]>("list_notes_models", { baseUrl })"#,
-        "notes_api_base_url: string | null;",
-        "notes_model: string | null;",
-    ] {
-        assert!(API.contains(call), "Missing {call}");
-    }
-    let defaults = to_value(Settings::default()).unwrap();
-    assert_eq!(defaults.get("notes_api_base_url"), Some(&Value::Null));
-    assert_eq!(defaults.get("notes_model"), Some(&Value::Null));
+fn mini_hud_command_matches_typescript() {
+    assert!(API.contains(r#"invoke<boolean>("set_mini_hud", { enabled })"#));
 }
 
 #[test]
@@ -258,7 +251,68 @@ fn serialized_payloads_match_typescript_fields() {
     assert_eq!(serialized["online"], json!(true));
     assert_eq!(serialized["can_transcribe"], json!(true));
     assert_eq!(serialized["tags"], json!(["standup"]));
-    assert_interface("Meta", meeting_view);
+    assert_interface("Meta", &meeting_view);
+    assert_interface(
+        "MeetingList",
+        MeetingList {
+            meetings: vec![meeting_view.clone()],
+            annotation_counts: HashMap::from([("1".into(), 2)]),
+        },
+    );
+    assert_interface(
+        "RecordingStarted",
+        RecordingStarted {
+            meta: meeting_view,
+            device: "Built-in Mic".into(),
+            system_device: Some("System Audio".into()),
+            live: true,
+            elapsed_s: 0.5,
+        },
+    );
+    assert_interface(
+        "Level",
+        Level {
+            track: Track::Mic,
+            rms: 0.25,
+        },
+    );
+    assert_interface(
+        "RecordingError",
+        RecordingError {
+            id: "1".into(),
+            problem: Problem::MicBlocked,
+        },
+    );
+    let segment = Segment {
+        speaker: "spk0".into(),
+        start: 0.0,
+        end: 2.5,
+        text: "Hello".into(),
+        failed: true,
+    };
+    assert_interface("Segment", &segment);
+    assert_interface(
+        "Transcript",
+        Transcript {
+            version: 1,
+            audio: AudioInfo {
+                inputs: vec!["audio.wav".into()],
+                duration_s: 2.5,
+            },
+            engine: EngineInfo {
+                asr: "whisper".into(),
+                diarizer: "pyannote".into(),
+            },
+            segments: vec![segment],
+        },
+    );
+    assert_interface(
+        "Speaker",
+        Speaker {
+            label: "spk0".into(),
+            name: "Budi".into(),
+        },
+    );
     assert_interface("Settings", Settings::default());
     assert_interface(
         "JobProgress",
@@ -341,7 +395,7 @@ fn serialized_payloads_match_typescript_fields() {
 
 #[test]
 fn note_options_and_generation_match_typescript() {
-    assert!(API.contains(r#"invoke<StoredNotes>("generate_notes", { id, lang, template, focus })"#));
+    assert!(API.contains(r#"invoke<StoredNotes>("generate_notes", { id, lang, template, focus, request: { generation, consent } })"#));
     assert!(API.contains("template: NoteTemplate;"));
     assert!(API.contains("focus: string | null;"));
     let variants = API
@@ -473,7 +527,13 @@ fn inbox_commands_and_payload_match_typescript() {
 
 #[test]
 fn ask_commands_and_payload_match_typescript() {
-    assert!(API.contains(r#"invoke<QaAnswer>("ask_meetings", { question, meetingId })"#));
+    assert!(API.contains(
+        r#"askMeetings: (question: string, meetingId: string | null, onDraft?: (text: string) => void)"#
+    ));
+    assert!(API.contains("new Channel<string>"));
+    assert!(API.contains(
+        r#"invoke<QaAnswer>("ask_meetings", { question, meetingId, onDraft: channel })"#
+    ));
     assert!(API.contains(r#"invoke<void>("cancel_ask")"#));
     let citation = QaCitation {
         meeting_id: "42".into(),
@@ -606,43 +666,27 @@ fn serialized_variants_match_typescript_discriminants_and_fields() {
         "ProcessingInfo",
         "provider",
         [
-            ProcessingInfo::Local {
-                api_key_stored: false,
-                api_key_source: ApiKeySource::None,
-            },
-            ProcessingInfo::OpenRouter {
-                api_key_stored: true,
-                api_key_source: ApiKeySource::Keychain,
-            },
+            ProcessingInfo::Local,
+            ProcessingInfo::OpenAI,
+            ProcessingInfo::OpenRouter,
             ProcessingInfo::SelfHosted {
                 host: "models.internal".into(),
-                api_key_stored: false,
-                api_key_source: ApiKeySource::Env,
             },
         ],
     );
 }
 
 #[test]
-fn api_key_mutations_expose_only_the_write_argument() {
-    assert!(API.contains("invoke<void>(\"set_api_key\", { key })"));
-    assert!(API.contains("invoke<void>(\"clear_api_key\")"));
-    let sources = API
-        .split_once("export type ApiKeySource =")
-        .unwrap()
-        .1
-        .split_once(';')
-        .unwrap()
-        .0
-        .split('|')
-        .map(quoted_literal)
-        .collect::<BTreeSet<_>>();
-    for source in [
-        ApiKeySource::Keychain,
-        ApiKeySource::Env,
-        ApiKeySource::None,
-    ] {
-        assert!(sources.contains(to_value(source).unwrap().as_str().unwrap()));
-    }
-    assert_eq!(sources.len(), 3);
+fn native_file_picker_commands_and_filters_match_typescript() {
+    assert!(API.contains(r#"invoke<string | null>("pick_open_file""#));
+    assert!(API.contains(r#"invoke<string | null>("pick_save_file""#));
+    assert!(API.contains("defaultPath:"));
+    let filter = FileFilter {
+        name: "Audio".into(),
+        extensions: vec!["wav".into(), "mp3".into()],
+    };
+    assert_interface("DialogFilter", &filter);
+    let round_trip: FileFilter = serde_json::from_value(to_value(&filter).unwrap()).unwrap();
+    assert_eq!(round_trip.name, "Audio");
+    assert_eq!(round_trip.extensions, ["wav", "mp3"]);
 }

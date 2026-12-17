@@ -11,7 +11,7 @@ interface Props {
   meta: Meta;
   transcriptError?: string;
   onTranscribe: (numSpeakers: number | null) => void;
-  onDelete: () => void;
+  onDelete: () => Promise<void>;
   children?: ReactNode;
 }
 
@@ -46,7 +46,10 @@ export function StatusPane({ meta, transcriptError, onTranscribe, onDelete, chil
           body={S.confirmDeleteBody}
           confirmLabel={S.delete}
           danger
-          onConfirm={onDelete}
+          onConfirm={async () => {
+            try { await onDelete(); }
+            finally { setConfirmDelete(false); }
+          }}
           onCancel={() => setConfirmDelete(false)}
         />
       )}

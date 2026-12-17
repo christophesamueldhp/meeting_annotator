@@ -4,16 +4,38 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::LlmEngine;
-use crate::openrouter::{ApiBaseUrl, Client};
+use crate::openrouter::{ApiBaseUrl, Client, StreamOutcome};
 use crate::pipeline::CancelToken;
 use crate::{Error, Result};
 
-/// Open-weight chat models allowed for remote notes (checked 2026-10-03): the two with the highest
-/// Artificial Analysis Intelligence Index of the four compared by `eval/meeting_eval/notes.py`.
-/// Changing this list is a code change.
-pub const NOTES_MODELS: &[&str] = &["deepseek/deepseek-v3.2", "google/gemma-4-31b-it"];
+/// Remote chat models allowed for notes and Ask meetings.
+pub const NOTES_MODELS: &[&str] = &[
+    "gpt-6-luna",
+    "gpt-5.6-luna",
+    "deepseek/deepseek-v3.2",
+    "google/gemma-4-31b-it",
+];
+pub const OPENAI_NOTES_MODEL: &str = "gpt-6-luna";
 pub const NOTES_MODEL: &str = "deepseek/deepseek-v3.2";
 pub const NOTES_REASONING: bool = true;
+
+pub fn default_notes_model(base_url: &ApiBaseUrl) -> &'static str {
+    if base_url.is_openai() {
+        OPENAI_NOTES_MODEL
+    } else {
+        NOTES_MODEL
+    }
+}
+
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.starts_with("gpt-6")
+        || lower.starts_with("gpt-5")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.contains("luna")
+}
 const TIMEOUT: Duration = Duration::from_secs(300);
 const LIST_MODELS_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -45,7 +67,7 @@ impl OpenRouterLlm {
         }
         if !base_url.is_loopback() && !NOTES_MODELS.contains(&model) {
             return Err(Error::OpenRouter(format!(
-                "model '{model}' is not on the open-weight notes allowlist: {}",
+                "model '{model}' is not on the supported model allowlist: {}",
                 NOTES_MODELS.join(", ")
             )));
         }
@@ -99,6 +121,19 @@ impl OpenRouterLlm {
     pub fn tokens(&self) -> (u64, u64) {
         self.client.tokens()
     }
+
+    fn request_body(&self, system: &str, user: &str) -> Value {
+        if self.client.is_openai() {
+            openai_chat_body(&self.model, system, user, self.reasoning)
+        } else {
+            chat_body(
+                &self.model,
+                system,
+                user,
+                self.reasoning && self.client.is_openrouter(),
+            )
+        }
+    }
 }
 
 pub fn chat_body(model: &str, system: &str, user: &str, reasoning: bool) -> Value {
@@ -116,23 +151,64 @@ pub fn chat_body(model: &str, system: &str, user: &str, reasoning: bool) -> Valu
     body
 }
 
+pub fn openai_chat_body(model: &str, system: &str, user: &str, reasoning: bool) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user}
+        ]
+    });
+    if is_openai_reasoning_model(model) {
+        if reasoning {
+            body["reasoning_effort"] = json!("low");
+        } else {
+            body["reasoning_effort"] = json!("none");
+            body["temperature"] = json!(0.2);
+        }
+    } else {
+        body["temperature"] = json!(0.2);
+    }
+    body
+}
+
 impl LlmEngine for OpenRouterLlm {
     fn complete(&self, system: &str, user: &str) -> Result<String> {
         self.complete_cancel(system, user, &CancelToken::default())
     }
 
     fn complete_cancel(&self, system: &str, user: &str, cancel: &CancelToken) -> Result<String> {
+        let body = self.request_body(system, user);
         self.client.call(
             "chat/completions",
             "/choices/0/message/content",
-            &chat_body(
-                &self.model,
-                system,
-                user,
-                self.reasoning && self.client.is_openrouter(),
-            ),
+            &body,
             cancel,
         )
+    }
+
+    fn complete_stream(
+        &self,
+        system: &str,
+        user: &str,
+        cancel: &CancelToken,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<String> {
+        let mut body = self.request_body(system, user);
+        body["stream"] = json!(true);
+        if self.client.is_openai() {
+            body["stream_options"] = json!({"include_usage": true});
+        }
+        match self.client.call_stream(
+            "chat/completions",
+            "/choices/0/message/content",
+            &body,
+            cancel,
+            on_chunk,
+        )? {
+            StreamOutcome::Done(text) => Ok(text),
+            StreamOutcome::Unsupported => self.complete_cancel(system, user, cancel),
+        }
     }
 
     fn name(&self) -> String {
@@ -219,7 +295,7 @@ mod tests {
     #[test]
     fn only_loopback_accepts_arbitrary_nonempty_model_tags() {
         let local = ApiBaseUrl::parse("http://[::1]:1234/v1").unwrap();
-        let remote = ApiBaseUrl::parse("http://models.internal:8000/v1").unwrap();
+        let remote = ApiBaseUrl::parse("https://models.internal:8000/v1").unwrap();
         let llm = OpenRouterLlm::for_endpoint(" gemma3:27b ", &local, "").unwrap();
         assert_eq!(llm.name(), "self-hosted:gemma3:27b");
         assert!(OpenRouterLlm::for_endpoint(" ", &local, "").is_err());
@@ -329,5 +405,102 @@ mod tests {
             chat_body(NOTES_MODEL, "S", "U", true)["reasoning"],
             json!({"enabled": true})
         );
+    }
+
+    #[test]
+    fn openai_luna_uses_reasoning_effort_without_temperature() {
+        let with_reasoning = openai_chat_body(OPENAI_NOTES_MODEL, "S", "U", true);
+        assert_eq!(with_reasoning["model"], "gpt-6-luna");
+        assert_eq!(with_reasoning["reasoning_effort"], "low");
+        assert!(with_reasoning.get("temperature").is_none());
+        assert!(with_reasoning.get("reasoning").is_none());
+
+        let without_reasoning = openai_chat_body(OPENAI_NOTES_MODEL, "S", "U", false);
+        assert_eq!(without_reasoning["reasoning_effort"], "none");
+        assert_eq!(without_reasoning["temperature"], 0.2);
+
+        let server = MockServer::start();
+        let m = server.mock(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .header("authorization", "Bearer sk-test")
+                .json_body_includes(r#"{"model":"gpt-6-luna","reasoning_effort":"low"}"#)
+                .body_excludes("temperature");
+            then.status(200).json_body(json!({
+                "choices": [{"message": {"role": "assistant", "content": "{\"summary\": \"ok\"}"}}]
+            }));
+        });
+        let llm = OpenRouterLlm::for_endpoint(OPENAI_NOTES_MODEL, &ApiBaseUrl::openai(), "sk-test")
+            .unwrap()
+            .with_reasoning(true)
+            .with_base_url(&server.base_url())
+            .with_backoff(Duration::ZERO);
+        assert_eq!(llm.complete("S", "U").unwrap(), "{\"summary\": \"ok\"}");
+        assert_eq!(llm.name(), "openai:gpt-6-luna");
+        m.assert();
+    }
+
+    #[test]
+    fn complete_stream_falls_back_to_non_streaming_when_endpoint_rejects_stream() {
+        let server = MockServer::start();
+        let rejected = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/chat/completions")
+                .body_includes("\"stream\":true");
+            then.status(400)
+                .json_body(json!({"error": {"message": "streaming not supported"}}));
+        });
+        let fallback = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/chat/completions")
+                .body_excludes("\"stream\":true");
+            then.status(200)
+                .json_body(json!({"choices": [{"message": {"content": "{\"answer\":\"ok\",\"source_ids\":[]}"}}]}));
+        });
+        let base = ApiBaseUrl::parse(&format!("{}/v1", server.base_url())).unwrap();
+        let llm = OpenRouterLlm::for_endpoint("local-model", &base, "")
+            .unwrap()
+            .with_backoff(Duration::ZERO);
+        let mut chunks = Vec::new();
+        let text = llm
+            .complete_stream("SYS", "USER", &CancelToken::default(), &mut |chunk| {
+                chunks.push(chunk.to_owned())
+            })
+            .unwrap();
+        assert_eq!(text, r#"{"answer":"ok","source_ids":[]}"#);
+        assert!(chunks.is_empty());
+        rejected.assert_calls(1);
+        fallback.assert_calls(1);
+    }
+
+    #[test]
+    fn openai_streaming_requests_include_usage_in_stream_options() {
+        let server = MockServer::start();
+        let req = server.mock(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .json_body_includes(r#"{"stream":true,"stream_options":{"include_usage":true}}"#);
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}\n\n",
+                    "data: [DONE]\n\n"
+                ));
+        });
+        let llm = OpenRouterLlm::for_endpoint(OPENAI_NOTES_MODEL, &ApiBaseUrl::openai(), "sk-test")
+            .unwrap()
+            .with_base_url(&server.base_url())
+            .with_backoff(Duration::ZERO);
+        let mut chunks = Vec::new();
+        let text = llm
+            .complete_stream("SYS", "USER", &CancelToken::default(), &mut |c| {
+                chunks.push(c.to_owned())
+            })
+            .unwrap();
+        assert_eq!(text, "ok");
+        assert_eq!(chunks, ["ok"]);
+        assert_eq!(llm.tokens(), (12, 4));
+        req.assert_calls(1);
     }
 }

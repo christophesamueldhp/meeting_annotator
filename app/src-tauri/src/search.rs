@@ -298,7 +298,7 @@ impl MeetingSearch<'_> {
             .load_transcript(id)
             .ok()
             .flatten()
-            .map(|t| named(meta, &t));
+            .map(|t| named(meta, t));
         let segments = transcript
             .as_ref()
             .map_or(&[][..], |t| t.segments.as_slice());

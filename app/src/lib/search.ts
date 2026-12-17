@@ -54,6 +54,28 @@ export function highlightSnippet(text: string, tokens: readonly string[]) {
   return pieces;
 }
 
+const graphemes = typeof Intl.Segmenter === "function" ? new Intl.Segmenter() : null;
+
+export function highlightTranscript(text: string, query: string): { text: string; match: boolean }[] {
+  const term = normalize(query.trim());
+  const folded = normalize(text);
+  let match = term ? folded.indexOf(term) : -1;
+  if (match < 0) return [{ text, match: false }];
+  let offset = 0;
+  const pieces: { text: string; match: boolean }[] = [];
+  const chunks = graphemes?.segment(text) ?? Array.from(text.normalize(), (segment) => ({ segment }));
+  for (const { segment } of chunks) {
+    const end = offset + normalize(segment).length;
+    while (match >= 0 && match + term.length <= offset) match = folded.indexOf(term, match + term.length);
+    const marked = match >= 0 && match < end;
+    const previous = pieces.at(-1);
+    if (previous?.match === marked) previous.text += segment;
+    else pieces.push({ text: segment, match: marked });
+    offset = end;
+  }
+  return pieces;
+}
+
 export type MeetingSearchResult =
   | { kind: "matches"; hits: SearchHit[] }
   | { kind: "failed" };

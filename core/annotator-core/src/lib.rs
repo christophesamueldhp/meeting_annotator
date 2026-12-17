@@ -6,6 +6,7 @@ pub mod diarize;
 pub mod dual;
 pub mod error;
 pub mod filters;
+mod http;
 pub mod live;
 pub mod models;
 pub mod notes;

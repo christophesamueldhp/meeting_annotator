@@ -1,16 +1,19 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+#[cfg(test)]
+use std::fs;
+use std::fs::File;
+use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use annotator_core::transcript::{Transcript, format_timestamp};
 use annotator_core::{audio, notes::Notes};
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use docx_rs::{Docx, Paragraph, Run};
 use serde::Deserialize;
 
 use crate::inbox;
-use crate::library::{AnnotationTag, Library, MeetingAnnotations, Meta, Status, named};
+use crate::library::{
+    AnnotationTag, AtomicWrite, Library, MeetingAnnotations, Meta, Status, named,
+};
 
 mod html;
 mod ics;
@@ -41,21 +44,103 @@ pub fn export_segment_clip(lib: &Library, id: &str, index: usize, path: &Path) -
     export_audio_clip(&playback, segment.start, segment.end, path)
 }
 
+const CLIP_PADDING_S: f64 = 0.35;
+const MAX_CLIP_DURATION_S: f64 = 30.0 * 60.0;
+const MAX_CLIP_FRAMES: usize = 30 * 60 * 48_000;
+const WAV_STREAM_CHUNK_FRAMES: usize = 4_096;
+
+fn pcm_i16(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * 32768.0).round() as i16
+}
+
 pub fn export_audio_clip(source: &Path, start_s: f64, end_s: f64, path: &Path) -> Result<()> {
-    const PADDING_S: f64 = 0.35;
     ensure!(
         start_s.is_finite() && end_s.is_finite() && start_s >= 0.0 && end_s > start_s,
         "This transcript segment has an invalid time range."
     );
-    let (samples, sample_rate) = audio::decode_mono(source)?;
-    let rate = f64::from(sample_rate);
-    let duration_s = samples.len() as f64 / rate;
     ensure!(
-        start_s < duration_s,
+        end_s - start_s <= MAX_CLIP_DURATION_S,
+        "This audio clip exceeds the maximum export length."
+    );
+    let padded_start = (start_s - CLIP_PADDING_S).max(0.0);
+    let padded_end = end_s + CLIP_PADDING_S;
+    if let Ok(mut reader) = hound::WavReader::open(source) {
+        let spec = reader.spec();
+        let channels = usize::from(spec.channels);
+        ensure!(
+            channels > 0 && spec.sample_rate > 0 && spec.bits_per_sample > 0,
+            "Invalid WAV format."
+        );
+        let rate = f64::from(spec.sample_rate);
+        let duration = u64::from(reader.duration());
+        let start_frame = ((padded_start * rate) as u64).min(duration);
+        let end_frame = ((padded_end * rate).ceil() as u64).min(duration);
+        let total_frames = end_frame.saturating_sub(start_frame) as usize;
+        let unpadded = ((start_s * rate) as u64).saturating_sub((padded_start * rate) as u64);
+        ensure!(
+            unpadded < total_frames as u64,
+            "This segment is outside the meeting audio."
+        );
+        ensure!(
+            total_frames <= MAX_CLIP_FRAMES,
+            "This audio clip exceeds the maximum export length."
+        );
+        reader.seek(start_frame as u32)?;
+        let out_spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: spec.sample_rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        return write_atomic(path, |file| {
+            let mut wav = hound::WavWriter::new(std::io::BufWriter::new(file), out_spec)?;
+            let mut chunk = Vec::with_capacity(WAV_STREAM_CHUNK_FRAMES);
+            let mut stream = |samples: &mut dyn Iterator<Item = hound::Result<f32>>| -> Result<()> {
+                let mut remaining = total_frames;
+                while remaining > 0 {
+                    let take = remaining.min(WAV_STREAM_CHUNK_FRAMES);
+                    chunk.clear();
+                    for _ in 0..take {
+                        let mut sum = 0.0;
+                        for _ in 0..channels {
+                            sum += samples.next().context("WAV clip ended early.")??;
+                        }
+                        chunk.push(sum / channels as f32);
+                    }
+                    for &sample in &chunk {
+                        wav.write_sample(pcm_i16(sample))?;
+                    }
+                    remaining -= take;
+                }
+                Ok(())
+            };
+            match spec.sample_format {
+                hound::SampleFormat::Float => stream(&mut reader.samples::<f32>())?,
+                hound::SampleFormat::Int => {
+                    let divisor = 2f32.powi(i32::from(spec.bits_per_sample) - 1);
+                    stream(
+                        &mut reader
+                            .samples::<i32>()
+                            .map(|s| s.map(|s| s as f32 / divisor)),
+                    )?;
+                }
+            }
+            wav.finalize()?;
+            Ok(())
+        })
+        .with_context(|| format!("write {}", path.display()));
+    }
+    let (samples, sample_rate) = audio::decode_range_mono(source, padded_start, padded_end)?;
+    ensure!(
+        samples.len() <= MAX_CLIP_FRAMES,
+        "This audio clip exceeds the maximum export length."
+    );
+    let rate = f64::from(sample_rate);
+    let unpadded = ((start_s * rate) as usize).saturating_sub((padded_start * rate) as usize);
+    ensure!(
+        unpadded < samples.len(),
         "This segment is outside the meeting audio."
     );
-    let start = ((start_s - PADDING_S).max(0.0) * rate).floor() as usize;
-    let end = (((end_s + PADDING_S).min(duration_s) * rate).ceil() as usize).min(samples.len());
     let spec = hound::WavSpec {
         channels: 1,
         sample_rate,
@@ -63,14 +148,62 @@ pub fn export_audio_clip(source: &Path, start_s: f64, end_s: f64, path: &Path) -
         sample_format: hound::SampleFormat::Int,
     };
     write_atomic(path, |file| {
-        let mut wav = hound::WavWriter::new(file, spec)?;
-        for &sample in &samples[start..end] {
-            wav.write_sample((sample.clamp(-1.0, 1.0) * 32768.0).round() as i16)?;
+        let mut wav = hound::WavWriter::new(std::io::BufWriter::new(file), spec)?;
+        for &sample in &samples {
+            wav.write_sample(pcm_i16(sample))?;
         }
         wav.finalize()?;
         Ok(())
     })
     .with_context(|| format!("write {}", path.display()))
+}
+
+pub(crate) fn read_audio_range(path: &Path, start: f64, end: f64) -> Result<(Vec<f32>, u32)> {
+    if let Ok(mut reader) = hound::WavReader::open(path) {
+        let spec = reader.spec();
+        let channels = usize::from(spec.channels);
+        ensure!(
+            channels > 0 && spec.sample_rate > 0 && spec.bits_per_sample > 0,
+            "Invalid WAV format."
+        );
+        let rate = f64::from(spec.sample_rate);
+        let duration = u64::from(reader.duration());
+        let start = ((start * rate) as u64).min(duration);
+        let end = ((end * rate).ceil() as u64).min(duration);
+        let frames = end.saturating_sub(start) as usize;
+        ensure!(
+            frames <= MAX_CLIP_FRAMES,
+            "This audio clip exceeds the maximum export length."
+        );
+        if frames == 0 {
+            return Ok((Vec::new(), spec.sample_rate));
+        }
+        reader.seek(start as u32)?;
+        let mut out = Vec::with_capacity(frames);
+        let mut decode = |samples: &mut dyn Iterator<Item = hound::Result<f32>>| -> Result<()> {
+            for _ in 0..frames {
+                let mut sum = 0.0;
+                for _ in 0..channels {
+                    sum += samples.next().context("WAV clip ended early.")??;
+                }
+                out.push(sum / channels as f32);
+            }
+            Ok(())
+        };
+        match spec.sample_format {
+            hound::SampleFormat::Float => decode(&mut reader.samples::<f32>())?,
+            hound::SampleFormat::Int => {
+                let divisor = 2f32.powi(i32::from(spec.bits_per_sample) - 1);
+                decode(
+                    &mut reader
+                        .samples::<i32>()
+                        .map(|s| s.map(|s| s as f32 / divisor)),
+                )?;
+            }
+        }
+        return Ok((out, spec.sample_rate));
+    }
+    Ok(audio::decode_range_mono(path, start, end)?)
 }
 
 pub fn export_action_items(
@@ -79,10 +212,11 @@ pub fn export_action_items(
     now: u64,
     path: &Path,
 ) -> Result<usize> {
-    let items: Vec<_> = inbox::list_action_items(lib)?
-        .into_iter()
-        .filter(|item| !item.completed && meeting_id.is_none_or(|id| id == item.meeting_id))
-        .collect();
+    let items = match meeting_id {
+        Some(id) => inbox::action_items_for(lib, id)?,
+        None => inbox::list_action_items(lib)?,
+    };
+    let items: Vec<_> = items.into_iter().filter(|item| !item.completed).collect();
     ensure!(!items.is_empty(), "No open action items to export.");
     let calendar = ics::calendar(&items, now)?;
     write_atomic(path, |file| Ok(file.write_all(calendar.as_bytes())?))
@@ -99,21 +233,36 @@ pub enum Format {
     Html,
 }
 
+impl Format {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Markdown => "md",
+            Self::Json => "json",
+            Self::Docx => "docx",
+            Self::Html => "html",
+        }
+    }
+}
+
 pub fn export(
     meta: &Meta,
-    t: &Transcript,
+    t: Transcript,
     notes: Option<&Notes>,
     annotations: &MeetingAnnotations,
     format: Format,
     path: &Path,
 ) -> Result<()> {
-    let named_transcript = (format != Format::Html).then(|| named(meta, t));
-    let t = named_transcript.as_ref().unwrap_or(t);
+    let t = if format == Format::Html {
+        t
+    } else {
+        named(meta, t)
+    };
+    let t = &t;
     write_atomic(path, |file| match format {
         Format::Markdown => {
             let scratchpad = annotations.scratchpad.trim_end();
             let highlights = highlights(t, annotations);
-            writeln!(file, "# {}\n", meta.title)?;
+            writeln!(file, "# {}\n", meta.title.replace(['\r', '\n'], " "))?;
             if let Some(n) = notes {
                 writeln!(file, "{}", n.to_markdown())?;
             }
@@ -231,48 +380,33 @@ fn highlights(t: &Transcript, annotations: &MeetingAnnotations) -> Vec<String> {
 }
 
 fn write_atomic(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = path
-        .file_name()
-        .ok_or_else(|| anyhow!("missing export filename"))?;
-    let (tmp, mut file) = loop {
-        let mut tmp_name = name.to_os_string();
-        let next = NEXT.fetch_add(1, Ordering::Relaxed);
-        tmp_name.push(format!(".{}.{next}.tmp", std::process::id()));
-        let tmp = path.with_file_name(tmp_name);
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(file) => break (tmp, file),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    };
-    let result = (|| {
-        write(&mut file)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    let (atomic, mut file) = AtomicWrite::create(path)?;
+    write(&mut file)?;
+    file.flush()?;
+    file.sync_all()?;
+    drop(file);
+    atomic.commit()
+}
+
+fn xml_text(text: impl AsRef<str>) -> String {
+    text.as_ref().chars()
+        .filter(|c| matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'))
+        .collect()
 }
 
 fn heading(text: &str) -> Paragraph {
-    Paragraph::new().add_run(Run::new().add_text(text).bold().size(26))
+    Paragraph::new().add_run(Run::new().add_text(xml_text(text)).bold().size(26))
 }
 
 fn bullet(text: &str) -> Paragraph {
-    Paragraph::new().add_run(Run::new().add_text(format!("• {text}")))
+    Paragraph::new().add_run(Run::new().add_text(xml_text(format!("• {text}"))))
 }
 
 fn notes_paragraphs(mut doc: Docx, n: &Notes) -> Docx {
     let [summary, decisions, actions, topics] = n.headings();
     doc = doc
         .add_paragraph(heading(summary))
-        .add_paragraph(Paragraph::new().add_run(Run::new().add_text(n.summary.trim())));
+        .add_paragraph(Paragraph::new().add_run(Run::new().add_text(xml_text(n.summary.trim()))));
     if !n.decisions.is_empty() {
         doc = doc.add_paragraph(heading(decisions));
         for d in &n.decisions {
@@ -288,7 +422,9 @@ fn notes_paragraphs(mut doc: Docx, n: &Notes) -> Docx {
     if !n.topics.is_empty() {
         doc = doc.add_paragraph(heading(topics));
         for t in &n.topics {
-            doc = doc.add_paragraph(Paragraph::new().add_run(Run::new().add_text(&t.title).bold()));
+            doc = doc.add_paragraph(
+                Paragraph::new().add_run(Run::new().add_text(xml_text(&t.title)).bold()),
+            );
             for p in &t.points {
                 doc = doc.add_paragraph(bullet(p));
             }
@@ -303,8 +439,9 @@ fn docx(
     notes: Option<&Notes>,
     annotations: &MeetingAnnotations,
 ) -> Docx {
-    let mut doc = Docx::new()
-        .add_paragraph(Paragraph::new().add_run(Run::new().add_text(title).bold().size(32)));
+    let mut doc = Docx::new().add_paragraph(
+        Paragraph::new().add_run(Run::new().add_text(xml_text(title)).bold().size(32)),
+    );
     if let Some(n) = notes {
         doc = notes_paragraphs(doc, n);
     }
@@ -312,7 +449,7 @@ fn docx(
     if !scratchpad.is_empty() {
         doc = doc.add_paragraph(heading("Scratchpad"));
         for line in scratchpad.lines() {
-            doc = doc.add_paragraph(Paragraph::new().add_run(Run::new().add_text(line)));
+            doc = doc.add_paragraph(Paragraph::new().add_run(Run::new().add_text(xml_text(line))));
         }
     }
     let highlights = highlights(t, annotations);
@@ -337,14 +474,14 @@ fn docx(
             Paragraph::new()
                 .add_run(
                     Run::new()
-                        .add_text(format!(
+                        .add_text(xml_text(format!(
                             "{} [{}]",
                             first.speaker,
                             format_timestamp(first.start)
-                        ))
+                        )))
                         .bold(),
                 )
-                .add_run(Run::new().add_text(format!(" {}", texts.join(" ")))),
+                .add_run(Run::new().add_text(xml_text(format!(" {}", texts.join(" "))))),
         );
     }
     doc
@@ -383,6 +520,30 @@ mod tests {
             wav.write_sample(sample(index)).unwrap();
         }
         wav.finalize().unwrap();
+    }
+
+    #[test]
+    fn seeks_directly_to_a_late_clip_in_a_sparse_wav() {
+        use std::io::{Seek, SeekFrom};
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("late.wav");
+        let mut header = audio::wav_bytes_16k(&[]);
+        let start_frame = 7_197 * audio::SAMPLE_RATE;
+        let data_bytes = 7_200 * audio::SAMPLE_RATE * 2;
+        header[4..8].copy_from_slice(&(36 + data_bytes).to_le_bytes());
+        header[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+        let mut file = File::create(&source).unwrap();
+        file.write_all(&header).unwrap();
+        file.seek(SeekFrom::Start(44 + u64::from(start_frame) * 2))
+            .unwrap();
+        file.write_all(&16_384i16.to_le_bytes()).unwrap();
+        file.set_len(44 + u64::from(data_bytes)).unwrap();
+        drop(file);
+        let (clip, rate) = read_audio_range(&source, 7_197.0, 7_200.0).unwrap();
+        assert_eq!(rate, audio::SAMPLE_RATE);
+        assert_eq!(clip.len(), 48_000);
+        assert_eq!(clip[0], 0.5);
+        assert!(clip[1..].iter().all(|&sample| sample == 0.0));
     }
 
     #[test]
@@ -513,7 +674,7 @@ mod tests {
         let path = dir.path().join("out.md");
         export(
             &m,
-            &t,
+            t.clone(),
             None,
             &MeetingAnnotations::default(),
             Format::Markdown,
@@ -538,7 +699,15 @@ mod tests {
             (Format::Docx, "out.docx"),
         ] {
             let path = dir.path().join(name);
-            export(&m, &t, None, &MeetingAnnotations::default(), format, &path).unwrap();
+            export(
+                &m,
+                t.clone(),
+                None,
+                &MeetingAnnotations::default(),
+                format,
+                &path,
+            )
+            .unwrap();
             let text = if name.ends_with("docx") {
                 let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
                 let mut xml = String::new();
@@ -564,7 +733,7 @@ mod tests {
         let path = dir.path().join("out.json");
         export(
             &m,
-            &t,
+            t.clone(),
             None,
             &MeetingAnnotations::default(),
             Format::Json,
@@ -585,7 +754,7 @@ mod tests {
         let path = dir.path().join("missing-dir").join("out.docx");
         let err = export(
             &m,
-            &t,
+            t.clone(),
             None,
             &MeetingAnnotations::default(),
             Format::Docx,
@@ -607,7 +776,7 @@ mod tests {
         let result = write_atomic(&path, |file| {
             file.write_all(b"partial export")?;
             assert_eq!(fs::read_to_string(&path)?, "previous export");
-            Err(anyhow!("interrupted"))
+            Err(anyhow::anyhow!("interrupted"))
         });
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "previous export");
@@ -621,7 +790,15 @@ mod tests {
             let path = dir.path().join("existing");
             fs::write(&path, "previous export").unwrap();
             let mut previous = File::open(&path).unwrap();
-            export(&m, &t, None, &MeetingAnnotations::default(), format, &path).unwrap();
+            export(
+                &m,
+                t.clone(),
+                None,
+                &MeetingAnnotations::default(),
+                format,
+                &path,
+            )
+            .unwrap();
             let mut old_contents = String::new();
             previous.read_to_string(&mut old_contents).unwrap();
             assert_eq!(old_contents, "previous export");
@@ -635,7 +812,7 @@ mod tests {
         let path = dir.path().join("out.docx");
         export(
             &m,
-            &t,
+            t.clone(),
             None,
             &MeetingAnnotations::default(),
             Format::Docx,
@@ -795,7 +972,7 @@ mod tests {
         let path = dir.path().join("share.html");
         export(
             &meta,
-            &transcript,
+            transcript.clone(),
             Some(&notes),
             &annotations,
             Format::Html,
@@ -862,7 +1039,7 @@ mod tests {
         let path = dir.path().join("out.md");
         export(
             &m,
-            &t,
+            t.clone(),
             Some(&notes()),
             &MeetingAnnotations::default(),
             Format::Markdown,
@@ -887,7 +1064,7 @@ mod tests {
         let path = dir.path().join("out.json");
         export(
             &m,
-            &t,
+            t.clone(),
             Some(&notes()),
             &MeetingAnnotations::default(),
             Format::Json,
@@ -901,7 +1078,7 @@ mod tests {
         assert_eq!(v["segments"][0]["speaker"], "Budi");
         export(
             &m,
-            &t,
+            t.clone(),
             None,
             &MeetingAnnotations::default(),
             Format::Json,
@@ -919,7 +1096,7 @@ mod tests {
         let path = dir.path().join("out.docx");
         export(
             &m,
-            &t,
+            t.clone(),
             Some(&notes()),
             &MeetingAnnotations::default(),
             Format::Docx,
@@ -977,7 +1154,15 @@ mod tests {
         };
 
         let md_path = dir.path().join("out.md");
-        export(&m, &t, None, &annotations, Format::Markdown, &md_path).unwrap();
+        export(
+            &m,
+            t.clone(),
+            None,
+            &annotations,
+            Format::Markdown,
+            &md_path,
+        )
+        .unwrap();
         let md = fs::read_to_string(&md_path).unwrap();
         let order = [
             "## Scratchpad\n\nRead agenda\n[00:01] Pilot decision",
@@ -994,7 +1179,7 @@ mod tests {
         assert!(order.windows(2).all(|pair| pair[0] < pair[1]));
 
         let docx_path = dir.path().join("out.docx");
-        export(&m, &t, None, &annotations, Format::Docx, &docx_path).unwrap();
+        export(&m, t.clone(), None, &annotations, Format::Docx, &docx_path).unwrap();
         let mut zip = zip::ZipArchive::new(File::open(&docx_path).unwrap()).unwrap();
         let mut xml = String::new();
         zip.by_name("word/document.xml")
@@ -1018,7 +1203,7 @@ mod tests {
         assert!(order.windows(2).all(|pair| pair[0] < pair[1]));
 
         let json_path = dir.path().join("out.json");
-        export(&m, &t, None, &annotations, Format::Json, &json_path).unwrap();
+        export(&m, t.clone(), None, &annotations, Format::Json, &json_path).unwrap();
         let json: serde_json::Value =
             serde_json::from_reader(File::open(&json_path).unwrap()).unwrap();
         assert_eq!(
@@ -1032,7 +1217,7 @@ mod tests {
         let (dir, m, t) = setup();
         let path = dir.path().join("out.json");
         let read = |annotations: &MeetingAnnotations| -> serde_json::Value {
-            export(&m, &t, None, annotations, Format::Json, &path).unwrap();
+            export(&m, t.clone(), None, annotations, Format::Json, &path).unwrap();
             serde_json::from_reader(File::open(&path).unwrap()).unwrap()
         };
         assert!(
@@ -1048,5 +1233,16 @@ mod tests {
             read(&annotations)["annotations"]["completedActions"],
             serde_json::json!(["task"])
         );
+    }
+
+    #[test]
+    fn export_audio_clip_rejects_oversized_duration_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("audio.wav");
+        let dest = dir.path().join("clip.wav");
+        write_test_audio(&source, |_| 0.25);
+        let error = export_audio_clip(&source, 0.0, MAX_CLIP_DURATION_S + 1.0, &dest).unwrap_err();
+        assert!(error.to_string().contains("maximum export length"));
+        assert!(!dest.exists());
     }
 }

@@ -29,9 +29,24 @@ pub fn cancel_echo(
     mode: EchoCancel,
     cancel: &CancelToken,
 ) -> Result<Vec<f32>> {
-    let mut out = mic.to_vec();
+    let mut out = Vec::with_capacity(mic.len());
+    process_chunks(mic, reference, mode, cancel, |chunk| {
+        out.extend_from_slice(chunk)
+    })?;
+    Ok(out)
+}
+
+pub(crate) fn process_chunks(
+    mic: &[f32],
+    reference: &[f32],
+    mode: EchoCancel,
+    cancel: &CancelToken,
+    mut emit: impl FnMut(&[f32]),
+) -> Result<()> {
+    cancel.check()?;
     if mode == EchoCancel::Off {
-        return Ok(out);
+        emit(mic);
+        return Ok(());
     }
     let full = mode == EchoCancel::Full;
     let config = Config {
@@ -56,18 +71,45 @@ pub fn cancel_echo(
         .render_config(stream)
         .build();
     let mut render_out = [0.0f32; FRAME];
-    let frames = out.as_chunks_mut::<FRAME>().0.iter_mut();
-    for (i, (frame, far)) in frames.zip(reference.as_chunks::<FRAME>().0).enumerate() {
-        if i % CANCEL_CHECK_FRAMES == 0 {
-            cancel.check()?;
+    let zero_far = [0.0f32; FRAME];
+    let mut padded_far = [0.0f32; FRAME];
+    const CHUNK: usize = FRAME * CANCEL_CHECK_FRAMES;
+    let mut scratch = Vec::with_capacity(CHUNK.min(mic.len()));
+    for (chunk, near) in mic.chunks(CHUNK).enumerate() {
+        cancel.check()?;
+        let offset = chunk * CHUNK;
+        let far =
+            &reference[offset.min(reference.len())..(offset + near.len()).min(reference.len())];
+        scratch.clear();
+        scratch.extend_from_slice(near);
+        let output = scratch.as_chunks_mut::<FRAME>().0;
+        let far_frames = far.as_chunks::<FRAME>().0;
+        for (i, (out, near)) in output
+            .iter_mut()
+            .zip(near.as_chunks::<FRAME>().0)
+            .enumerate()
+        {
+            let far_frame: &[f32; FRAME] = if let Some(frame) = far_frames.get(i) {
+                frame
+            } else {
+                let start = i * FRAME;
+                if start < far.len() {
+                    padded_far.fill(0.0);
+                    let rem = &far[start..];
+                    padded_far[..rem.len()].copy_from_slice(rem);
+                    &padded_far
+                } else {
+                    &zero_far
+                }
+            };
+            apm.process_render_f32(&[far_frame], &mut [&mut render_out])
+                .map_err(aec_error)?;
+            apm.process_capture_f32(&[near], &mut [&mut out[..]])
+                .map_err(aec_error)?;
         }
-        apm.process_render_f32(&[far], &mut [&mut render_out])
-            .map_err(aec_error)?;
-        let near = *frame;
-        apm.process_capture_f32(&[&near], &mut [&mut frame[..]])
-            .map_err(aec_error)?;
+        emit(&scratch);
     }
-    Ok(out)
+    Ok(())
 }
 
 fn aec_error(e: sonora::Error) -> Error {
@@ -154,9 +196,22 @@ mod tests {
         let cancel = CancelToken::default();
         cancel.cancel();
         let pcm = vec![0.0; S];
-        assert!(matches!(
-            cancel_echo(&pcm, &pcm, EchoCancel::Aec, &cancel),
-            Err(Error::Cancelled)
-        ));
+        for mode in [EchoCancel::Off, EchoCancel::Aec, EchoCancel::Full] {
+            assert!(matches!(
+                cancel_echo(&pcm, &pcm, mode, &cancel),
+                Err(Error::Cancelled)
+            ));
+        }
+    }
+
+    #[test]
+    fn handles_shorter_reference_cleanly() {
+        let mic = noise(7, 2 * S + 37, 0.1);
+        let reference = noise(8, S / 2 + 19, 0.3);
+        let out = cancel_echo(&mic, &reference, EchoCancel::Aec, &CancelToken::default()).unwrap();
+        assert_eq!(out.len(), mic.len());
+        assert_eq!(out[2 * S..], mic[2 * S..]);
+        assert_ne!(out[S..2 * S], mic[S..2 * S]);
+        assert!(out.iter().all(|s| s.is_finite()));
     }
 }

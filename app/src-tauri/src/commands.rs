@@ -1,8 +1,8 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
-use std::io::Read;
-use std::path::Path;
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -12,21 +12,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use annotator_core::asr::AsrEngine;
 use annotator_core::models::ModelStore;
 use annotator_core::notes::openrouter::{
-    NOTES_MODEL, NOTES_MODELS, NOTES_REASONING, OpenRouterLlm,
+    NOTES_MODELS, NOTES_REASONING, OpenRouterLlm, default_notes_model,
 };
 use annotator_core::notes::{self, LlmEngine, NoteTemplate, Notes, NotesLang};
-use annotator_core::openrouter::ApiBaseUrl;
+use annotator_core::openrouter::{
+    ApiBaseUrl, NOTES_MODEL_ENV, OPENAI_API_KEY_ENV, OPENROUTER_API_KEY_ENV,
+};
 use annotator_core::pipeline::{CancelToken, OWNER_LABEL};
-use annotator_core::qa::{QaAnswer, answer_question};
+use annotator_core::qa::{QaAnswer, QaRequest, answer_question_streaming};
 use annotator_core::subtitles::{self, SubtitleFormat};
 use annotator_core::transcript::Transcript;
 use annotator_core::turns::{ClipConfig, clips_for_span};
 use annotator_core::{audio, filters};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
+use tauri::ipc::Channel;
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow,
 };
+use tauri_plugin_dialog::DialogExt;
 
 use crate::export::{self, Format};
 use crate::inbox::{self, InboxActionItem};
@@ -38,10 +42,8 @@ use crate::live::{self, LiveMsg};
 use crate::qa;
 use crate::recorder::{self, AudioDevices, Problem, Recorder, RecordingTrack, Track};
 use crate::search::{self, SearchHit};
-pub use crate::secrets::ApiKeySource;
-use crate::secrets::{SecretStore, key_with_fallback, stored_key};
 use crate::session::{Capture, RecordingPause, Session};
-use crate::settings::{Retention, Settings, nonblank};
+use crate::settings::{Retention, Settings};
 use crate::setup::{self, MissingModel};
 use crate::{lock, log};
 
@@ -62,17 +64,270 @@ pub const NOTES_DONE: &str = "notes-done";
 const TITLE: &str = "Meeting Annotator";
 const RECORDING_TITLE: &str = "● Recording · Meeting Annotator";
 const PAUSED_TITLE: &str = "⏸ Paused · Meeting Annotator";
+const MAX_AUTHORIZED_PATHS: usize = 64;
+const MAX_AUDIO_IMPORT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+#[derive(Default)]
+pub enum RecordingSlot {
+    #[default]
+    Idle,
+    Starting,
+    Active(Session),
+}
+
+impl RecordingSlot {
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    fn active(&self) -> Option<&Session> {
+        match self {
+            Self::Active(session) => Some(session),
+            Self::Idle | Self::Starting => None,
+        }
+    }
+
+    fn take_active(&mut self) -> Option<Session> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Active(session) => Some(session),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+}
+
+struct StartingRecording {
+    slot: Arc<Mutex<RecordingSlot>>,
+    committed: bool,
+}
+
+impl StartingRecording {
+    fn claim(slot: &Arc<Mutex<RecordingSlot>>) -> Result<Self, Problem> {
+        let mut guard = lock(slot);
+        if !guard.is_idle() {
+            return Err(Problem::from_message("A recording is already running."));
+        }
+        *guard = RecordingSlot::Starting;
+        Ok(Self {
+            slot: slot.clone(),
+            committed: false,
+        })
+    }
+
+    fn commit(mut self, session: Session) {
+        *lock(&self.slot) = RecordingSlot::Active(session);
+        self.committed = true;
+    }
+}
+
+impl Drop for StartingRecording {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut guard = lock(&self.slot);
+            if matches!(*guard, RecordingSlot::Starting) {
+                *guard = RecordingSlot::Idle;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct AuthorizedPaths {
+    entries: VecDeque<(PathBuf, PathBuf)>,
+}
+
+impl AuthorizedPaths {
+    fn record(&mut self, path: PathBuf) {
+        let normalized = normalize_path(&path);
+        if self.entries.len() >= MAX_AUTHORIZED_PATHS {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((path, normalized));
+    }
+
+    fn consume(&mut self, path: &Path) -> bool {
+        let normalized = normalize_path(path);
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .rposition(|(raw, norm)| raw == path || norm == &normalized)
+        {
+            self.entries.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(component);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    let absolute = if path.is_absolute() {
+        lexical_normalize(path)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        lexical_normalize(&cwd.join(path))
+    } else {
+        lexical_normalize(path)
+    };
+    if let Ok(canonical) = fs::canonicalize(&absolute) {
+        return canonical;
+    }
+    let mut tail = Vec::new();
+    let mut current = absolute.as_path();
+    while let (Some(parent), Some(name)) = (current.parent(), current.file_name()) {
+        tail.push(name);
+        current = parent;
+        if let Ok(mut canonical) = fs::canonicalize(current) {
+            for part in tail.into_iter().rev() {
+                canonical.push(part);
+            }
+            return canonical;
+        }
+    }
+    absolute
+}
+
+fn ensure_outside_app_data(path: &Path, library_root: &Path) -> anyhow::Result<()> {
+    let app_data = library_root.parent().unwrap_or(library_root);
+    let normalized_path = normalize_path(path);
+    let normalized_app_data = normalize_path(app_data);
+    let normalized_library = normalize_path(library_root);
+    ensure!(
+        !normalized_path.starts_with(&normalized_app_data)
+            && !normalized_path.starts_with(&normalized_library),
+        "Choose a destination outside the Meeting Annotator data folder."
+    );
+    Ok(())
+}
+
+fn ensure_extension(path: &Path, expected: &str) -> anyhow::Result<()> {
+    let matches = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(expected));
+    ensure!(matches, "Export path must end with .{expected}.");
+    Ok(())
+}
+
+fn authorize_import_path(
+    authorized: &Mutex<AuthorizedPaths>,
+    path: PathBuf,
+) -> anyhow::Result<String> {
+    let text = path
+        .to_str()
+        .context("The selected file path is not valid UTF-8.")?
+        .to_owned();
+    lock(authorized).record(path);
+    Ok(text)
+}
+
+fn authorize_export_path(
+    authorized: &Mutex<AuthorizedPaths>,
+    library_root: &Path,
+    path: PathBuf,
+) -> anyhow::Result<String> {
+    let text = path
+        .to_str()
+        .context("The selected file path is not valid UTF-8.")?
+        .to_owned();
+    ensure_outside_app_data(&path, library_root)?;
+    lock(authorized).record(path);
+    Ok(text)
+}
+
+fn take_authorized_import(authorized: &Mutex<AuthorizedPaths>, path: &Path) -> anyhow::Result<()> {
+    ensure!(
+        lock(authorized).consume(path),
+        "Choose a file with the file picker before importing."
+    );
+    Ok(())
+}
+
+fn take_authorized_export(
+    authorized: &Mutex<AuthorizedPaths>,
+    library_root: &Path,
+    path: &Path,
+    expected_ext: &str,
+) -> anyhow::Result<()> {
+    ensure!(
+        lock(authorized).consume(path),
+        "Choose a destination with the save dialog before exporting."
+    );
+    ensure_outside_app_data(path, library_root)?;
+    ensure_extension(path, expected_ext)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FileFilter {
+    pub name: String,
+    pub extensions: Vec<String>,
+}
+
+#[derive(Clone)]
 pub struct AppState {
     pub library: Library,
-    pub store: ModelStore,
+    pub store: Arc<ModelStore>,
     pub asr: Arc<Mutex<setup::Asr>>,
-    pub(crate) secrets: Arc<dyn SecretStore>,
-    pub jobs: Jobs,
-    pub recording: Mutex<Option<Session>>,
-    pub downloading: Mutex<Option<CancelToken>>,
-    pub asking: Mutex<Option<CancelToken>>,
-    pub(crate) hud_restore: Mutex<Option<SavedWindowBounds>>,
+    pub jobs: Arc<Jobs>,
+    pub(crate) engines: Arc<crate::engine_cache::EngineCache>,
+    pub recording: Arc<Mutex<RecordingSlot>>,
+    pub downloading: Arc<Mutex<Option<CancelToken>>>,
+    pub asking: Arc<Mutex<Option<CancelToken>>>,
+    pub(crate) hud_restore: Arc<Mutex<Option<SavedWindowBounds>>>,
+    pub(crate) authorized_imports: Arc<Mutex<AuthorizedPaths>>,
+    pub(crate) authorized_exports: Arc<Mutex<AuthorizedPaths>>,
+}
+
+struct ActiveOperation {
+    slot: Arc<Mutex<Option<CancelToken>>>,
+    cancel: CancelToken,
+}
+
+impl ActiveOperation {
+    fn claim(slot: &Arc<Mutex<Option<CancelToken>>>) -> Option<Self> {
+        let mut active = lock(slot);
+        if active.is_some() {
+            return None;
+        }
+        let cancel = active.insert(CancelToken::default()).clone();
+        Some(Self {
+            slot: slot.clone(),
+            cancel,
+        })
+    }
+}
+
+impl Drop for ActiveOperation {
+    fn drop(&mut self) {
+        lock(&self.slot).take();
+    }
 }
 
 pub(crate) struct SavedWindowBounds {
@@ -113,18 +368,24 @@ pub enum Mode {
 }
 
 #[derive(Clone, Serialize)]
-struct Level {
-    track: Track,
-    rms: f32,
+pub struct Level {
+    pub track: Track,
+    pub rms: f32,
 }
 
 #[derive(Clone, Serialize)]
-struct RecordingError {
-    id: String,
-    problem: Problem,
+pub struct RecordingError {
+    pub id: String,
+    pub problem: Problem,
 }
 
 type Res<T> = Result<T, String>;
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?
+}
 
 fn err(e: anyhow::Error) -> String {
     format!("{e:#}")
@@ -146,11 +407,11 @@ pub struct MeetingDetail {
 
 #[derive(Serialize)]
 pub struct RecordingStarted {
-    meta: MeetingView,
-    device: String,
-    system_device: Option<String>,
-    live: bool,
-    elapsed_s: f64,
+    pub meta: MeetingView,
+    pub device: String,
+    pub system_device: Option<String>,
+    pub live: bool,
+    pub elapsed_s: f64,
 }
 
 pub fn detail(
@@ -244,36 +505,31 @@ fn emit_updated(app: &AppHandle, meta: &Meta) {
 
 fn is_recording(state: &AppState, id: &str) -> bool {
     lock(&state.recording)
-        .as_ref()
+        .active()
         .is_some_and(|s| s.id() == id)
 }
 
 #[tauri::command]
-pub fn setup_status(state: State<AppState>) -> Vec<MissingModel> {
-    setup::missing(&state.store, &lock(&state.asr))
+pub async fn setup_status(state: State<'_, AppState>) -> Res<Vec<MissingModel>> {
+    let store = state.store.clone();
+    let asr = lock(&state.asr).clone();
+    blocking(move || Ok(setup::missing(&store, &asr))).await
 }
 
 #[tauri::command]
 pub fn download_models(app: AppHandle, state: State<AppState>) {
-    let mut downloading = lock(&state.downloading);
-    if downloading.is_some() {
+    let Some(operation) = ActiveOperation::claim(&state.downloading) else {
         return;
-    }
-    let cancel = CancelToken::default();
-    *downloading = Some(cancel.clone());
+    };
     let asr = lock(&state.asr).clone();
+    let store = state.store.clone();
     thread::spawn(move || {
-        let result = ModelStore::new(ModelStore::default_dir())
-            .map_err(anyhow::Error::from)
-            .and_then(|store| {
-                setup::download_missing(&store, &asr, &cancel, &|p| {
-                    let _ = app.emit(SETUP_PROGRESS, p);
-                })
-            });
-        let state = app.state::<AppState>();
-        let mut downloading = lock(&state.downloading);
-        *downloading = None;
-        let _ = match (cancel.is_cancelled(), result) {
+        let result = setup::download_missing(&store, &asr, &operation.cancel, &|p| {
+            let _ = app.emit(SETUP_PROGRESS, p);
+        });
+        let cancelled = operation.cancel.is_cancelled();
+        drop(operation);
+        let _ = match (cancelled, result) {
             (true, _) => app.emit(SETUP_CANCELLED, ()),
             (false, Ok(())) => app.emit(SETUP_DONE, ()),
             (false, Err(e)) => {
@@ -294,19 +550,12 @@ pub fn cancel_download(state: State<AppState>) {
 #[derive(Serialize)]
 #[serde(tag = "provider")]
 pub enum ProcessingInfo {
-    Local {
-        api_key_stored: bool,
-        api_key_source: ApiKeySource,
-    },
-    OpenRouter {
-        api_key_stored: bool,
-        api_key_source: ApiKeySource,
-    },
+    Local,
+    OpenAI,
+    OpenRouter,
     #[serde(rename = "Self-hosted")]
     SelfHosted {
         host: String,
-        api_key_stored: bool,
-        api_key_source: ApiKeySource,
     },
 }
 
@@ -318,27 +567,15 @@ pub fn processing_info(state: State<AppState>) -> Res<ProcessingInfo> {
 impl ProcessingInfo {
     fn for_asr(asr: &setup::Asr) -> Res<Self> {
         match asr {
-            setup::Asr::Local => Ok(Self::Local {
-                api_key_stored: false,
-                api_key_source: ApiKeySource::None,
-            }),
-            setup::Asr::Remote {
-                base_url,
-                key_source,
-                ..
-            } => {
-                let api_key_stored = *key_source == ApiKeySource::Keychain;
-                let api_key_source = *key_source;
-                if base_url.is_openrouter() {
-                    Ok(Self::OpenRouter {
-                        api_key_stored,
-                        api_key_source,
-                    })
+            setup::Asr::Local => Ok(Self::Local),
+            setup::Asr::Remote { base_url, .. } => {
+                if base_url.is_openai() {
+                    Ok(Self::OpenAI)
+                } else if base_url.is_openrouter() {
+                    Ok(Self::OpenRouter)
                 } else {
                     Ok(Self::SelfHosted {
                         host: base_url.host(),
-                        api_key_stored,
-                        api_key_source,
                     })
                 }
             }
@@ -349,24 +586,34 @@ impl ProcessingInfo {
 
 #[derive(Serialize)]
 pub struct MeetingList {
-    meetings: Vec<MeetingView>,
-    annotation_counts: HashMap<String, usize>,
+    pub meetings: Vec<MeetingView>,
+    pub annotation_counts: HashMap<String, usize>,
 }
 
-#[tauri::command(async)]
-pub fn list_meetings(state: State<'_, AppState>) -> Res<MeetingList> {
-    let mut annotation_counts = HashMap::new();
-    let meetings = state.library.list().map_err(err)?;
-    for meta in &meetings {
-        let annotations = readable_annotations(&state.library, &meta.id);
-        if !annotations.is_empty() {
-            annotation_counts.insert(meta.id.clone(), annotations.mark_count());
+#[tauri::command]
+pub async fn list_meetings(state: State<'_, AppState>) -> Res<MeetingList> {
+    let state = state.inner().clone();
+    blocking(move || {
+        let mut annotation_counts = HashMap::new();
+        let meetings = state.library.list().map_err(err)?;
+        for meta in &meetings {
+            match state.library.annotation_mark_count(&meta.id) {
+                Ok(Some(count)) => {
+                    annotation_counts.insert(meta.id.clone(), count);
+                }
+                Ok(None) => {}
+                Err(_) => log::warn(&format!(
+                    "meeting {}: ignoring unreadable annotations",
+                    meta.id
+                )),
+            }
         }
-    }
-    Ok(MeetingList {
-        meetings: meetings.into_iter().map(Into::into).collect(),
-        annotation_counts,
+        Ok(MeetingList {
+            meetings: meetings.into_iter().map(Into::into).collect(),
+            annotation_counts,
+        })
     })
+    .await
 }
 
 #[tauri::command]
@@ -405,20 +652,23 @@ pub async fn toggle_meeting_action(
 }
 
 #[tauri::command]
-pub fn get_meeting(state: State<AppState>, id: String) -> Res<MeetingDetail> {
-    detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)
+pub async fn get_meeting(state: State<'_, AppState>, id: String) -> Res<MeetingDetail> {
+    let state = state.inner().clone();
+    blocking(move || detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err))
+        .await
 }
 
-#[tauri::command(async)]
-pub fn meeting_strips(state: State<'_, AppState>) -> Res<HashMap<String, Vec<Option<u8>>>> {
-    strips(&state.library).map_err(err)
+#[tauri::command]
+pub async fn meeting_strips(state: State<'_, AppState>) -> Res<HashMap<String, Vec<Option<u8>>>> {
+    let state = state.inner().clone();
+    blocking(move || strips(&state.library).map_err(err)).await
 }
 
 fn start_track(
     app: &AppHandle,
     input: RecordingTrack<'_>,
     clock: Arc<recorder::ActiveClock>,
-    sender: Option<mpsc::SyncSender<recorder::DraftAudio>>,
+    sender: Option<mpsc::Sender<recorder::DraftAudio>>,
     system_sound: Option<Arc<AtomicBool>>,
     id: &str,
 ) -> anyhow::Result<Recorder> {
@@ -450,105 +700,119 @@ fn start_track(
 }
 
 #[tauri::command]
-pub fn start_recording(
+pub async fn start_recording(
     app: AppHandle,
-    state: State<AppState>,
+    state: State<'_, AppState>,
     title: String,
     mode: Mode,
     consent_confirmed: Option<bool>,
 ) -> Result<RecordingStarted, Problem> {
-    let problem = |e: anyhow::Error| Problem::from_message(&err(e));
-    let consent_confirmed = consent_confirmed.unwrap_or_default();
-    if !consent_confirmed {
-        return Err(Problem::from_message(
-            "Confirm participant consent before recording.",
-        ));
-    }
-    let mut recording = lock(&state.recording);
-    if recording.is_some() {
-        return Err(problem(anyhow::anyhow!("A recording is already running.")));
-    }
-    let (settings, asr) = {
-        let asr = lock(&state.asr);
-        (current_settings(), asr.clone())
-    };
-    if let setup::Asr::Unavailable(error) = &asr {
-        return Err(Problem::from_message(error));
-    }
-    let live = live::Config::for_recording(&asr, &state.store, &settings);
-    let receivers = RefCell::new(Vec::new());
-    let open = |id: &str, track, path: &Path, clock, system_sound, _: &CancelToken| {
-        let sender = live.as_ref().map(|_| {
-            let (tx, rx) = mpsc::sync_channel(32);
-            receivers.borrow_mut().push((track, rx));
-            tx
-        });
-        let recorder = start_track(
-            &app,
-            RecordingTrack {
-                kind: track,
-                path,
-                preferred_device: match track {
-                    Track::Mic => settings.mic_device.as_deref(),
-                    Track::System => settings.system_device.as_deref(),
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let problem = |e: anyhow::Error| Problem::from_message(&err(e));
+        let consent_confirmed = consent_confirmed.unwrap_or_default();
+        if !consent_confirmed {
+            return Err(Problem::from_message(
+                "Confirm participant consent before recording.",
+            ));
+        }
+        let claim = StartingRecording::claim(&state.recording)?;
+        let asr = lock(&state.asr).clone();
+        let settings = current_settings();
+        if let setup::Asr::Unavailable(error) = &asr {
+            return Err(Problem::from_message(error));
+        }
+        let live = live::Config::for_recording(&asr, &state.store, &settings);
+        let receivers = RefCell::new(Vec::new());
+        let open = |id: &str, track, path: &Path, clock, system_sound, _: &CancelToken| {
+            let sender = live.as_ref().map(|_| {
+                let (tx, rx) = mpsc::channel();
+                receivers.borrow_mut().push((track, rx));
+                tx
+            });
+            let recorder = start_track(
+                &app,
+                RecordingTrack {
+                    kind: track,
+                    path,
+                    preferred_device: match track {
+                        Track::Mic => settings.mic_device.as_deref(),
+                        Track::System => settings.system_device.as_deref(),
+                    },
                 },
-            },
-            clock,
-            sender,
-            system_sound,
-            id,
-        )?;
-        Ok(Box::new(recorder) as Box<dyn Capture>)
-    };
-    let (mut session, meta) = Session::start(
-        &state.library,
-        &title,
-        mode == Mode::Online,
-        consent_confirmed,
-        &open,
-    )
-    .map_err(problem)?;
-    let live_enabled = live.is_some();
-    if let Some(config) = live {
-        session.start_live(|cancel| {
-            receivers
-                .into_inner()
-                .into_iter()
-                .map(|(track, audio)| {
-                    let app = app.clone();
-                    let id = meta.id.clone();
-                    live::spawn(track, config.clone(), audio, cancel.clone(), move |msg| {
-                        let state = app.state::<AppState>();
-                        let recording = lock(&state.recording);
-                        if !recording.as_ref().is_some_and(|session| session.id() == id) {
-                            return;
-                        }
-                        let _ = match msg {
-                            LiveMsg::Line(line) => app.emit(LIVE_DRAFT, line),
-                            LiveMsg::Error(e) => app.emit(LIVE_DRAFT_ERROR, e),
-                        };
+                clock,
+                sender,
+                system_sound,
+                id,
+            )?;
+            Ok(Box::new(recorder) as Box<dyn Capture>)
+        };
+        let (mut session, meta) = Session::start(
+            &state.library,
+            &title,
+            mode == Mode::Online,
+            consent_confirmed,
+            &open,
+        )
+        .map_err(problem)?;
+        let live_enabled = live.is_some();
+        if let Some(config) = live {
+            session.start_live(|cancel| {
+                receivers
+                    .into_inner()
+                    .into_iter()
+                    .map(|(track, audio)| {
+                        let app = app.clone();
+                        let id = meta.id.clone();
+                        live::spawn(
+                            track,
+                            config.clone(),
+                            state.engines.clone(),
+                            audio,
+                            cancel.clone(),
+                            move |msg| {
+                                let state = app.state::<AppState>();
+                                let is_current = lock(&state.recording)
+                                    .active()
+                                    .is_some_and(|session| session.id() == id);
+                                if !is_current {
+                                    return;
+                                }
+                                let _ = match msg {
+                                    LiveMsg::Line(line) => app.emit(LIVE_DRAFT, line),
+                                    LiveMsg::Error(e) => {
+                                        log::warn(&format!(
+                                            "meeting {id}: {track:?} live draft error"
+                                        ));
+                                        app.emit(LIVE_DRAFT_ERROR, e)
+                                    }
+                                };
+                            },
+                        )
                     })
-                })
-                .collect()
-        });
-    }
-    let result = RecordingStarted {
-        device: session.device().to_string(),
-        system_device: session.system_device().map(str::to_string),
-        live: live_enabled,
-        meta: meta.clone().into(),
-        elapsed_s: session.elapsed_s(),
-    };
-    *recording = Some(session);
-    set_title(&app, RECORDING_TITLE);
-    emit_updated(&app, &meta);
-    Ok(result)
+                    .collect()
+            });
+        }
+        let result = RecordingStarted {
+            device: session.device().to_string(),
+            system_device: session.system_device().map(str::to_string),
+            live: live_enabled,
+            meta: meta.clone().into(),
+            elapsed_s: session.elapsed_s(),
+        };
+        claim.commit(session);
+        set_title(&app, RECORDING_TITLE);
+        emit_updated(&app, &meta);
+        Ok(result)
+    })
+    .await
+    .map_err(|e| Problem::from_message(&e.to_string()))?
 }
 
 fn set_recording_pause(
     session: Option<&Session>,
     paused: bool,
-    title: impl FnOnce(&str),
+    title: impl FnOnce(&'static str),
 ) -> Res<RecordingPause> {
     let session = session.ok_or_else(|| "No recording is running.".to_string())?;
     let result = if paused {
@@ -566,19 +830,35 @@ fn set_recording_pause(
 
 #[tauri::command]
 pub fn pause_recording(app: AppHandle, state: State<AppState>) -> Res<RecordingPause> {
-    set_recording_pause(lock(&state.recording).as_ref(), true, |title| {
-        set_title(&app, title)
-    })
+    let mut next_title = None;
+    let result = {
+        let recording = lock(&state.recording);
+        set_recording_pause(recording.active(), true, |title| next_title = Some(title))
+    };
+    if let Some(title) = next_title {
+        set_title(&app, title);
+    }
+    result
 }
 
 #[tauri::command]
 pub fn resume_recording(app: AppHandle, state: State<AppState>) -> Res<RecordingPause> {
-    set_recording_pause(lock(&state.recording).as_ref(), false, |title| {
-        set_title(&app, title)
-    })
+    let mut next_title = None;
+    let result = {
+        let recording = lock(&state.recording);
+        set_recording_pause(recording.active(), false, |title| next_title = Some(title))
+    };
+    if let Some(title) = next_title {
+        set_title(&app, title);
+    }
+    result
 }
 
 fn change_mini_hud(app: &AppHandle, state: &AppState, enabled: bool) -> anyhow::Result<bool> {
+    if enabled {
+        let active = lock(&state.recording).is_active();
+        ensure!(active, "No recording is running.");
+    }
     let mut restore = lock(&state.hud_restore);
     if enabled == restore.is_some() {
         return Ok(enabled);
@@ -592,7 +872,6 @@ fn change_mini_hud(app: &AppHandle, state: &AppState, enabled: bool) -> anyhow::
         return Ok(false);
     }
 
-    ensure!(lock(&state.recording).is_some(), "No recording is running.");
     ensure!(
         !window.is_fullscreen()?,
         "Exit full screen before opening Mini HUD."
@@ -626,7 +905,7 @@ pub fn stop(
     state: &AppState,
     num_speakers: Option<usize>,
 ) -> anyhow::Result<Option<Meta>> {
-    let Some(session) = lock(&state.recording).take() else {
+    let Some(session) = lock(&state.recording).take_active() else {
         return Ok(None);
     };
     session.cancel_live();
@@ -642,7 +921,7 @@ pub fn stop(
 }
 
 pub fn save_on_exit(state: &AppState) -> anyhow::Result<()> {
-    let session = lock(&state.recording).take();
+    let session = lock(&state.recording).take_active();
     match session {
         Some(session) => session.save_on_exit(&state.library),
         None => Ok(()),
@@ -650,79 +929,140 @@ pub fn save_on_exit(state: &AppState) -> anyhow::Result<()> {
 }
 
 /// `async` so joining the writers and scanning a silent track run off the main thread.
-#[tauri::command(async)]
-pub fn stop_recording(
+#[tauri::command]
+pub async fn stop_recording(
     app: AppHandle,
     state: State<'_, AppState>,
     num_speakers: Option<usize>,
 ) -> Res<Option<MeetingView>> {
-    let stopped = stop(&app, &state, num_speakers);
-    let handle = app.clone();
-    if app
-        .run_on_main_thread(move || {
-            let state = handle.state::<AppState>();
-            if lock(&state.recording).is_none() && change_mini_hud(&handle, &state, false).is_err()
-            {
-                log::warn("could not restore the main window after recording");
-            }
-        })
-        .is_err()
-    {
-        log::warn("could not schedule restoring the main window");
-    }
-    stopped.map(|meta| meta.map(Into::into)).map_err(err)
+    let state = state.inner().clone();
+    blocking(move || {
+        let stopped = stop(&app, &state, num_speakers);
+        let handle = app.clone();
+        if app
+            .run_on_main_thread(move || {
+                let state = handle.state::<AppState>();
+                let idle = lock(&state.recording).is_idle();
+                if idle && change_mini_hud(&handle, &state, false).is_err() {
+                    log::warn("could not restore the main window after recording");
+                }
+            })
+            .is_err()
+        {
+            log::warn("could not schedule restoring the main window");
+        }
+        stopped.map(|meta| meta.map(Into::into)).map_err(err)
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn import_audio(state: State<'_, AppState>, path: String) -> Res<MeetingView> {
-    let src = Path::new(&path);
+fn copy_audio_file(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    let meta = fs::metadata(src).context("Choose a readable audio file.")?;
+    ensure!(meta.is_file(), "Choose a readable audio file.");
+    ensure!(
+        meta.len() <= MAX_AUDIO_IMPORT_BYTES,
+        "The audio file exceeds 4 GiB."
+    );
+    let file = fs::File::open(src).with_context(|| format!("Could not open {}", src.display()))?;
+    ensure!(
+        file.metadata()
+            .context("Could not inspect the audio file.")?
+            .is_file(),
+        "Choose a readable audio file."
+    );
+    let mut out =
+        fs::File::create(dst).with_context(|| format!("Could not write {}", dst.display()))?;
+    let copied = io::copy(&mut file.take(MAX_AUDIO_IMPORT_BYTES + 1), &mut out)
+        .with_context(|| format!("Could not copy {}", src.display()))?;
+    ensure!(
+        copied <= MAX_AUDIO_IMPORT_BYTES,
+        "The audio file exceeds 4 GiB."
+    );
+    Ok(())
+}
+
+fn import_audio_file(lib: &Library, jobs: &Jobs, src: &Path) -> anyhow::Result<Meta> {
+    let meta = fs::metadata(src).context("Choose a readable audio file.")?;
+    ensure!(meta.is_file(), "Choose a readable audio file.");
+    ensure!(
+        meta.len() <= MAX_AUDIO_IMPORT_BYTES,
+        "The audio file exceeds 4 GiB."
+    );
     let ext = src
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
-        .ok_or("The file has no extension, so its format is unknown.")?;
+        .context("The file has no extension, so its format is unknown.")?;
+    ensure!(
+        matches!(
+            ext.as_str(),
+            "wav" | "mp3" | "m4a" | "flac" | "ogg" | "aac" | "mp4" | "alac" | "mov"
+        ),
+        "This audio file extension is unsupported."
+    );
     let title = src
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let name = src.file_name().map(|s| s.to_string_lossy().into_owned());
-    let lib = &state.library;
-    let meta = lib
-        .create(&title, Source::Imported, &ext, name, Status::Queued)
-        .map_err(err)?;
-    if let Err(e) = fs::copy(src, lib.audio_path(&meta)) {
-        let _ = lib.delete(&meta.id);
-        return Err(format!("Could not copy {path}: {e}"));
+    let meta = lib.import_audio(&title, &ext, name, |dst| copy_audio_file(src, dst))?;
+    match jobs.enqueue(&meta.id, None) {
+        Ok(queued) => Ok(queued),
+        Err(e) => {
+            let _ = lib.delete(&meta.id);
+            Err(e)
+        }
     }
-    let queued = state.jobs.enqueue(&meta.id, None).map_err(err)?;
-    Ok(queued.into())
 }
 
 #[tauri::command]
-pub fn transcribe(
-    state: State<AppState>,
+pub async fn import_audio(state: State<'_, AppState>, path: String) -> Res<MeetingView> {
+    let state = state.inner().clone();
+    blocking(move || {
+        let src = Path::new(&path);
+        take_authorized_import(&state.authorized_imports, src).map_err(err)?;
+        import_audio_file(&state.library, &state.jobs, src)
+            .map(Into::into)
+            .map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn transcribe(
+    state: State<'_, AppState>,
     id: String,
     num_speakers: Option<usize>,
 ) -> Res<MeetingView> {
-    if is_recording(&state, &id) {
-        return Err("Stop the recording first.".into());
-    }
-    let meta = state.library.load(&id).map_err(err)?;
-    if meta.audio_file.is_empty() {
-        return Err(library::NO_IMPORTED_AUDIO.into());
-    }
-    let queued = state.jobs.enqueue(&id, num_speakers).map_err(err)?;
-    Ok(queued.into())
+    let state = state.inner().clone();
+    blocking(move || {
+        if is_recording(&state, &id) {
+            return Err("Stop the recording first.".into());
+        }
+        let meta = state.library.load(&id).map_err(err)?;
+        if meta.audio_file.is_empty() {
+            return Err(library::NO_IMPORTED_AUDIO.into());
+        }
+        let queued = state.jobs.enqueue(&id, num_speakers).map_err(err)?;
+        Ok(queued.into())
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn import_transcript(
+#[tauri::command]
+pub async fn import_transcript(
     app: AppHandle,
     state: State<'_, AppState>,
     path: String,
 ) -> Res<MeetingView> {
-    let meta = import_subtitle_file(&state.library, Path::new(&path)).map_err(err)?;
-    emit_updated(&app, &meta);
-    Ok(meta.into())
+    let state = state.inner().clone();
+    blocking(move || {
+        let src = Path::new(&path);
+        take_authorized_import(&state.authorized_imports, src).map_err(err)?;
+        let meta = import_subtitle_file(&state.library, src).map_err(err)?;
+        emit_updated(&app, &meta);
+        Ok(meta.into())
+    })
+    .await
 }
 
 fn import_subtitle_file(lib: &Library, path: &Path) -> anyhow::Result<Meta> {
@@ -764,117 +1104,148 @@ fn import_subtitle_file(lib: &Library, path: &Path) -> anyhow::Result<Meta> {
 }
 
 #[tauri::command]
-pub fn cancel_job(state: State<AppState>, id: String) -> Res<()> {
-    state.jobs.cancel(&id).map_err(err)
+pub async fn cancel_job(state: State<'_, AppState>, id: String) -> Res<()> {
+    let state = state.inner().clone();
+    blocking(move || state.jobs.cancel(&id).map_err(err)).await
 }
 
 #[tauri::command]
-pub fn rename_meeting(state: State<AppState>, id: String, title: String) -> Res<MeetingView> {
-    let title = title.trim();
-    if title.is_empty() {
-        return Err("The title can't be empty.".into());
-    }
-    let renamed = state.library.rename(&id, title).map_err(err)?;
-    Ok(renamed.into())
-}
-
-#[tauri::command]
-pub fn set_meeting_tags(
+pub async fn rename_meeting(
     app: AppHandle,
-    state: State<AppState>,
+    state: State<'_, AppState>,
+    id: String,
+    title: String,
+) -> Res<MeetingView> {
+    let state = state.inner().clone();
+    blocking(move || {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err("The title can't be empty.".into());
+        }
+        let renamed = state.library.rename(&id, title).map_err(err)?;
+        emit_updated(&app, &renamed);
+        Ok(renamed.into())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_meeting_tags(
+    app: AppHandle,
+    state: State<'_, AppState>,
     id: String,
     tags: Vec<String>,
 ) -> Res<MeetingView> {
-    let meta = state.library.set_tags(&id, &tags).map_err(err)?;
-    emit_updated(&app, &meta);
-    Ok(meta.into())
+    let state = state.inner().clone();
+    blocking(move || {
+        let meta = state.library.set_tags(&id, &tags).map_err(err)?;
+        emit_updated(&app, &meta);
+        Ok(meta.into())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn rename_speaker(
+pub async fn rename_speaker(
     app: AppHandle,
-    state: State<AppState>,
+    state: State<'_, AppState>,
     id: String,
     label: String,
     name: String,
 ) -> Res<MeetingDetail> {
-    let meta = state
-        .library
-        .rename_speaker(&id, &label, &name)
-        .map_err(err)?;
-    emit_updated(&app, &meta);
-    detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)
+    let state = state.inner().clone();
+    blocking(move || {
+        let meta = state.jobs.rename_speaker(&id, &label, &name).map_err(err)?;
+        emit_updated(&app, &meta);
+        detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn move_segment(
+pub async fn move_segment(
     app: AppHandle,
-    state: State<AppState>,
+    state: State<'_, AppState>,
     id: String,
     index: usize,
     label: Option<String>,
 ) -> Res<MeetingDetail> {
-    let meta = state.library.load(&id).map_err(err)?;
-    state
-        .library
-        .edit_transcript(&id, |t| {
-            library::move_segment(t, index, label.as_deref(), &meta.speaker_names)
-        })
-        .map_err(err)?;
-    let updated = detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)?;
-    let _ = app.emit(MEETING_UPDATED, &updated.meta);
-    Ok(updated)
+    let state = state.inner().clone();
+    blocking(move || {
+        let _claim = state.jobs.begin_transcript_edit(&id).map_err(err)?;
+        state
+            .library
+            .move_transcript_segment(&id, index, label.as_deref())
+            .map_err(err)?;
+        let updated = detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)?;
+        let _ = app.emit(MEETING_UPDATED, &updated.meta);
+        Ok(updated)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn edit_segment_text(
-    state: State<AppState>,
+pub async fn edit_segment_text(
+    state: State<'_, AppState>,
     id: String,
     index: usize,
     text: String,
     restore_failed: Option<bool>,
 ) -> Res<MeetingDetail> {
-    state
-        .library
-        .edit_transcript(&id, |t| {
-            library::set_text(t, index, &text)?;
-            t.segments[index].failed = restore_failed.unwrap_or(false);
-            Ok(())
-        })
-        .map_err(err)?;
-    detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)
+    let state = state.inner().clone();
+    blocking(move || {
+        let _claim = state.jobs.begin_transcript_edit(&id).map_err(err)?;
+        state
+            .library
+            .edit_transcript(&id, |t| {
+                library::set_text(t, index, &text)?;
+                t.segments[index].failed = restore_failed.unwrap_or(false);
+                Ok(())
+            })
+            .map_err(err)?;
+        detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn split_segment(
+pub async fn split_segment(
     app: AppHandle,
-    state: State<AppState>,
+    state: State<'_, AppState>,
     id: String,
     index: usize,
     split_at: usize,
 ) -> Res<MeetingDetail> {
-    let _claim = state.jobs.begin_transcript_edit(&id).map_err(err)?;
-    state
-        .library
-        .split_segment(&id, index, split_at)
-        .map_err(err)?;
-    let updated = detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)?;
-    let _ = app.emit(MEETING_UPDATED, &updated.meta);
-    Ok(updated)
+    let state = state.inner().clone();
+    blocking(move || {
+        let _claim = state.jobs.begin_transcript_edit(&id).map_err(err)?;
+        state
+            .library
+            .split_segment(&id, index, split_at)
+            .map_err(err)?;
+        let updated = detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)?;
+        let _ = app.emit(MEETING_UPDATED, &updated.meta);
+        Ok(updated)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn merge_segment(
+pub async fn merge_segment(
     app: AppHandle,
-    state: State<AppState>,
+    state: State<'_, AppState>,
     id: String,
     index: usize,
 ) -> Res<MeetingDetail> {
-    let _claim = state.jobs.begin_transcript_edit(&id).map_err(err)?;
-    state.library.merge_segment(&id, index).map_err(err)?;
-    let updated = detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)?;
-    let _ = app.emit(MEETING_UPDATED, &updated.meta);
-    Ok(updated)
+    let state = state.inner().clone();
+    blocking(move || {
+        let _claim = state.jobs.begin_transcript_edit(&id).map_err(err)?;
+        state.library.merge_segment(&id, index).map_err(err)?;
+        let updated = detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)?;
+        let _ = app.emit(MEETING_UPDATED, &updated.meta);
+        Ok(updated)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -887,33 +1258,25 @@ pub async fn retry_segment(
     if is_recording(&state, &id) {
         return Err("Stop the recording first.".into());
     }
-    if state.library.load(&id).map_err(err)?.audio_file.is_empty() {
-        return Err(library::NO_IMPORTED_AUDIO.into());
-    }
     let claim = state.jobs.begin_transcript_edit(&id).map_err(err)?;
-    let library = state.library.clone();
+    let state = state.inner().clone();
     let asr = lock(&state.asr).clone();
-    let settings = current_settings();
-    let (clip_id, clip_settings) = (id.clone(), settings.clone());
-    tauri::async_runtime::spawn_blocking(move || {
+    blocking(move || {
         let _claim = claim;
+        let lease = state.engines.acquire();
+        let settings = current_settings();
         retranscribe_clip(
-            &library,
-            &clip_id,
+            &state.library,
+            &id,
             index,
             hint.as_deref(),
-            &clip_settings,
-            || {
-                let store = ModelStore::new(ModelStore::default_dir())?;
-                let (engine, _) = setup::load_asr(&store, &asr)?;
-                Ok(engine)
-            },
+            &settings,
+            || Ok(setup::load_asr(&state.store, &asr, &lease)?.0),
         )
+        .map_err(err)?;
+        detail(&state.library, &state.jobs, &settings, &id).map_err(err)
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(err)?;
-    detail(&state.library, &state.jobs, &settings, &id).map_err(err)
 }
 
 fn retranscribe_clip(
@@ -922,7 +1285,7 @@ fn retranscribe_clip(
     index: usize,
     hint: Option<&str>,
     settings: &Settings,
-    load_asr: impl FnOnce() -> anyhow::Result<Box<dyn AsrEngine>>,
+    load_asr: impl FnOnce() -> anyhow::Result<Arc<dyn AsrEngine>>,
 ) -> anyhow::Result<()> {
     let meta = library.load(id)?;
     ensure!(!meta.audio_file.is_empty(), library::NO_IMPORTED_AUDIO);
@@ -938,13 +1301,14 @@ fn retranscribe_clip(
         Some(path) if segment.speaker != OWNER_LABEL => path,
         _ => library.audio_path(&meta),
     };
-    let pcm = audio::load_16k(&path).context("Could not open the clip audio")?;
-    let clips = clips_for_span(
-        segment.start,
-        segment.end,
-        audio::seconds(pcm.len()),
-        &ClipConfig::default(),
-    );
+    let duration = hound::WavReader::open(&path)
+        .ok()
+        .and_then(|reader| {
+            let rate = reader.spec().sample_rate;
+            (rate > 0).then(|| f64::from(reader.duration()) / f64::from(rate))
+        })
+        .unwrap_or(transcript.audio.duration_s.max(segment.end));
+    let clips = clips_for_span(segment.start, segment.end, duration, &ClipConfig::default());
     ensure!(!clips.is_empty(), "There is no audio in this segment.");
     let mut options = settings.asr_options();
     options.glossary.extend(
@@ -958,10 +1322,21 @@ fn retranscribe_clip(
     let cancel = CancelToken::default();
     let mut parts = Vec::new();
     for clip in clips {
-        let samples = audio::slice(&pcm, clip.start, clip.end);
-        let text = asr.transcribe(samples, &options, &cancel)?;
-        if !filters::is_hallucination(&text) {
-            parts.push(text.trim().to_owned());
+        let (samples, rate) = export::read_audio_range(&path, clip.start, clip.end)
+            .context("Could not open the clip audio")?;
+        if samples.is_empty() {
+            continue;
+        }
+        let mut samples = if rate == audio::SAMPLE_RATE {
+            samples
+        } else {
+            audio::resample(&samples, rate, audio::SAMPLE_RATE)?
+        };
+        samples
+            .truncate((ClipConfig::default().max_len_s * f64::from(audio::SAMPLE_RATE)) as usize);
+        let text = asr.transcribe(&samples, &options, &cancel)?;
+        if let Some(text) = filters::clean_transcription(&text) {
+            parts.push(text);
         }
     }
     ensure!(
@@ -972,20 +1347,25 @@ fn retranscribe_clip(
 }
 
 #[tauri::command]
-pub fn delete_meeting(state: State<AppState>, id: String) -> Res<()> {
-    if is_recording(&state, &id) {
-        return Err("Stop the recording first.".into());
-    }
-    if state.jobs.is_busy(&id) {
-        return Err("Cancel the transcription first.".into());
-    }
-    state.library.delete(&id).map_err(err)
+pub async fn delete_meeting(state: State<'_, AppState>, id: String) -> Res<()> {
+    let state = state.inner().clone();
+    blocking(move || {
+        if is_recording(&state, &id) {
+            return Err("Stop the recording first.".into());
+        }
+        state.jobs.delete_meeting(&id).map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn delete_audio(state: State<AppState>, id: String) -> Res<MeetingView> {
-    let meta = state.library.delete_audio(&id).map_err(err)?;
-    Ok(meta.into())
+pub async fn delete_audio(state: State<'_, AppState>, id: String) -> Res<MeetingView> {
+    let state = state.inner().clone();
+    blocking(move || {
+        let meta = state.jobs.delete_audio(&id).map_err(err)?;
+        Ok(meta.into())
+    })
+    .await
 }
 
 fn current_settings() -> Settings {
@@ -993,122 +1373,80 @@ fn current_settings() -> Settings {
 }
 
 #[tauri::command]
-pub fn get_settings() -> Settings {
-    current_settings()
+pub async fn get_settings() -> Settings {
+    tauri::async_runtime::spawn_blocking(current_settings)
+        .await
+        .unwrap_or_default()
 }
 
 /// Changes only the retention period; the next daily deletion run uses it.
 #[tauri::command]
-pub fn set_retention(retention: Retention) -> Res<Settings> {
-    Settings::update(&Settings::default_path(), |settings| {
-        settings.retention = retention;
+pub async fn set_retention(retention: Retention) -> Res<Settings> {
+    blocking(move || {
+        Settings::update(&Settings::default_path(), |settings| {
+            settings.retention = retention;
+        })
+        .map_err(err)
     })
-    .map_err(err)
+    .await
 }
 
-impl AppState {
-    fn replace_asr(&self, current: &mut setup::Asr, next: setup::Asr) {
-        if *current != next {
-            *current = next;
-            self.jobs.reload_engines();
-        }
-    }
-
-    fn save_preferences(&self, path: &Path, settings: Settings) -> Res<Settings> {
-        let mut asr = lock(&self.asr);
-        let settings = settings.save_preferences(path).map_err(err)?;
-        self.replace_asr(
-            &mut asr,
-            setup::Asr::from_env(&settings, self.secrets.as_ref()),
-        );
-        Ok(settings)
-    }
-
-    fn update_key(&self, path: &Path, key: Option<&str>) -> Res<()> {
-        let mut asr = lock(&self.asr);
-        let next = setup::Asr::update_key(&Settings::load(path), self.secrets.as_ref(), key)
-            .map_err(err)?;
-        self.replace_asr(&mut asr, next);
-        Ok(())
-    }
+#[tauri::command]
+pub async fn save_settings(settings: Settings) -> Res<Settings> {
+    blocking(move || {
+        settings
+            .save_preferences(&Settings::default_path())
+            .map_err(err)
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn save_settings(state: State<AppState>, settings: Settings) -> Res<Settings> {
-    state.save_preferences(&Settings::default_path(), settings)
+#[tauri::command]
+pub async fn list_audio_devices() -> Res<AudioDevices> {
+    blocking(move || recorder::list_audio_devices().map_err(err)).await
 }
 
-#[tauri::command(async)]
-pub fn set_api_key(state: State<AppState>, key: String) -> Res<()> {
-    state.update_key(&Settings::default_path(), Some(&key))
-}
-
-#[tauri::command(async)]
-pub fn clear_api_key(state: State<AppState>) -> Res<()> {
-    state.update_key(&Settings::default_path(), None)
-}
-
-#[tauri::command(async)]
-pub fn list_audio_devices() -> Res<AudioDevices> {
-    recorder::list_audio_devices().map_err(err)
-}
-
-fn notes_key(base_url: &ApiBaseUrl, secrets: &dyn SecretStore) -> anyhow::Result<String> {
-    let (key, _) = key_with_fallback(base_url, stored_key(base_url, secrets), |name| {
-        std::env::var(name).ok()
-    });
-    ensure!(
-        !base_url.is_openrouter() || !key.is_empty(),
-        "Set an OpenRouter API key to use OpenRouter for notes."
-    );
-    Ok(key)
+fn env_trimmed(read_env: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    read_env(name)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn resolve_notes_endpoint(
-    settings: &Settings,
     asr: &setup::Asr,
-    secrets: &dyn SecretStore,
+    read_env: impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<(ApiBaseUrl, String, String)> {
-    let model = nonblank(settings.notes_model.as_deref());
-    if let Some(url) = nonblank(settings.notes_api_base_url.as_deref()) {
-        let base_url = ApiBaseUrl::parse(url)?;
-        ensure!(
-            !base_url.is_loopback() || model.is_some(),
-            "Choose a local notes model in Settings (or click Detect models)."
-        );
-        let key = notes_key(&base_url, secrets)?;
-        return Ok((base_url, key, model.unwrap_or(NOTES_MODEL).into()));
-    }
+    let override_model = env_trimmed(&read_env, NOTES_MODEL_ENV);
+    let pick_model = |base_url: &ApiBaseUrl| {
+        override_model
+            .as_deref()
+            .filter(|model| base_url.is_loopback() || NOTES_MODELS.contains(model))
+            .unwrap_or_else(|| default_notes_model(base_url))
+            .to_owned()
+    };
     match asr {
-        setup::Asr::Remote {
-            base_url, api_key, ..
-        } => {
-            let model = model
-                .filter(|model| base_url.is_loopback() || NOTES_MODELS.contains(model))
-                .unwrap_or(NOTES_MODEL);
-            Ok((base_url.clone(), api_key.clone(), model.into()))
+        setup::Asr::Remote { base_url, api_key } => {
+            Ok((base_url.clone(), api_key.clone(), pick_model(base_url)))
         }
-        setup::Asr::Local => anyhow::bail!(
-            "Notes need an OpenRouter API key, a self-hosted API base URL, or a local notes server (such as Ollama or LM Studio) in Settings."
-        ),
+        setup::Asr::Local => {
+            if let Some(api_key) = env_trimmed(&read_env, OPENAI_API_KEY_ENV) {
+                let base_url = ApiBaseUrl::openai();
+                let model = pick_model(&base_url);
+                return Ok((base_url, api_key, model));
+            }
+            if let Some(api_key) = env_trimmed(&read_env, OPENROUTER_API_KEY_ENV) {
+                let base_url = ApiBaseUrl::default();
+                let model = pick_model(&base_url);
+                return Ok((base_url, api_key, model));
+            }
+            anyhow::bail!("Notes require OPENAI_API_KEY or OPENROUTER_API_KEY in .env.")
+        }
         setup::Asr::Unavailable(error) => anyhow::bail!("{error}"),
     }
 }
 
 fn should_redact_notes(settings: &Settings, base_url: &ApiBaseUrl) -> bool {
     settings.redact_pii_for_cloud && !base_url.is_loopback()
-}
-
-#[tauri::command]
-pub async fn list_notes_models(state: State<'_, AppState>, base_url: String) -> Res<Vec<String>> {
-    let base_url = ApiBaseUrl::parse(&base_url).map_err(|e| e.to_string())?;
-    let secrets = Arc::clone(&state.secrets);
-    tauri::async_runtime::spawn_blocking(move || {
-        let key = notes_key(&base_url, secrets.as_ref()).map_err(err)?;
-        OpenRouterLlm::list_models(&base_url, &key).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 fn unix_now() -> u64 {
@@ -1118,72 +1456,176 @@ fn unix_now() -> u64 {
 }
 
 /// For the first-launch notice: how many meetings would lose their audio now, per period.
-#[tauri::command(async)]
-pub fn retention_notice_counts(state: State<'_, AppState>) -> BTreeMap<Retention, usize> {
-    state.library.audio_due_counts(unix_now())
+#[tauri::command]
+pub async fn retention_notice_counts(
+    state: State<'_, AppState>,
+) -> Res<BTreeMap<Retention, usize>> {
+    let library = state.library.clone();
+    blocking(move || Ok(library.audio_due_counts(unix_now()))).await
 }
 
 /// Deletes the due audio right away: the daily run has already passed for this launch.
-#[tauri::command(async)]
-pub fn answer_retention_notice(
+#[tauri::command]
+pub async fn answer_retention_notice(
     app: AppHandle,
     state: State<'_, AppState>,
     retention: Retention,
 ) -> Res<Settings> {
-    let (settings, deleted) = state
-        .library
-        .answer_retention_notice(&Settings::default_path(), retention, unix_now())
+    let state = state.inner().clone();
+    blocking(move || {
+        let settings = Settings::update(&Settings::default_path(), |settings| {
+            settings.retention = retention;
+            settings.retention_notice_answered = true;
+        })
         .map_err(err)?;
-    for meta in deleted {
-        emit_updated(&app, &meta);
-    }
-    Ok(settings)
+        let deleted = state.jobs.delete_due_audio(&settings, unix_now());
+        for meta in deleted {
+            emit_updated(&app, &meta);
+        }
+        Ok(settings)
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn export_meeting(
+#[tauri::command]
+pub async fn pick_open_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    title: Option<String>,
+    filters: Option<Vec<FileFilter>>,
+) -> Res<Option<String>> {
+    let authorized = state.authorized_imports.clone();
+    blocking(move || {
+        let mut dialog = app.dialog().file();
+        if let Some(title) = title {
+            dialog = dialog.set_title(title);
+        }
+        if let Some(filters) = filters {
+            for filter in filters {
+                let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
+                dialog = dialog.add_filter(&filter.name, &extensions);
+            }
+        }
+        let Some(selected) = dialog.blocking_pick_file() else {
+            return Ok(None);
+        };
+        let path = selected
+            .into_path()
+            .map_err(|_| "The selected file cannot be accessed as a local path.".to_string())?;
+        authorize_import_path(&authorized, path)
+            .map(Some)
+            .map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn pick_save_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    title: Option<String>,
+    default_path: Option<String>,
+    filters: Option<Vec<FileFilter>>,
+) -> Res<Option<String>> {
+    let authorized = state.authorized_exports.clone();
+    let library_root = state.library.root().to_path_buf();
+    blocking(move || {
+        let mut dialog = app.dialog().file();
+        if let Some(title) = title {
+            dialog = dialog.set_title(title);
+        }
+        if let Some(default_path) = default_path {
+            dialog = dialog.set_file_name(default_path);
+        }
+        if let Some(filters) = filters {
+            for filter in filters {
+                let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
+                dialog = dialog.add_filter(&filter.name, &extensions);
+            }
+        }
+        let Some(selected) = dialog.blocking_save_file() else {
+            return Ok(None);
+        };
+        let path = selected.into_path().map_err(|_| {
+            "The selected destination cannot be accessed as a local path.".to_string()
+        })?;
+        authorize_export_path(&authorized, &library_root, path)
+            .map(Some)
+            .map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn export_meeting(
     state: State<'_, AppState>,
     id: String,
     format: Format,
     path: String,
 ) -> Res<()> {
-    let meta = state.library.load(&id).map_err(err)?;
-    let transcript = state
-        .library
-        .load_transcript(&id)
-        .map_err(err)?
-        .ok_or("This meeting has no transcript yet.")?;
-    let notes = exportable_notes(&state.library, &id);
-    let annotations = readable_annotations(&state.library, &id);
-    export::export(
-        &meta,
-        &transcript,
-        notes.as_ref().map(|n| &n.notes),
-        &annotations,
-        format,
-        Path::new(&path),
-    )
-    .map_err(err)
+    let state = state.inner().clone();
+    blocking(move || {
+        let dest = Path::new(&path);
+        take_authorized_export(
+            &state.authorized_exports,
+            state.library.root(),
+            dest,
+            format.extension(),
+        )
+        .map_err(err)?;
+        let meta = state.library.load(&id).map_err(err)?;
+        let transcript = state
+            .library
+            .load_transcript(&id)
+            .map_err(err)?
+            .ok_or("This meeting has no transcript yet.")?;
+        let notes = exportable_notes(&state.library, &id);
+        let annotations = readable_annotations(&state.library, &id);
+        export::export(
+            &meta,
+            transcript,
+            notes.as_ref().map(|n| &n.notes),
+            &annotations,
+            format,
+            dest,
+        )
+        .map_err(err)
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn export_audio_clip(
+#[tauri::command]
+pub async fn export_audio_clip(
     state: State<'_, AppState>,
     id: String,
     index: usize,
     path: String,
 ) -> Res<()> {
-    export::export_segment_clip(&state.library, &id, index, Path::new(&path)).map_err(err)
+    let state = state.inner().clone();
+    blocking(move || {
+        let dest = Path::new(&path);
+        take_authorized_export(&state.authorized_exports, state.library.root(), dest, "wav")
+            .map_err(err)?;
+        export::export_segment_clip(&state.library, &id, index, dest).map_err(err)
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn export_action_items_ics(
+#[tauri::command]
+pub async fn export_action_items_ics(
     state: State<'_, AppState>,
     path: String,
     meeting_id: Option<String>,
 ) -> Res<usize> {
-    export::export_action_items(&state.library, meeting_id.as_deref(), unix_now(), Path::new(&path))
-        .map_err(err)
+    let state = state.inner().clone();
+    blocking(move || {
+        let dest = Path::new(&path);
+        take_authorized_export(&state.authorized_exports, state.library.root(), dest, "ics")
+            .map_err(err)?;
+        export::export_action_items(&state.library, meeting_id.as_deref(), unix_now(), dest)
+            .map_err(err)
+    })
+    .await
 }
 
 struct NotesProvider<'a> {
@@ -1205,13 +1647,13 @@ fn make_notes(
     let transcript = lib
         .load_transcript(id)?
         .ok_or_else(|| anyhow::anyhow!("This meeting has no transcript yet."))?;
-    let named = library::named(&meta, &transcript);
+    let named = library::named(&meta, transcript);
     let MeetingAnnotations {
         scratchpad,
         live_markers,
         bookmarks,
         ..
-    } = readable_annotations(lib, id);
+    } = lib.load_annotations(id)?;
     let context = notes::AnnotationContext {
         scratchpad,
         live_markers: live_markers
@@ -1280,6 +1722,74 @@ fn notes_error(e: anyhow::Error) -> String {
     }
 }
 
+fn destination(base: &ApiBaseUrl) -> String {
+    if base.is_openai() {
+        "OpenAI".into()
+    } else if base.is_openrouter() {
+        "OpenRouter".into()
+    } else {
+        format!(
+            "{}://{}",
+            base.as_str().split_once(':').unwrap().0,
+            base.host()
+        )
+    }
+}
+
+#[tauri::command]
+pub fn notes_destination(state: State<AppState>) -> Option<String> {
+    resolve_notes_endpoint(&lock(&state.asr), |name| std::env::var(name).ok())
+        .ok()
+        .map(|(base, _, _)| destination(&base))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Generation {
+    Automatic,
+    Create,
+    Replace,
+}
+
+impl Generation {
+    fn check(
+        &self,
+        lib: &Library,
+        id: &str,
+        settings: &Settings,
+        base: &ApiBaseUrl,
+        consent: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            destination(base) == consent,
+            "The notes provider changed. Confirm the new destination."
+        );
+        if matches!(self, Self::Automatic) {
+            let meta = lib.load(id)?;
+            anyhow::ensure!(
+                settings.automatic_notes
+                    && meta.status == Status::Ready
+                    && meta.source == Source::Recorded
+                    && meta.consent_confirmed_at.is_some(),
+                "Automatic notes are unavailable for this recording."
+            );
+        }
+        if !matches!(self, Self::Replace) {
+            anyhow::ensure!(
+                lib.load_notes(id)?.is_none(),
+                "This meeting already has notes."
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+pub struct NotesRequest {
+    generation: Generation,
+    consent: String,
+}
+
 #[tauri::command]
 pub async fn generate_notes(
     app: AppHandle,
@@ -1288,17 +1798,19 @@ pub async fn generate_notes(
     lang: NotesLang,
     template: Option<NoteTemplate>,
     focus: Option<String>,
+    request: NotesRequest,
 ) -> Res<StoredNotes> {
-    let (asr, settings) = {
-        let asr = lock(&state.asr);
-        (asr.clone(), current_settings())
-    };
-    let secrets = Arc::clone(&state.secrets);
+    let asr = lock(&state.asr).clone();
     let claim = state.jobs.begin_notes(&id).map_err(err)?;
     let (library, job_id) = (state.library.clone(), id.clone());
-    // The OpenRouter client is blocking; on an async worker it panics in debug builds.
+    // The HTTP client is blocking; on an async worker it panics in debug builds.
     let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<StoredNotes> {
-        let (base_url, api_key, model) = resolve_notes_endpoint(&settings, &asr, secrets.as_ref())?;
+        let settings = current_settings();
+        let (base_url, api_key, model) =
+            resolve_notes_endpoint(&asr, |name| std::env::var(name).ok())?;
+        request
+            .generation
+            .check(&library, &job_id, &settings, &base_url, &request.consent)?;
         let llm = OpenRouterLlm::for_endpoint(&model, &base_url, &api_key)?
             .with_reasoning(NOTES_REASONING);
         make_notes(
@@ -1331,24 +1843,21 @@ pub async fn ask_meetings(
     state: State<'_, AppState>,
     question: String,
     meeting_id: Option<String>,
+    on_draft: Channel<String>,
 ) -> Res<QaAnswer> {
     if question.trim().is_empty() {
         return Err("Enter a question about your meetings.".into());
     }
-    let cancel = {
-        let mut asking = lock(&state.asking);
-        if asking.is_some() {
-            return Err("A question is already in progress.".into());
-        }
-        asking.insert(CancelToken::default()).clone()
-    };
+    let operation =
+        ActiveOperation::claim(&state.asking).ok_or("A question is already in progress.")?;
+    let cancel = operation.cancel.clone();
+    let worker_cancel = cancel.clone();
     let library = state.library.clone();
-    let (asr, settings) = {
-        let asr = lock(&state.asr);
-        (asr.clone(), current_settings())
-    };
-    let secrets = Arc::clone(&state.secrets);
+    let asr = lock(&state.asr).clone();
     let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<QaAnswer> {
+        let settings = current_settings();
+        let _operation = operation;
+        let cancel = worker_cancel;
         let (sources, searched_meetings) =
             qa::collect(&library, &question, meeting_id.as_deref(), &cancel)?;
         if cancel.is_cancelled() {
@@ -1358,26 +1867,31 @@ pub async fn ask_meetings(
             !sources.is_empty(),
             "No searchable meeting content was found."
         );
-        let (base_url, api_key, model) = resolve_notes_endpoint(&settings, &asr, secrets.as_ref())?;
+        let (base_url, api_key, model) =
+            resolve_notes_endpoint(&asr, |name| std::env::var(name).ok())?;
         let llm = OpenRouterLlm::for_endpoint(&model, &base_url, &api_key)?
-            .with_reasoning(base_url.is_openrouter() && NOTES_REASONING);
+            .with_reasoning(NOTES_REASONING);
         let terms = should_redact_notes(&settings, &base_url)
             .then_some(settings.redaction_terms.as_slice());
-        Ok(answer_question(
-            &question,
-            &sources,
-            searched_meetings,
-            &llm,
-            &model,
-            terms,
-            &cancel,
+        Ok(answer_question_streaming(
+            &QaRequest {
+                question: &question,
+                sources: &sources,
+                searched_meetings,
+                llm: &llm,
+                model: &model,
+                redaction_terms: terms,
+                cancel: &cancel,
+            },
+            &mut |draft| {
+                if !cancel.is_cancelled() {
+                    let _ = on_draft.send(draft.to_owned());
+                }
+            },
         )?)
     })
     .await;
-    let cancelled = lock(&state.asking)
-        .take()
-        .is_some_and(|token| token.is_cancelled());
-    if cancelled {
+    if cancel.is_cancelled() {
         return Err(annotator_core::Error::Cancelled.to_string());
     }
     result.map_err(|e| e.to_string())?.map_err(err)
@@ -1391,20 +1905,19 @@ pub fn cancel_ask(state: State<AppState>) {
 }
 
 #[tauri::command]
-pub fn save_notes(state: State<AppState>, id: String, notes: Notes) -> Res<StoredNotes> {
-    state.library.edit_notes(&id, notes).map_err(err)
+pub async fn save_notes(state: State<'_, AppState>, id: String, notes: Notes) -> Res<StoredNotes> {
+    let state = state.inner().clone();
+    blocking(move || state.jobs.save_notes(&id, notes).map_err(err)).await
 }
 
-#[tauri::command(async)]
-pub fn save_annotations(
+#[tauri::command]
+pub async fn save_annotations(
     state: State<'_, AppState>,
     id: String,
     annotations: MeetingAnnotations,
 ) -> Res<MeetingAnnotations> {
-    state
-        .library
-        .save_annotations(&id, &annotations)
-        .map_err(err)
+    let state = state.inner().clone();
+    blocking(move || state.jobs.save_annotations(&id, &annotations).map_err(err)).await
 }
 
 #[cfg(target_os = "macos")]
@@ -1430,31 +1943,38 @@ fn run_settings_command(command: &mut std::process::Command) -> Res<()> {
 }
 
 #[tauri::command]
-pub fn open_logs_folder() -> Res<()> {
-    log::open_folder().map_err(|e| e.to_string())
+pub async fn open_logs_folder() -> Res<()> {
+    blocking(move || log::open_folder().map_err(|e| e.to_string())).await
 }
 
 #[tauri::command]
-pub fn open_mic_settings() -> Res<()> {
-    #[cfg(target_os = "macos")]
-    let result = open_macos_privacy_settings("Privacy_Microphone");
-    #[cfg(target_os = "windows")]
-    let result = open_windows_settings("ms-settings:privacy-microphone");
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let result =
-        Err("Open your desktop settings and check microphone access for Meeting Annotator.".into());
-    result
+pub async fn open_mic_settings() -> Res<()> {
+    blocking(move || {
+        #[cfg(target_os = "macos")]
+        let result = open_macos_privacy_settings("Privacy_Microphone");
+        #[cfg(target_os = "windows")]
+        let result = open_windows_settings("ms-settings:privacy-microphone");
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let result = Err(
+            "Open your desktop settings and check microphone access for Meeting Annotator.".into(),
+        );
+        result
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn open_system_audio_settings() -> Res<()> {
-    #[cfg(target_os = "macos")]
-    let result = open_macos_privacy_settings("Privacy_ScreenCapture");
-    #[cfg(target_os = "windows")]
-    let result = open_windows_settings("ms-settings:sound");
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let result = Err("Open your desktop sound settings to check your audio output.".into());
-    result
+pub async fn open_system_audio_settings() -> Res<()> {
+    blocking(move || {
+        #[cfg(target_os = "macos")]
+        let result = open_macos_privacy_settings("Privacy_ScreenCapture");
+        #[cfg(target_os = "windows")]
+        let result = open_windows_settings("ms-settings:sound");
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let result = Err("Open your desktop sound settings to check your audio output.".into());
+        result
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1514,7 +2034,7 @@ mod tests {
             _: &CancelToken,
         ) -> annotator_core::Result<String> {
             assert_eq!(opts.lang, annotator_core::asr::Lang::Auto);
-            assert_eq!(opts.glossary, ["existing", "Dina", "API"]);
+            assert_eq!(opts.glossary, ["Dina", "API"]);
             assert!(
                 samples
                     .iter()
@@ -1532,7 +2052,6 @@ mod tests {
     fn clip_settings() -> Settings {
         Settings {
             asr_lang: "auto".into(),
-            glossary: vec!["existing".into()],
             ..Settings::default()
         }
     }
@@ -1541,8 +2060,8 @@ mod tests {
         mean: f32,
         result: &'static str,
         calls: &Arc<Mutex<Vec<usize>>>,
-    ) -> Box<dyn AsrEngine> {
-        Box::new(ClipAsr {
+    ) -> Arc<dyn AsrEngine> {
+        Arc::new(ClipAsr {
             mean,
             result,
             calls: calls.clone(),
@@ -1795,6 +2314,43 @@ mod tests {
     }
 
     #[test]
+    fn automatic_notes_require_consent_and_never_replace_manual_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path());
+        let mut meta = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let id = &meta.id;
+        let base = ApiBaseUrl::openai();
+        let settings = Settings::default();
+        let check = |settings: &Settings, provider: &str| {
+            Generation::Automatic.check(&lib, id, settings, &base, provider)
+        };
+        assert!(check(&settings, "OpenAI").is_err());
+        meta.consent_confirmed_at = Some(1);
+        lib.save(&meta).unwrap();
+        assert!(check(&settings, "OpenRouter").is_err());
+        assert!(
+            check(
+                &Settings {
+                    automatic_notes: false,
+                    ..Settings::default()
+                },
+                "OpenAI"
+            )
+            .is_err()
+        );
+        check(&settings, "OpenAI").unwrap();
+        let jobs = idle_jobs(&lib);
+        lib.save_transcript(id, &library::tests::transcript(&["spk0"]))
+            .unwrap();
+        let manual = jobs.save_notes(id, library::tests::sample_notes()).unwrap();
+        let _claim = jobs.begin_notes(id).unwrap();
+        assert!(check(&settings, "OpenAI").is_err());
+        assert_eq!(lib.load_notes(id).unwrap(), Some(manual));
+    }
+
+    #[test]
     fn notes_privacy_uses_the_resolved_endpoint_and_persists_the_count() {
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::new(dir.path());
@@ -1817,7 +2373,7 @@ mod tests {
             (ApiBaseUrl::parse("http://localhost:11434/v1").unwrap(), 0),
             (ApiBaseUrl::parse("http://[::1]:1234/v1").unwrap(), 0),
             (
-                ApiBaseUrl::parse("http://models.internal:8000/v1").unwrap(),
+                ApiBaseUrl::parse("https://models.internal:8000/v1").unwrap(),
                 3,
             ),
         ] {
@@ -1953,6 +2509,10 @@ mod tests {
         .unwrap();
 
         let stored = make_test_notes(&lib, &m.id, NotesLang::En, &GroundedLlm, "model").unwrap();
+        assert_eq!(
+            lib.load_annotations(&m.id).unwrap().scratchpad,
+            "Confirm rollout dates"
+        );
         assert_eq!(stored.notes.decision_sources, [vec![0]]);
         assert_eq!(stored.notes.action_items[0].sources, [1]);
         assert_eq!(stored.notes.topics[0].sources, [0, 1]);
@@ -2036,178 +2596,85 @@ mod tests {
         use serde_json::json;
 
         let describe = |asr| serde_json::to_value(ProcessingInfo::for_asr(&asr).unwrap()).unwrap();
+        assert_eq!(describe(setup::Asr::Local), json!({"provider": "Local"}));
         assert_eq!(
-            describe(setup::Asr::Local),
-            json!({"provider": "Local", "api_key_stored": false, "api_key_source": "none"}),
+            describe(setup::Asr::Remote {
+                base_url: ApiBaseUrl::openai(),
+                api_key: "sk-test".into(),
+            }),
+            json!({"provider": "OpenAI"}),
         );
         assert_eq!(
             describe(setup::Asr::Remote {
                 base_url: ApiBaseUrl::default(),
                 api_key: "unused-test-key".into(),
-                key_source: ApiKeySource::Keychain,
             }),
-            json!({"provider": "OpenRouter", "api_key_stored": true, "api_key_source": "keychain"}),
+            json!({"provider": "OpenRouter"}),
         );
         assert_eq!(
             describe(setup::Asr::Remote {
-                base_url: ApiBaseUrl::parse("http://model.internal:8080/private/v1").unwrap(),
+                base_url: ApiBaseUrl::parse("https://model.internal:8080/private/v1").unwrap(),
                 api_key: "unused-test-key".into(),
-                key_source: ApiKeySource::Env,
             }),
-            json!({"provider": "Self-hosted", "host": "model.internal:8080", "api_key_stored": false, "api_key_source": "env"}),
+            json!({"provider": "Self-hosted", "host": "model.internal:8080"}),
         );
         assert!(ProcessingInfo::for_asr(&setup::Asr::Unavailable("invalid URL".into())).is_err());
     }
 
     #[test]
-    fn local_transcription_can_use_an_independent_loopback_notes_server() {
-        use crate::secrets::tests::MemoryStore;
-        let secrets = MemoryStore::default();
-        let settings = Settings {
-            notes_api_base_url: Some(" http://localhost:11434/v1/ ".into()),
-            notes_model: Some(" gemma3:27b ".into()),
-            ..Settings::default()
-        };
-        let (url, key, model) =
-            resolve_notes_endpoint(&settings, &setup::Asr::Local, &secrets).unwrap();
-        assert_eq!(url.as_str(), "http://localhost:11434/v1");
-        assert_eq!(model, "gemma3:27b");
-        assert!(OpenRouterLlm::for_endpoint(&model, &url, &key).is_ok());
-
-        let settings = Settings {
-            notes_model: Some("  ".into()),
-            ..settings
+    fn notes_endpoint_uses_developer_provider_and_defaults_to_gpt_6_luna_on_openai() {
+        let openai_asr = setup::Asr::Remote {
+            base_url: ApiBaseUrl::openai(),
+            api_key: "sk-test".into(),
         };
         assert_eq!(
-            resolve_notes_endpoint(&settings, &setup::Asr::Local, &secrets)
-                .unwrap_err()
-                .to_string(),
-            "Choose a local notes model in Settings (or click Detect models)."
+            resolve_notes_endpoint(&openai_asr, |_| None).unwrap(),
+            (ApiBaseUrl::openai(), "sk-test".into(), "gpt-6-luna".into())
         );
-    }
 
-    #[test]
-    fn a_blank_notes_url_reuses_the_active_transcription_endpoint_and_key() {
-        use crate::secrets::tests::MemoryStore;
-        let secrets = MemoryStore::default();
-        let mut settings = Settings {
-            notes_api_base_url: Some(" ".into()),
-            ..Settings::default()
-        };
-        let error = resolve_notes_endpoint(&settings, &setup::Asr::Local, &secrets).unwrap_err();
-        assert!(error.to_string().contains("local notes server"));
-        for url in [
-            ApiBaseUrl::default(),
-            ApiBaseUrl::parse("http://models.internal:8000/v1").unwrap(),
-            ApiBaseUrl::parse("http://127.0.0.1:8000/v1").unwrap(),
-        ] {
-            let asr = setup::Asr::Remote {
-                base_url: url.clone(),
-                api_key: "active-test-key".into(),
-                key_source: ApiKeySource::Env,
-            };
-            for (model, expected) in [
-                (None, NOTES_MODEL),
-                (Some(NOTES_MODELS[1]), NOTES_MODELS[1]),
-                (
-                    Some("gemma3:27b"),
-                    if url.is_loopback() {
-                        "gemma3:27b"
-                    } else {
-                        NOTES_MODEL
-                    },
-                ),
-            ] {
-                settings.notes_model = model.map(str::to_owned);
-                assert_eq!(
-                    resolve_notes_endpoint(&settings, &asr, &secrets).unwrap(),
-                    (url.clone(), "active-test-key".into(), expected.into())
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn independent_openrouter_notes_use_the_openrouter_credential() {
-        use crate::secrets::{Account, tests::MemoryStore};
-        let secrets = MemoryStore::default();
-        secrets
-            .set(Account::OpenRouter, " notes-test-key ")
-            .unwrap();
-        secrets.set(Account::SelfHosted, "other-test-key").unwrap();
-        let url = ApiBaseUrl::default();
-        let settings = Settings {
-            notes_api_base_url: Some(url.as_str().into()),
-            ..Settings::default()
+        let openrouter_asr = setup::Asr::Remote {
+            base_url: ApiBaseUrl::default(),
+            api_key: "or-test".into(),
         };
         assert_eq!(
-            resolve_notes_endpoint(&settings, &setup::Asr::Local, &secrets).unwrap(),
-            (url, "notes-test-key".into(), NOTES_MODEL.into())
-        );
-    }
-
-    #[test]
-    fn settings_and_key_changes_update_processing_without_serializing_the_key() {
-        use crate::secrets::{Account, tests::MemoryStore};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let library = Library::new(dir.path().join("meetings"));
-        let state = AppState {
-            jobs: idle_jobs(&library),
-            library,
-            store: ModelStore::new(dir.path().join("models")).unwrap(),
-            asr: Arc::new(Mutex::new(setup::Asr::Local)),
-            secrets: Arc::new(MemoryStore::default()),
-            recording: Mutex::new(None),
-            downloading: Mutex::new(None),
-            asking: Mutex::new(None),
-            hud_restore: Mutex::new(None),
-        };
-        let status =
-            || serde_json::to_value(ProcessingInfo::for_asr(&lock(&state.asr)).unwrap()).unwrap();
-        assert_eq!(status()["provider"], "Local");
-        let settings = state
-            .save_preferences(
-                &path,
-                Settings {
-                    api_base_url: Some("http://first.internal/v1".into()),
-                    ..Settings::default()
-                },
+            resolve_notes_endpoint(&openrouter_asr, |_| None).unwrap(),
+            (
+                ApiBaseUrl::default(),
+                "or-test".into(),
+                annotator_core::notes::openrouter::NOTES_MODEL.into()
             )
-            .unwrap();
-        assert_eq!(status()["host"], "first.internal");
-        state
-            .update_key(&path, Some("  test-private-key  "))
-            .unwrap();
-        assert_eq!(status()["api_key_source"], "keychain");
-        assert_eq!(status()["api_key_stored"], true);
+        );
         assert_eq!(
-            state.secrets.get(Account::SelfHosted).unwrap().as_deref(),
-            Some("test-private-key")
-        );
-        assert!(state.secrets.get(Account::OpenRouter).unwrap().is_none());
-
-        state
-            .save_preferences(
-                &path,
-                Settings {
-                    api_base_url: Some("http://second.internal/v1".into()),
-                    ..settings
-                },
+            resolve_notes_endpoint(&openai_asr, |name| {
+                (name == NOTES_MODEL_ENV).then(|| "gpt-5.6-luna".into())
+            })
+            .unwrap(),
+            (
+                ApiBaseUrl::openai(),
+                "sk-test".into(),
+                "gpt-5.6-luna".into()
             )
-            .unwrap();
-        assert_eq!(status()["host"], "second.internal");
-        assert_eq!(status()["api_key_source"], "keychain");
-        assert!(!status().to_string().contains("test-private-key"));
-        assert!(
-            !fs::read_to_string(&path)
-                .unwrap()
-                .contains("test-private-key")
         );
+        assert_eq!(
+            resolve_notes_endpoint(&setup::Asr::Local, |name| {
+                (name == OPENAI_API_KEY_ENV).then(|| "sk-notes".into())
+            })
+            .unwrap(),
+            (ApiBaseUrl::openai(), "sk-notes".into(), "gpt-6-luna".into())
+        );
+        assert!(resolve_notes_endpoint(&setup::Asr::Local, |_| None).is_err());
+    }
 
-        state.update_key(&path, None).unwrap();
-        assert_eq!(status()["api_key_stored"], false);
-        assert!(state.secrets.get(Account::SelfHosted).unwrap().is_none());
+    #[test]
+    fn a_panicking_operation_releases_its_slot() {
+        let slot = Arc::new(Mutex::new(None));
+        let result = std::panic::catch_unwind(|| {
+            let _operation = ActiveOperation::claim(&slot).unwrap();
+            assert!(ActiveOperation::claim(&slot).is_none());
+            panic!("fixture");
+        });
+        assert!(result.is_err());
+        assert!(ActiveOperation::claim(&slot).is_some());
     }
 
     #[test]
@@ -2361,7 +2828,15 @@ mod tests {
             (Format::Docx, "out.docx"),
         ] {
             let path = dir.path().join(name);
-            export::export(&meta, &t, Some(&notes.notes), &d.annotations, format, &path).unwrap();
+            export::export(
+                &meta,
+                t.clone(),
+                Some(&notes.notes),
+                &d.annotations,
+                format,
+                &path,
+            )
+            .unwrap();
             assert!(fs::metadata(&path).unwrap().len() > 0, "{name}");
         }
     }
@@ -2436,7 +2911,7 @@ mod tests {
             let path = dir.path().join(format!("{format:?}"));
             export::export(
                 &meta,
-                &transcript,
+                transcript.clone(),
                 Some(&notes.notes),
                 &annotation,
                 format,
@@ -2539,5 +3014,139 @@ mod tests {
         assert_eq!(at(&Settings::default()), None);
         lib.delete_audio(&m.id).unwrap();
         assert_eq!(at(&answered(Retention::Days30)), None);
+    }
+
+    #[test]
+    fn export_authorization_consumes_paths_enforces_extensions_and_blocks_app_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path().join("meeting-annotator");
+        let library_root = app_data.join("meetings");
+        fs::create_dir_all(&library_root).unwrap();
+        let outside = dir.path().join("exports");
+        fs::create_dir_all(&outside).unwrap();
+        let authorized = Mutex::new(AuthorizedPaths::default());
+
+        let md_path = outside.join("notes.MD");
+        assert!(take_authorized_export(&authorized, &library_root, &md_path, "md").is_err());
+
+        for blocked in [
+            app_data.join("settings.json"),
+            library_root.join("out.md"),
+            outside.join("../meeting-annotator/out.md"),
+        ] {
+            assert!(authorize_export_path(&authorized, &library_root, blocked).is_err());
+        }
+
+        let granted = authorize_export_path(&authorized, &library_root, md_path.clone()).unwrap();
+        assert_eq!(Path::new(&granted), md_path);
+        take_authorized_export(
+            &authorized,
+            &library_root,
+            &md_path,
+            Format::Markdown.extension(),
+        )
+        .unwrap();
+        assert!(take_authorized_export(&authorized, &library_root, &md_path, "md").is_err());
+
+        for (name, expected, wrong) in [
+            ("out.json", Format::Json.extension(), "md"),
+            ("out.docx", Format::Docx.extension(), "json"),
+            ("out.html", Format::Html.extension(), "md"),
+            ("clip.wav", "wav", "ics"),
+            ("actions.ics", "ics", "wav"),
+        ] {
+            let path = outside.join(name);
+            authorize_export_path(&authorized, &library_root, path.clone()).unwrap();
+            assert!(take_authorized_export(&authorized, &library_root, &path, wrong).is_err());
+            authorize_export_path(&authorized, &library_root, path.clone()).unwrap();
+            take_authorized_export(&authorized, &library_root, &path, expected).unwrap();
+        }
+    }
+
+    #[test]
+    fn import_authorization_is_bounded_single_use_and_rejects_unauthorized_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let authorized = Mutex::new(AuthorizedPaths::default());
+        let first = dir.path().join("first.wav");
+        fs::write(&first, b"wav").unwrap();
+        assert!(take_authorized_import(&authorized, &first).is_err());
+
+        authorize_import_path(&authorized, first.clone()).unwrap();
+        take_authorized_import(&authorized, &first).unwrap();
+        assert!(take_authorized_import(&authorized, &first).is_err());
+
+        for i in 0..=MAX_AUTHORIZED_PATHS {
+            let path = dir.path().join(format!("file-{i}.wav"));
+            authorize_import_path(&authorized, path).unwrap();
+        }
+        assert!(take_authorized_import(&authorized, &dir.path().join("file-0.wav")).is_err());
+        take_authorized_import(
+            &authorized,
+            &dir.path().join(format!("file-{MAX_AUTHORIZED_PATHS}.wav")),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let invalid = PathBuf::from(OsStr::from_bytes(b"/tmp/bad-\xff.wav"));
+            assert!(authorize_import_path(&authorized, invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn import_audio_rejects_unsupported_extensions_directories_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("meetings"));
+        let jobs = idle_jobs(&lib);
+
+        for name in ["clip.opus", "clip.webm", "noext"] {
+            let path = dir.path().join(name);
+            fs::write(&path, b"data").unwrap();
+            assert!(import_audio_file(&lib, &jobs, &path).is_err(), "{name}");
+        }
+
+        let subdir = dir.path().join("folder.wav");
+        fs::create_dir(&subdir).unwrap();
+        assert!(import_audio_file(&lib, &jobs, &subdir).is_err());
+
+        let huge = dir.path().join("huge.wav");
+        fs::File::create(&huge)
+            .unwrap()
+            .set_len(MAX_AUDIO_IMPORT_BYTES + 1)
+            .unwrap();
+        assert!(
+            import_audio_file(&lib, &jobs, &huge)
+                .unwrap_err()
+                .to_string()
+                .contains("4 GiB")
+        );
+        assert!(lib.list().unwrap().is_empty());
+
+        let valid = dir.path().join("meeting.wav");
+        sample_wav(&valid, 0.25, 1);
+        let meta = import_audio_file(&lib, &jobs, &valid).unwrap();
+        assert_eq!(meta.title, "meeting");
+        assert!(lib.audio_path(&meta).is_file());
+    }
+
+    #[test]
+    fn starting_recording_guard_releases_slot_on_drop_and_panic() {
+        let slot = Arc::new(Mutex::new(RecordingSlot::Idle));
+        let claim = StartingRecording::claim(&slot).unwrap();
+        assert!(StartingRecording::claim(&slot).is_err());
+        assert!(lock(&slot).take_active().is_none());
+        assert!(!lock(&slot).is_idle());
+        drop(claim);
+        assert!(lock(&slot).is_idle());
+
+        let panicked = std::panic::catch_unwind(|| {
+            let _claim = StartingRecording::claim(&slot).unwrap();
+            panic!("device open failed");
+        });
+        assert!(panicked.is_err());
+        assert!(lock(&slot).is_idle());
+        assert!(StartingRecording::claim(&slot).is_ok());
     }
 }

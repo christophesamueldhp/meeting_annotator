@@ -1,13 +1,9 @@
-# Only open-weight models, enforced by allowlists
+# Allowlisted remote models, amended to include OpenAI and `.env` configuration
 
-The app uses open-weight models for transcription and notes so the same models can be served on a self-hosted endpoint. On 2026-09-26 we chose OpenRouter as the hosted provider alongside local transcription.
+On 2026-09-26 we initially restricted remote transcription and notes to open-weight models on OpenRouter alongside local Whisper so the same models could run on a self-hosted endpoint. We later amended this decision to add OpenAI as the default hosted provider when `OPENAI_API_KEY` is set, while keeping OpenRouter, local Whisper, and self-hosted OpenAI-compatible servers supported.
 
-OpenRouter and self-hosted transcription use `TRANSCRIPTION_MODELS` and `ALLOWED_MODELS`. OpenRouter and remote self-hosted notes use the strict `NOTES_MODELS` allowlist. Only notes servers on loopback hosts `localhost`, `127.0.0.1`, and `::1` accept user-chosen locally installed model tags. This lets Ollama and LM Studio use their installed model IDs. Loopback requests connect directly without a proxy.
+Remote transcription accepts only models in `TRANSCRIPTION_MODELS` (`whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `gpt-transcribe`, `openai/whisper-large-v3`, `openai/whisper-large-v3-turbo`) and `ALLOWED_MODELS` (`xiaomi/mimo-v2.5`, `mistralai/voxtral-small-24b-2507`, `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`). Remote notes and Ask meetings accept only models in `NOTES_MODELS` (`gpt-6-luna`, `gpt-5.6-luna`, `deepseek/deepseek-v3.2`, `google/gemma-4-31b-it`). Only notes servers on loopback hosts `localhost`, `127.0.0.1`, and `::1` accept locally installed model tags outside `NOTES_MODELS`, allowing Ollama and LM Studio to use their installed model IDs. Loopback requests connect directly without a proxy.
 
-The recording consent notice describes the off-device processing, names the provider or self-hosted server, and includes the cross-border transfer disclosure for OpenRouter. OpenRouter requires an API key. Self-hosted servers can use an optional bearer token.
+Provider endpoints, API keys, and model overrides are configured by the developer via `.env` or environment variables (`ANNOTATOR_PROVIDER`, `ANNOTATOR_API_BASE_URL`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `ANNOTATOR_API_KEY`, `ANNOTATOR_ASR_MODEL`, `ANNOTATOR_NOTES_MODEL`). OpenAI requires `OPENAI_API_KEY`, OpenRouter requires `OPENROUTER_API_KEY`, and self-hosted servers accept an optional `ANNOTATOR_API_KEY` bearer token. Desktop Settings does not expose endpoint configuration, model discovery, or OS keychain storage.
 
-The desktop app keeps API keys in the operating system credential store. It has separate entries for OpenRouter and for self-hosted processing. Stored keys take precedence over `OPENROUTER_API_KEY` and `ANNOTATOR_API_KEY` for their respective providers. Settings persists the base URL and reports the source of the active key.
-
-Settings can configure a separate notes endpoint and model. A blank notes endpoint reuses the transcription server when one is configured. Model discovery reads `/models` from the chosen server. The notes allowlist still applies when a model is used.
-
-Saving the transcription endpoint or changing its stored key refreshes the active configuration. Running requests keep the configuration they started with. The next final pass reloads cached engines when the effective configuration has changed.
+The recording consent notice describes off-device processing, names the configured processing destination (cloud service or self-hosted server host), and includes the UU PDP cross-border transfer disclosure when a cloud provider is active.

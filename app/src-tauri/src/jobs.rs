@@ -1,30 +1,32 @@
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use annotator_core::asr::AsrEngine;
 use annotator_core::diarize::Diarizer;
+use annotator_core::models::ModelStore;
 use annotator_core::pipeline::{self, CancelToken, Engines, Event, Inputs, Options};
 use annotator_core::vad::VoiceDetector;
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 
-use crate::library::{Library, Meta, PLAYBACK, PassEnd, StoredNotes};
+use crate::engine_cache::{EngineCache, EngineLease};
+use crate::library::{Library, MeetingAnnotations, Meta, PLAYBACK, PassEnd, StoredNotes};
 use crate::settings::Settings;
+use crate::setup::{self, Asr};
 
 pub struct LoadedEngines {
-    pub asr: Box<dyn AsrEngine>,
+    pub asr: Arc<dyn AsrEngine>,
     pub concurrency: usize,
-    pub diarizer: Box<dyn Diarizer>,
-    pub vad: Box<dyn VoiceDetector>,
+    pub diarizer: Arc<dyn Diarizer>,
+    pub vad: Arc<dyn VoiceDetector>,
 }
 
 pub type Loader = Box<dyn Fn() -> Result<LoadedEngines> + Send>;
+type PassLoader = Box<dyn Fn() -> Result<(Option<EngineLease>, LoadedEngines)> + Send>;
 pub type Notify = Arc<dyn Fn(JobEvent) + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -43,7 +45,8 @@ pub enum JobEvent {
 
 #[derive(Default)]
 struct Shared {
-    pending: HashSet<String>,
+    pending: VecDeque<String>,
+    shutdown: bool,
     running: Option<(String, CancelToken)>,
     notes: HashMap<String, CancelToken>,
     transcript_edits: HashSet<String>,
@@ -87,49 +90,88 @@ impl Drop for NotesClaim {
 }
 
 pub struct Jobs {
-    tx: Sender<String>,
+    ready: Arc<Condvar>,
     shared: Arc<Mutex<Shared>>,
     library: Library,
     notify: Notify,
-    reload: Arc<AtomicBool>,
 }
 
 impl Jobs {
     pub fn start(library: Library, settings_path: PathBuf, loader: Loader, notify: Notify) -> Self {
-        let (tx, rx) = mpsc::channel::<String>();
+        Self::start_with_loader(
+            library,
+            settings_path,
+            Box::new(move || Ok((None, loader()?))),
+            notify,
+        )
+    }
+
+    pub(crate) fn start_cached(
+        library: Library,
+        settings_path: PathBuf,
+        store: Arc<ModelStore>,
+        asr: Arc<Mutex<Asr>>,
+        cache: Arc<EngineCache>,
+        notify: Notify,
+    ) -> Self {
+        Self::start_with_loader(
+            library,
+            settings_path,
+            Box::new(move || {
+                let lease = cache.acquire();
+                let asr = crate::lock(&asr).clone();
+                let engines = setup::load_engines(&store, &asr, &lease)?;
+                Ok((Some(lease), engines))
+            }),
+            notify,
+        )
+    }
+
+    fn start_with_loader(
+        library: Library,
+        settings_path: PathBuf,
+        loader: PassLoader,
+        notify: Notify,
+    ) -> Self {
+        let ready = Arc::new(Condvar::new());
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let reload = Arc::new(AtomicBool::new(false));
-        let mut worker = Worker {
+        let worker = Worker {
             library: library.clone(),
             settings_path,
             loader,
-            engines: None,
             shared: shared.clone(),
             notify: notify.clone(),
-            reload: reload.clone(),
         };
+        let (queue, available) = (shared.clone(), ready.clone());
         thread::spawn(move || {
-            for id in rx {
-                worker.run(&id);
+            loop {
+                let (id, token) = {
+                    let mut shared = available
+                        .wait_while(crate::lock(&queue), |s| s.pending.is_empty() && !s.shutdown)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if shared.shutdown {
+                        break;
+                    }
+                    let id = shared.pending.pop_front().expect("queued above");
+                    let token = CancelToken::default();
+                    shared.running = Some((id.clone(), token.clone()));
+                    (id, token)
+                };
+                worker.run(&id, &token);
             }
         });
         Self {
-            tx,
+            ready,
             shared,
             library,
             notify,
-            reload,
         }
-    }
-
-    pub fn reload_engines(&self) {
-        self.reload.store(true, Ordering::Release);
     }
 
     pub fn enqueue(&self, id: &str, num_speakers: Option<usize>) -> Result<Meta> {
         let meta = {
             let mut shared = crate::lock(&self.shared);
-            if shared.pending.contains(id) || is_running(&shared, id) {
+            if is_pending(&shared, id) || is_running(&shared, id) {
                 bail!("This meeting is already being transcribed.");
             }
             if shared.transcript_edits.contains(id) {
@@ -139,11 +181,8 @@ impl Jobs {
                 bail!("Notes for this meeting are being generated. Wait for them to finish.");
             }
             let meta = self.library.queue_final_pass(id, num_speakers)?;
-            shared.pending.insert(id.to_string());
-            if let Err(e) = self.tx.send(id.to_string()) {
-                shared.pending.remove(id);
-                return Err(e.into());
-            }
+            shared.pending.push_back(id.to_owned());
+            self.ready.notify_one();
             meta
         };
         (self.notify)(JobEvent::Updated {
@@ -161,10 +200,12 @@ impl Jobs {
                 token.cancel();
                 return Ok(());
             }
-            if !shared.pending.remove(id) {
+            let Some(index) = shared.pending.iter().position(|queued| queued == id) else {
                 return Ok(());
-            }
-            self.library.final_pass_ended(id, PassEnd::Cancelled)?
+            };
+            let meta = self.library.final_pass_ended(id, PassEnd::Cancelled)?;
+            shared.pending.remove(index);
+            meta
         };
         (self.notify)(JobEvent::Updated {
             meta: Box::new(meta),
@@ -173,15 +214,68 @@ impl Jobs {
     }
 
     pub fn is_busy(&self, id: &str) -> bool {
+        is_busy(&crate::lock(&self.shared), id)
+    }
+
+    pub fn delete_meeting(&self, id: &str) -> Result<()> {
         let shared = crate::lock(&self.shared);
-        shared.pending.contains(id)
-            || is_running(&shared, id)
-            || shared.transcript_edits.contains(id)
+        if is_busy(&shared, id) {
+            bail!("Wait for this meeting's active work to finish.");
+        }
+        if self
+            .library
+            .load(id)
+            .is_ok_and(|meta| meta.status == crate::library::Status::Recording)
+        {
+            bail!("Stop the recording first.");
+        }
+        self.library.delete(id)
+    }
+
+    pub fn delete_audio(&self, id: &str) -> Result<Meta> {
+        let shared = crate::lock(&self.shared);
+        if shared.transcript_edits.contains(id) {
+            bail!("A transcript edit is in progress.");
+        }
+        self.library.delete_audio(id)
+    }
+
+    pub fn delete_due_audio(&self, settings: &Settings, now: u64) -> Vec<Meta> {
+        self.library
+            .delete_due_audio_with(settings, now, |id| self.delete_audio(id))
+    }
+
+    pub fn save_notes(&self, id: &str, notes: annotator_core::notes::Notes) -> Result<StoredNotes> {
+        let shared = crate::lock(&self.shared);
+        if is_busy(&shared, id) {
+            bail!("Wait for this meeting's active work to finish.");
+        }
+        self.library.edit_notes(id, notes)
+    }
+
+    pub fn rename_speaker(&self, id: &str, label: &str, name: &str) -> Result<Meta> {
+        let shared = crate::lock(&self.shared);
+        if is_busy(&shared, id) {
+            bail!("Wait for this meeting's active work to finish.");
+        }
+        self.library.rename_speaker(id, label, name)
+    }
+
+    pub fn save_annotations(
+        &self,
+        id: &str,
+        annotations: &MeetingAnnotations,
+    ) -> Result<MeetingAnnotations> {
+        let shared = crate::lock(&self.shared);
+        if shared.transcript_edits.contains(id) {
+            bail!("A transcript edit is in progress.");
+        }
+        self.library.save_annotations(id, annotations)
     }
 
     pub fn begin_transcript_edit(&self, id: &str) -> Result<TranscriptEditClaim> {
         let mut shared = crate::lock(&self.shared);
-        if shared.pending.contains(id) || is_running(&shared, id) {
+        if is_pending(&shared, id) || is_running(&shared, id) {
             bail!("This meeting is being transcribed. Wait for it to finish.");
         }
         if shared.notes.contains_key(id) {
@@ -198,7 +292,7 @@ impl Jobs {
 
     pub fn begin_notes(&self, id: &str) -> Result<NotesClaim> {
         let mut shared = crate::lock(&self.shared);
-        if shared.pending.contains(id) || is_running(&shared, id) {
+        if is_pending(&shared, id) || is_running(&shared, id) {
             bail!("This meeting is being transcribed. Wait for it to finish.");
         }
         if shared.transcript_edits.contains(id) {
@@ -227,6 +321,25 @@ impl Jobs {
     }
 }
 
+impl Drop for Jobs {
+    fn drop(&mut self) {
+        let mut shared = crate::lock(&self.shared);
+        shared.shutdown = true;
+        self.ready.notify_one();
+    }
+}
+
+fn is_pending(shared: &Shared, id: &str) -> bool {
+    shared.pending.iter().any(|queued| queued == id)
+}
+
+fn is_busy(shared: &Shared, id: &str) -> bool {
+    is_pending(shared, id)
+        || is_running(shared, id)
+        || shared.transcript_edits.contains(id)
+        || shared.notes.contains_key(id)
+}
+
 fn is_running(shared: &Shared, id: &str) -> bool {
     shared
         .running
@@ -245,32 +358,19 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
 struct Worker {
     library: Library,
     settings_path: PathBuf,
-    loader: Loader,
-    engines: Option<LoadedEngines>,
+    loader: PassLoader,
     shared: Arc<Mutex<Shared>>,
     notify: Notify,
-    reload: Arc<AtomicBool>,
 }
 
 impl Worker {
-    fn run(&mut self, id: &str) {
-        let token = CancelToken::default();
-        {
-            let mut shared = crate::lock(&self.shared);
-            if !shared.pending.remove(id) {
-                return;
-            }
-            shared.running = Some((id.to_string(), token.clone()));
-        }
-        let result = match panic::catch_unwind(AssertUnwindSafe(|| self.transcribe(id, &token))) {
+    fn run(&self, id: &str, token: &CancelToken) {
+        let result = match panic::catch_unwind(AssertUnwindSafe(|| self.transcribe(id, token))) {
             Ok(result) => result,
-            Err(payload) => {
-                self.engines = None;
-                Err(anyhow!(
-                    "internal error: {}",
-                    panic_message(payload.as_ref())
-                ))
-            }
+            Err(payload) => Err(anyhow!(
+                "internal error: {}",
+                panic_message(payload.as_ref())
+            )),
         };
         let updated = {
             let mut shared = crate::lock(&self.shared);
@@ -293,27 +393,22 @@ impl Worker {
         }
     }
 
-    fn transcribe(&mut self, id: &str, token: &CancelToken) -> Result<f64> {
+    fn transcribe(&self, id: &str, token: &CancelToken) -> Result<f64> {
         let meta = self.library.final_pass_started(id)?;
         (self.notify)(JobEvent::Updated {
             meta: Box::new(meta.clone()),
         });
+        let notify = &self.notify;
         let progress = |stage: &str, done: usize, total: usize| {
-            (self.notify)(JobEvent::Progress {
+            notify(JobEvent::Progress {
                 id: id.to_string(),
                 stage: stage.to_string(),
                 done,
                 total,
             })
         };
-        if self.reload.swap(false, Ordering::AcqRel) {
-            self.engines = None;
-        }
-        if self.engines.is_none() {
-            progress("load", 0, 0);
-            self.engines = Some((self.loader)()?);
-        }
-        let engines = self.engines.as_ref().expect("loaded above");
+        progress("load", 0, 0);
+        let (_lease, engines) = (self.loader)()?;
         let on_event = |event: Event| match event {
             Event::Stage(stage) => progress(stage, 0, 0),
             Event::Clips { done, total } => progress("transcribe", done, total),
@@ -338,7 +433,6 @@ impl Worker {
             token,
             &on_event,
         )?;
-        self.library.save_transcript(id, &transcript)?;
         if let Some(system) = self.library.system_audio_path(&meta) {
             let main = self.library.audio_path(&meta);
             let playback = main.with_file_name(PLAYBACK);
@@ -346,6 +440,10 @@ impl Worker {
                 crate::log::warn(&format!("meeting {id}: playback mix failed"));
             }
         }
+        if token.is_cancelled() {
+            return Err(annotator_core::Error::Cancelled.into());
+        }
+        self.library.save_final_transcript(id, &transcript)?;
         Ok(transcript.audio.duration_s)
     }
 }
@@ -354,6 +452,7 @@ impl Worker {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     use annotator_core::asr::AsrOptions;
@@ -373,7 +472,7 @@ mod tests {
     }
 
     struct FakeDiarizer {
-        gate: Option<Mutex<mpsc::Receiver<()>>>,
+        gate: Option<Arc<Mutex<mpsc::Receiver<()>>>>,
         fail: bool,
     }
     impl Diarizer for FakeDiarizer {
@@ -456,7 +555,7 @@ mod tests {
 
     fn setup(gate: Option<mpsc::Receiver<()>>, fail: bool, load_fails: bool) -> Setup {
         let asr_calls = Arc::new(AtomicUsize::new(0));
-        let gate = Mutex::new(gate);
+        let gate = gate.map(|receiver| Arc::new(Mutex::new(receiver)));
         let loads = AtomicUsize::new(0);
         let calls = asr_calls.clone();
         let loader: Loader = Box::new(move || {
@@ -464,13 +563,13 @@ mod tests {
                 anyhow::bail!("models missing");
             }
             Ok(LoadedEngines {
-                asr: Box::new(FakeAsr(calls.clone())),
+                asr: Arc::new(FakeAsr(calls.clone())),
                 concurrency: 1,
-                diarizer: Box::new(FakeDiarizer {
-                    gate: gate.lock().unwrap().take().map(Mutex::new),
+                diarizer: Arc::new(FakeDiarizer {
+                    gate: gate.clone(),
                     fail,
                 }),
-                vad: Box::new(FakeVad),
+                vad: Arc::new(FakeVad),
             })
         });
         start(loader, asr_calls)
@@ -506,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn final_pass_uses_the_saved_transcription_language_and_glossary() {
+    fn final_pass_uses_the_saved_transcription_language() {
         struct ReadOptions(mpsc::Sender<AsrOptions>);
 
         impl AsrEngine for ReadOptions {
@@ -529,20 +628,19 @@ mod tests {
         let s = start(
             Box::new(move || {
                 Ok(LoadedEngines {
-                    asr: Box::new(ReadOptions(tx.clone())),
+                    asr: Arc::new(ReadOptions(tx.clone())),
                     concurrency: 1,
-                    diarizer: Box::new(FakeDiarizer {
+                    diarizer: Arc::new(FakeDiarizer {
                         gate: None,
                         fail: false,
                     }),
-                    vad: Box::new(FakeVad),
+                    vad: Arc::new(FakeVad),
                 })
             }),
             Arc::new(AtomicUsize::new(0)),
         );
         Settings {
             asr_lang: "auto".into(),
-            glossary: vec!["Budi".into(), "Ceiba".into()],
             ..Settings::default()
         }
         .save_preferences(&s.lib.root().with_file_name("settings.json"))
@@ -552,7 +650,7 @@ mod tests {
         let ready = wait_for(&s.lib, &m.id, Status::Ready);
         let options = rx.try_recv().unwrap();
         assert_eq!(options.lang, annotator_core::asr::Lang::Auto);
-        assert_eq!(options.glossary, ["Budi", "Ceiba"]);
+        assert!(options.glossary.is_empty());
         assert_eq!(
             ready.speaker_strip.unwrap().len(),
             crate::library::STRIP_BUCKETS
@@ -695,19 +793,19 @@ mod tests {
         let calls = asr_calls.clone();
         let loads = AtomicUsize::new(0);
         let loader: Loader = Box::new(move || {
-            let asr: Box<dyn AsrEngine> = if loads.fetch_add(1, Ordering::SeqCst) == 0 {
-                Box::new(PanicAsr)
+            let asr: Arc<dyn AsrEngine> = if loads.fetch_add(1, Ordering::SeqCst) == 0 {
+                Arc::new(PanicAsr)
             } else {
-                Box::new(FakeAsr(calls.clone()))
+                Arc::new(FakeAsr(calls.clone()))
             };
             Ok(LoadedEngines {
                 asr,
                 concurrency: 1,
-                diarizer: Box::new(FakeDiarizer {
+                diarizer: Arc::new(FakeDiarizer {
                     gate: None,
                     fail: false,
                 }),
-                vad: Box::new(FakeVad),
+                vad: Arc::new(FakeVad),
             })
         });
         let s = start(loader, asr_calls);
@@ -722,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn engine_reload_keeps_an_in_flight_job_and_updates_the_already_queued_job() {
+    fn engine_selection_keeps_an_in_flight_job_and_updates_the_already_queued_job() {
         let old_calls = Arc::new(AtomicUsize::new(0));
         let new_calls = Arc::new(AtomicUsize::new(0));
         let current = Arc::new(Mutex::new(old_calls.clone()));
@@ -737,13 +835,13 @@ mod tests {
                     resume.recv_timeout(Duration::from_secs(10)).unwrap();
                 }
                 Ok(LoadedEngines {
-                    asr: Box::new(FakeAsr(calls)),
+                    asr: Arc::new(FakeAsr(calls)),
                     concurrency: 1,
-                    diarizer: Box::new(FakeDiarizer {
+                    diarizer: Arc::new(FakeDiarizer {
                         gate: None,
                         fail: false,
                     }),
-                    vad: Box::new(FakeVad),
+                    vad: Arc::new(FakeVad),
                 })
             }
         });
@@ -755,7 +853,6 @@ mod tests {
         loading.recv_timeout(Duration::from_secs(10)).unwrap();
         s.jobs.enqueue(&b.id, None).unwrap();
         *crate::lock(&current) = new_calls.clone();
-        s.jobs.reload_engines();
         loaded.send(()).unwrap();
         wait_for(&s.lib, &a.id, Status::Ready);
         wait_for(&s.lib, &b.id, Status::Ready);
@@ -818,10 +915,10 @@ mod tests {
     fn a_clip_that_fails_is_marked_on_a_ready_meeting() {
         let loader: Loader = Box::new(|| {
             Ok(LoadedEngines {
-                asr: Box::new(FailsShortClips),
+                asr: Arc::new(FailsShortClips),
                 concurrency: 1,
-                diarizer: Box::new(TwoUtterances),
-                vad: Box::new(TwoUtterances),
+                diarizer: Arc::new(TwoUtterances),
+                vad: Arc::new(TwoUtterances),
             })
         });
         let s = start(loader, Arc::new(AtomicUsize::new(0)));
@@ -921,13 +1018,13 @@ mod tests {
         let calls = asr_calls.clone();
         let loader: Loader = Box::new(move || {
             Ok(LoadedEngines {
-                asr: Box::new(HangsAfterFirst(calls.clone())),
+                asr: Arc::new(HangsAfterFirst(calls.clone())),
                 concurrency: 1,
-                diarizer: Box::new(FakeDiarizer {
+                diarizer: Arc::new(FakeDiarizer {
                     gate: None,
                     fail: false,
                 }),
-                vad: Box::new(FakeVad),
+                vad: Arc::new(FakeVad),
             })
         });
         let s = start(loader, asr_calls);
@@ -1134,7 +1231,13 @@ mod tests {
         let e = s.jobs.enqueue(&m.id, None).unwrap_err();
         assert!(e.to_string().contains("Notes"), "{e}");
         assert_eq!(s.lib.load(&m.id).unwrap(), ready);
-        assert!(!s.jobs.is_busy(&m.id));
+        assert!(s.jobs.is_busy(&m.id));
+        assert!(s.jobs.delete_meeting(&m.id).is_err());
+        assert!(
+            s.jobs
+                .save_notes(&m.id, crate::library::tests::sample_notes())
+                .is_err()
+        );
 
         drop(claim);
         assert!(!s.jobs.notes_busy(&m.id));
@@ -1203,5 +1306,62 @@ mod tests {
         s.jobs.begin_notes(&other.id).unwrap();
         drop(first);
         s.jobs.begin_notes(&m.id).unwrap();
+    }
+
+    #[test]
+    fn enqueue_notifies_without_holding_shared_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("meetings"));
+        let jobs_slot: Arc<Mutex<Option<Arc<Jobs>>>> = Arc::default();
+        let checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slot_cb = jobs_slot.clone();
+        let checked_cb = checked.clone();
+        let jobs = Arc::new(Jobs::start(
+            lib.clone(),
+            dir.path().join("settings.json"),
+            Box::new(|| anyhow::bail!("no engines")),
+            Arc::new(move |event| {
+                if let JobEvent::Updated { meta } = event
+                    && meta.status == Status::Queued
+                    && let Some(jobs) = slot_cb.lock().unwrap().clone()
+                {
+                    let _ = jobs.is_busy(&meta.id);
+                    checked_cb.store(true, Ordering::SeqCst);
+                }
+            }),
+        ));
+        *jobs_slot.lock().unwrap() = Some(jobs.clone());
+        let m = meeting(&lib);
+        jobs.enqueue(&m.id, None).unwrap();
+        assert!(checked.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn rename_speaker_is_rejected_while_busy_and_save_annotations_waits_for_transcript_edits() {
+        let (tx, rx) = mpsc::channel();
+        let s = setup(Some(rx), false, false);
+        let m = meeting(&s.lib);
+        s.jobs.enqueue(&m.id, None).unwrap();
+        wait_for(&s.lib, &m.id, Status::Transcribing);
+        assert!(s.jobs.rename_speaker(&m.id, "spk0", "Budi").is_err());
+        let scratch = MeetingAnnotations {
+            scratchpad: "While transcribing".into(),
+            ..Default::default()
+        };
+        assert_eq!(s.jobs.save_annotations(&m.id, &scratch).unwrap(), scratch);
+        tx.send(()).unwrap();
+        wait_for(&s.lib, &m.id, Status::Ready);
+
+        let edit = s.jobs.begin_transcript_edit(&m.id).unwrap();
+        assert!(s.jobs.rename_speaker(&m.id, "spk0", "Budi").is_err());
+        assert!(s.jobs.save_annotations(&m.id, &scratch).is_err());
+        drop(edit);
+
+        let renamed = s.jobs.rename_speaker(&m.id, "spk0", "Budi").unwrap();
+        assert_eq!(
+            renamed.speaker_names.get("spk0").map(String::as_str),
+            Some("Budi")
+        );
+        assert_eq!(s.jobs.save_annotations(&m.id, &scratch).unwrap(), scratch);
     }
 }

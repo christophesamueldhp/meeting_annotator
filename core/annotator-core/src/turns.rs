@@ -61,15 +61,29 @@ pub fn build_clips(turns: &[Turn], speech: &[Speech], total_s: f64, cfg: &ClipCo
         last_by_speaker.insert(t.speaker, merged.len() - 1);
     }
 
-    merged
+    let mut clips: Vec<Clip> = merged
         .into_iter()
         .flat_map(|c| split_long(c, speech, effective_max))
-        .map(|clip| pad_clip(clip, total_s, cfg.pad_s))
         .filter(|c| speech_within(speech, c.start, c.end) >= cfg.min_speech_s)
-        .collect()
+        .map(|clip| pad_clip(clip, total_s, cfg.pad_s))
+        .collect();
+    clips.sort_by(|a, b| {
+        a.start
+            .total_cmp(&b.start)
+            .then_with(|| a.end.total_cmp(&b.end))
+    });
+    clips
 }
 
 pub fn clips_for_span(start: f64, end: f64, total_s: f64, cfg: &ClipConfig) -> Vec<Clip> {
+    let effective_max = cfg.max_len_s - 2.0 * cfg.pad_s;
+    assert!(
+        effective_max > 0.0,
+        "max_len_s must be greater than 2 * pad_s"
+    );
+    if !total_s.is_finite() || total_s <= 0.0 || start.is_nan() || end.is_nan() {
+        return Vec::new();
+    }
     let start = start.clamp(0.0, total_s);
     let end = end.clamp(0.0, total_s);
     if end <= start {
@@ -80,7 +94,7 @@ pub fn clips_for_span(start: f64, end: f64, total_s: f64, cfg: &ClipConfig) -> V
         start,
         end,
     };
-    split_equal(clip, cfg.max_len_s - 2.0 * cfg.pad_s)
+    split_equal(clip, effective_max)
         .into_iter()
         .map(|clip| pad_clip(clip, total_s, cfg.pad_s))
         .collect()
@@ -111,16 +125,19 @@ fn split_long(clip: Clip, speech: &[Speech], max_len: f64) -> Vec<Clip> {
         .filter(|s| s.end > clip.start && s.start < clip.end)
         .collect();
     let mut best: Option<(f64, f64)> = None;
+    let midpoint = (clip.start + clip.end) / 2.0;
+    let min_piece = (clip.end - clip.start).min(max_len) / 4.0;
     for pair in inside.windows(2) {
         let (gap_start, gap_end) = (pair[0].end, pair[1].start);
         let point = (gap_start + gap_end) / 2.0;
         let length = gap_end - gap_start;
+        let distance = (point - midpoint).abs();
         if length > 0.0
-            && point > clip.start + 1.0
-            && point < clip.end - 1.0
-            && best.is_none_or(|(l, _)| length > l)
+            && point >= clip.start + min_piece
+            && point <= clip.end - min_piece
+            && best.is_none_or(|(best_distance, _)| distance < best_distance)
         {
-            best = Some((length, point));
+            best = Some((distance, point));
         }
     }
     match best {
@@ -211,6 +228,57 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_cannot_borrow_qualifying_speech_from_its_padding() {
+        let config = ClipConfig {
+            pad_s: 0.5,
+            ..Default::default()
+        };
+        assert!(
+            build_clips(
+                &[Turn {
+                    speaker: 0,
+                    start: 1.0,
+                    end: 1.1
+                }],
+                &[Speech {
+                    start: 0.5,
+                    end: 0.95
+                }],
+                2.0,
+                &config,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn picks_a_central_silence_instead_of_a_wider_gap_near_the_edge() {
+        let clip = Clip {
+            speaker: 0,
+            start: 0.0,
+            end: 40.0,
+        };
+        let speech = [
+            Speech {
+                start: 0.0,
+                end: 1.0,
+            },
+            Speech {
+                start: 4.0,
+                end: 19.5,
+            },
+            Speech {
+                start: 20.5,
+                end: 40.0,
+            },
+        ];
+        let parts = split_long(clip, &speech, 30.0);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].end, 20.0);
+        assert_eq!(parts[1].start, 20.0);
+    }
+
+    #[test]
     fn long_clips_without_silence_split_at_max_length() {
         let clips = build_clips(&[t(0, 0.0, 65.0)], &[s(0.0, 65.0)], 65.0, &no_pad());
         let piece = 65.0 / 3.0;
@@ -296,5 +364,25 @@ mod tests {
             &no_pad(),
         );
         assert_eq!(clips.len(), 3);
+    }
+
+    #[test]
+    fn build_clips_sorts_split_overlapping_turns_chronologically() {
+        let speech = [s(0.0, 50.0)];
+        let clips = build_clips(&[t(0, 0.0, 50.0), t(1, 5.0, 6.0)], &speech, 50.0, &no_pad());
+        assert_eq!(
+            spans(&clips),
+            vec![(0, 0.0, 25.0), (1, 5.0, 6.0), (0, 25.0, 50.0)]
+        );
+    }
+
+    #[test]
+    fn clips_for_span_returns_empty_on_non_finite_or_non_positive_total() {
+        let cfg = ClipConfig::default();
+        for total in [0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(clips_for_span(0.0, 1.0, total, &cfg).is_empty(), "{total}");
+        }
+        assert!(clips_for_span(f64::NAN, 1.0, 10.0, &cfg).is_empty());
+        assert!(clips_for_span(0.0, f64::NAN, 10.0, &cfg).is_empty());
     }
 }

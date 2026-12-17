@@ -29,8 +29,13 @@ pub fn default_final_model() -> &'static str {
 
 /// Performance cores on Apple Silicon (efficiency cores slow inference down), else half the logical cores.
 pub fn default_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(detect_threads)
+}
+
+fn detect_threads() -> usize {
     if is_apple_silicon()
-        && let Ok(out) = std::process::Command::new("sysctl")
+        && let Ok(out) = std::process::Command::new("/usr/sbin/sysctl")
             .args(["-n", "hw.perflevel0.physicalcpu"])
             .output()
         && let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>()

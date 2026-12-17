@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { api, type JobProgress, type Meta, type ProcessingInfo, type RecordingMode, type SearchHit } from "../api";
+import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { api, type JobProgress, type Meta, type RecordingMode, type SearchHit } from "../api";
 import { formatDuration, formatTimestamp } from "../format";
 import { groupMeetings, timeLabel } from "../lib/groups";
 import { createMeetingSearch, filterMeetings, highlightSnippet, parseMeetingQuery, type MeetingSearchResult } from "../lib/search";
@@ -10,6 +10,8 @@ import { BrandMark } from "./BrandMark";
 import { Icon } from "./Icon";
 
 interface Props {
+  open: boolean;
+  onClose: () => void;
   meetings: Meta[];
   tags: readonly string[];
   selected: string | null;
@@ -22,7 +24,6 @@ interface Props {
   progress: Record<string, JobProgress>;
   legacyStrips: Record<string, Strip>;
   markCounts: ReadonlyMap<string, number>;
-  provider: ProcessingInfo["provider"] | undefined;
   theme: "light" | "dark";
   onThemeToggle: () => void;
   onSelect: (selection: Selection) => void;
@@ -32,10 +33,12 @@ interface Props {
   onSettings: () => void;
 }
 
-type Selection =
+export type Selection =
+  | { kind: "library" }
   | { kind: "inbox" }
   | { kind: "ask" }
-  | { kind: "meeting"; id: string; fromDrawer: boolean }
+  | { kind: "askMeeting"; id: string }
+  | { kind: "meeting"; id: string }
   | { kind: "hit"; hit: SearchHit };
 
 const MODES = [
@@ -51,11 +54,11 @@ const FILTERS = [
 
 const isActive = (m: Meta) => m.status === "recording" || m.status === "queued" || m.status === "transcribing";
 
-export function Sidebar({ meetings, tags, selected, inboxOpen, askOpen, openActionCount, recording, starting, mode, progress, legacyStrips, markCounts, provider, theme, onThemeToggle, onSelect, onModeChange, onRecord, onImport, onSettings }: Props) {
+export const Sidebar = memo(function Sidebar({ open, onClose, meetings, tags, selected, inboxOpen, askOpen, openActionCount, recording, starting, mode, progress, legacyStrips, markCounts, theme, onThemeToggle, onSelect, onModeChange, onRecord, onImport, onSettings }: Props) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<(typeof FILTERS)[number]["value"]>("all");
   const [tagFilter, setTagFilter] = useState<string | null>(null);
-  const [drawerOpen, setDrawerOpen] = useState(false);
+
   const [searchResult, setSearchResult] = useState<MeetingSearchResult | null>(null);
   const [meetingSearch] = useState(() => createMeetingSearch(api.searchMeetings));
   const searchInput = useRef<HTMLInputElement>(null);
@@ -70,22 +73,6 @@ export function Sidebar({ meetings, tags, selected, inboxOpen, askOpen, openActi
     if (searchable) return meetingSearch.run(searchTerm, setSearchResult);
   }, [meetingSearch, searchable, searchTerm, meetings]);
 
-  useEffect(() => {
-    function focusSearch(event: globalThis.KeyboardEvent) {
-      const input = searchInput.current;
-      if (!input || input.closest("[inert]") || document.querySelector("dialog[open]")) return;
-      if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey
-        || (!event.metaKey && !event.ctrlKey) || event.key.toLowerCase() !== "k") return;
-      event.preventDefault();
-      setDrawerOpen(true);
-      requestAnimationFrame(() => {
-        input.focus();
-        input.select();
-      });
-    }
-    window.addEventListener("keydown", focusSearch);
-    return () => window.removeEventListener("keydown", focusSearch);
-  }, []);
 
   function updateQuery(next: string) {
     if (next.trim() !== term) {
@@ -123,41 +110,36 @@ export function Sidebar({ meetings, tags, selected, inboxOpen, askOpen, openActi
 
   const hasMarks = meetings.some(({ id }) => (markCounts.get(id) ?? 0) > 0);
   const hasActive = meetings.some(isActive);
-  const allowed = meetings.filter((meeting) => {
+  const allowed = useMemo(() => meetings.filter((meeting) => {
     if (activeTag && !matchesMeetingTags(meeting.tags, [activeTag])) return false;
     if (filter === "annotated") return (markCounts.get(meeting.id) ?? 0) > 0;
     if (filter === "active") return isActive(meeting);
     return true;
-  });
-  const results = filterMeetings(allowed, term);
-  const allowedIds = new Set(allowed.map(({ id }) => id));
+  }), [meetings, activeTag, filter, markCounts]);
+  const results = useMemo(() => filterMeetings(allowed, term), [allowed, term]);
+  const allowedIds = useMemo(() => new Set(allowed.map(({ id }) => id)), [allowed]);
+  const today = new Date().setHours(0, 0, 0, 0);
+  const now = useMemo(() => new Date(today), [today]);
+  const groups = useMemo(() => groupMeetings(results, now), [results, now]);
   const hits = searchable && searchResult?.kind === "matches" ? searchResult.hits.filter(
     (hit) => hit.kind !== "title" && hit.kind !== "speaker" && allowedIds.has(hit.meeting_id),
   ) : [];
-  const now = new Date();
 
   return (
-    <aside className={drawerOpen ? "sidebar drawer-open" : "sidebar"}>
+    <aside id="library" className="sidebar" hidden={!open} onKeyDown={(event) => {
+      if (!event.defaultPrevented && event.key === "Escape") onClose();
+    }}>
       <div className="brand">
-        <BrandMark size={32} />
+        <BrandMark size={26} active />
         <strong>Meeting Annotator</strong>
-        <button
-          type="button"
-          className="import-btn drawer-toggle"
-          aria-expanded={drawerOpen}
-          aria-controls="sidebar-library"
-          onClick={() => setDrawerOpen((open) => !open)}
-        >
-          <Icon name={drawerOpen ? "close" : "lanes"} size={14} />
-          {S.meetings}
-        </button>
+        <button className="icon-btn small" aria-label="Close library" onClick={onClose}><Icon name="close" /></button>
       </div>
       <div className="sidebar-actions">
         <button className="record-btn" onClick={onRecord} disabled={recording || starting}>
           <span className={recording ? "rec-dot" : undefined}>
             {!recording && <Icon name="record" size={16} />}
           </span>
-          {recording ? S.recording : S.record}
+          {recording ? S.recording : "New meeting"}
         </button>
         <div className="segmented" role="group" aria-label={S.recordingMode}>
           {MODES.map((m) => (
@@ -172,20 +154,15 @@ export function Sidebar({ meetings, tags, selected, inboxOpen, askOpen, openActi
       </div>
       <div id="sidebar-library" className="rail-drawer" onKeyDown={navigateSearch}>
         <div className="rail-workspaces">
-          <button className="meeting rail-inbox" type="button" aria-current={inboxOpen ? "page" : undefined} onClick={() => {
-            setDrawerOpen(false);
-            onSelect({ kind: "inbox" });
-          }}>
+          <button className="meeting rail-inbox mobile-library" type="button" onClick={() => onSelect({ kind: "library" })}><Icon name="lanes" />Library</button>
+          <button className="meeting rail-inbox" type="button" aria-current={inboxOpen ? "page" : undefined} onClick={() => onSelect({ kind: "inbox" })}>
             <Icon name="check" />
             <span>{S.actionInbox}</span>
             {openActionCount !== null && (
               <span className="library-count mono" aria-label={S.inboxOpenCount(openActionCount)}>{openActionCount}</span>
             )}
           </button>
-          <button className="meeting rail-inbox" type="button" aria-current={askOpen ? "page" : undefined} onClick={() => {
-            setDrawerOpen(false);
-            onSelect({ kind: "ask" });
-          }}>
+          <button className="meeting rail-inbox" type="button" aria-current={askOpen ? "page" : undefined} onClick={() => onSelect({ kind: "ask" })}>
             <Icon name="help" />
             <span>{S.askMeetings}</span>
           </button>
@@ -198,40 +175,40 @@ export function Sidebar({ meetings, tags, selected, inboxOpen, askOpen, openActi
           <div className="search-field">
             <Icon name="search" size={15} />
             <input ref={searchInput} type="search" aria-label={S.searchMeetings} placeholder={S.searchMeetings}
-              aria-keyshortcuts="Meta+K Control+K" value={query} onChange={(e) => updateQuery(e.currentTarget.value)}
+              value={query} onChange={(e) => updateQuery(e.currentTarget.value)}
             />
             {query && <button className="icon-btn small" aria-label={S.clearSearch} onClick={clearSearch}><Icon name="close" size={14} /></button>}
           </div>
-          {(hasMarks || hasActive || filter !== "all") && (
+          <details className="library-filters">
+            <summary>Filters{filter !== "all" ? " · " + filter : ""}{activeTag && " · #" + activeTag}</summary>
             <div className="rail-filters" role="group" aria-label="Filter meetings">
               {FILTERS.filter(({ value }) => value === "all" || value === filter || (value === "annotated" ? hasMarks : hasActive)).map(({ value, label }) => (
                 <button key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>
               ))}
             </div>
-          )}
-          {tags.length > 0 && (
-            <div className="tag-row rail-tag-filters" role="group" aria-label={S.filterMeetingTags}>
-              {tags.map((tag) => (
-                <button key={tag} type="button" className="series-chip" title={`#${tag}`} aria-pressed={activeTag === tag}
-                  onClick={() => {
-                    meetingSearch.invalidate();
-                    setSearchResult(null);
-                    setTagFilter(activeTag === tag ? null : tag);
-                  }}><span className="series-chip-text">#{tag}</span></button>
-              ))}
-            </div>
-          )}
+            {tags.length > 0 && (
+              <div className="tag-row rail-tag-filters" role="group" aria-label={S.filterMeetingTags}>
+                {tags.map((tag) => (
+                  <button key={tag} type="button" className="series-chip" title={`#${tag}`} aria-pressed={activeTag === tag}
+                    onClick={() => {
+                      meetingSearch.invalidate();
+                      setSearchResult(null);
+                      setTagFilter(activeTag === tag ? null : tag);
+                    }}><span className="series-chip-text">#{tag}</span></button>
+                ))}
+              </div>
+            )}
+          </details>
         </div>
         <nav className="groups" aria-label={S.meetings} ref={searchResults}>
-          {groupMeetings(results, now).map((group) => (
+          {groups.map((group) => (
             <section key={group.label} className="group">
               <h2>{group.label}</h2>
               {group.items.map((m) => {
                 const count = markCounts.get(m.id) ?? 0;
                 return (
                   <button key={m.id} className="meeting" aria-current={m.id === selected ? "true" : undefined} onClick={() => {
-                    onSelect({ kind: "meeting", id: m.id, fromDrawer: drawerOpen });
-                    setDrawerOpen(false);
+                    onSelect({ kind: "meeting", id: m.id });
                   }}>
                     <span className="meeting-top">
                       <span className="meeting-title"><SearchHighlight text={m.title} tokens={tokens} /></span>
@@ -259,7 +236,6 @@ export function Sidebar({ meetings, tags, selected, inboxOpen, askOpen, openActi
               {hits.map((hit, index) => (
                 <SearchResult key={hit.meeting_id + ":" + hit.kind + ":" + index} hit={hit} tokens={tokens}
                   onSelect={() => {
-                    setDrawerOpen(false);
                     onSelect({ kind: "hit", hit });
                   }} />
               ))}
@@ -276,7 +252,6 @@ export function Sidebar({ meetings, tags, selected, inboxOpen, askOpen, openActi
         <div className="rail-footer">
           <button className="import-btn settings-btn" onClick={onSettings}>
             <Icon name="settings" />{S.settings}
-            {provider && <span className="provider-badge">{provider}</span>}
           </button>
           <button
             type="button"
@@ -291,16 +266,16 @@ export function Sidebar({ meetings, tags, selected, inboxOpen, askOpen, openActi
       </div>
     </aside>
   );
-}
+});
 
-function SearchHighlight({ text, tokens }: { text: string; tokens: readonly string[] }) {
+export function SearchHighlight({ text, tokens }: { text: string; tokens: readonly string[] }) {
   if (!tokens.length) return text;
   return highlightSnippet(text, tokens).map((piece, index) =>
     piece.match ? <mark key={index}>{piece.text}</mark> : piece.text,
   );
 }
 
-function SearchResult({ hit, tokens, onSelect }: { hit: SearchHit; tokens: readonly string[]; onSelect: () => void }) {
+export function SearchResult({ hit, tokens, onSelect }: { hit: SearchHit; tokens: readonly string[]; onSelect: () => void }) {
   return (
     <button type="button" className="meeting meeting-search-hit" onClick={onSelect}>
       <span className="meeting-title">{hit.meeting_title}</span>
@@ -318,8 +293,11 @@ const percent = (p: JobProgress | undefined) => (p && p.total > 0 ? Math.max(0, 
 
 function MeetingStrip({ meta, progress, strip }: { meta: Meta; progress: JobProgress | undefined; strip: Strip | undefined }) {
   const processed = percent(progress);
-  const parts = meta.status === "ready" && strip
-    ? stripRuns(strip).map((r) => ({ width: r.width, color: r.index === null ? "transparent" : speakerColor(r.index) }))
+  const runs = useMemo(() => strip ? stripRuns(strip).map((r) => ({
+    width: r.width, color: r.index === null ? "transparent" : speakerColor(r.index),
+  })) : [], [strip]);
+  const parts = meta.status === "ready"
+    ? runs
     : meta.status === "transcribing" && processed !== null ? [{ width: processed, color: "var(--rail-focus)" }] : [];
   if (parts.length === 0) return null;
   return (
@@ -329,7 +307,7 @@ function MeetingStrip({ meta, progress, strip }: { meta: Meta; progress: JobProg
   );
 }
 
-function StatusText({ meta, progress }: { meta: Meta; progress: JobProgress | undefined }) {
+export function StatusText({ meta, progress }: { meta: Meta; progress: JobProgress | undefined }) {
   switch (meta.status) {
     case "ready":
       return <span className="meeting-status mono">{meta.duration_s > 0 ? formatDuration(meta.duration_s) : ""}</span>;

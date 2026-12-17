@@ -53,7 +53,7 @@ pub fn parse(input: &str, format: SubtitleFormat) -> Result<ParsedSubtitles, Par
         } else {
             block.next().and_then(timings)
         };
-        let caption = block.collect::<Vec<_>>().join(" ");
+        let caption = block.collect::<Vec<_>>().join("\n");
         if let Some((start, end)) = timing {
             for (speaker, text) in caption_parts(&caption) {
                 cues.push((start, end, speaker, text));
@@ -64,10 +64,12 @@ pub fn parse(input: &str, format: SubtitleFormat) -> Result<ParsedSubtitles, Par
         return Err(ParseError::NoCues);
     }
 
+    cues.sort_by(|a, b| a.0.total_cmp(&b.0));
+
     let mut labels = HashMap::new();
     let mut speaker_names = BTreeMap::new();
     let first_named = usize::from(cues.iter().any(|cue| cue.2.is_none()));
-    let mut segments: Vec<_> = cues
+    let segments: Vec<_> = cues
         .into_iter()
         .map(|(start, end, name, text)| {
             let speaker = match name {
@@ -93,7 +95,6 @@ pub fn parse(input: &str, format: SubtitleFormat) -> Result<ParsedSubtitles, Par
             }
         })
         .collect();
-    segments.sort_by(|a, b| a.start.total_cmp(&b.start));
     let duration_s = segments
         .iter()
         .map(|segment| segment.end)
@@ -131,15 +132,21 @@ fn timestamp(value: &str) -> Option<f64> {
     let (whole, fraction) = value.split_once(['.', ','])?;
     let (prefix, seconds) = whole.rsplit_once(':')?;
     let (hours, minutes) = match prefix.split_once(':') {
-        Some((hours, minutes)) => (digits(hours, 2)?, minutes),
+        Some((hours, minutes)) => (digits(hours, 1)?, minutes),
         None => (0, prefix),
     };
-    if minutes.len() != 2 || seconds.len() != 2 || fraction.len() != 3 {
+    if minutes.len() != 2 || seconds.len() != 2 || !(1..=3).contains(&fraction.len()) {
         return None;
     }
     let minutes = digits(minutes, 2)?;
     let seconds = digits(seconds, 2)?;
-    let millis = digits(fraction, 3)?;
+    let frac = digits(fraction, 1)?;
+    let millis = match fraction.len() {
+        1 => frac * 100,
+        2 => frac * 10,
+        3 => frac,
+        _ => return None,
+    };
     if minutes >= 60 || seconds >= 60 {
         return None;
     }
@@ -167,7 +174,13 @@ fn caption_parts(caption: &str) -> Vec<(Option<String>, String)> {
         let tag = &rest[..close];
         rest = &rest[close + 1..];
         let (kind, argument) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
-        match kind.split('.').next().unwrap_or_default() {
+        match kind
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "v" => {
                 push_caption(&mut parts, speaker.take(), &mut text);
                 let name = clean_text(argument);
@@ -178,7 +191,7 @@ fn caption_parts(caption: &str) -> Vec<(Option<String>, String)> {
             }
             "i" | "/i" | "b" | "/b" | "u" | "/u" | "c" | "/c" | "lang" | "/lang" | "ruby"
             | "/ruby" | "rt" | "/rt" | "font" | "/font" => {}
-            "br" | "br/" | "/br" => text.push(' '),
+            "br" | "br/" | "/br" => text.push('\n'),
             _ if timestamp(tag).is_some() => {}
             _ => {
                 text.push('<');
@@ -192,17 +205,8 @@ fn caption_parts(caption: &str) -> Vec<(Option<String>, String)> {
     parts
 }
 
-fn push_caption(
-    parts: &mut Vec<(Option<String>, String)>,
-    speaker: Option<String>,
-    buffer: &mut String,
-) {
-    let text = clean_text(buffer);
-    buffer.clear();
-    if text.is_empty() {
-        return;
-    }
-    let prefix = text.split_once(':').filter(|(name, body)| {
+fn speaker_prefix(text: &str) -> Option<(&str, &str)> {
+    text.split_once(':').filter(|(name, body)| {
         !body.trim().is_empty()
             && body.starts_with(' ')
             && name.chars().next().is_some_and(char::is_alphabetic)
@@ -211,17 +215,43 @@ fn push_caption(
             && name
                 .chars()
                 .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '\'' | '’' | '_'))
-    });
-    if speaker.is_none()
-        && let Some((name, body)) = prefix
-    {
-        parts.push((
-            Some(name.trim_end().to_owned()),
-            body.trim_start().to_owned(),
-        ));
-    } else {
-        parts.push((speaker, text));
+    })
+}
+
+fn push_caption(
+    parts: &mut Vec<(Option<String>, String)>,
+    speaker: Option<String>,
+    buffer: &mut String,
+) {
+    if speaker.is_some() {
+        let text = clean_text(buffer);
+        buffer.clear();
+        if !text.is_empty() {
+            parts.push((speaker, text));
+        }
+        return;
     }
+    let mut pushed = false;
+    for line in buffer.split('\n') {
+        let cleaned = clean_text(line);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if let Some((name, body)) = speaker_prefix(&cleaned) {
+            parts.push((
+                Some(name.trim_end().to_owned()),
+                body.trim_start().to_owned(),
+            ));
+            pushed = true;
+        } else if pushed && let Some((_, previous)) = parts.last_mut() {
+            previous.push(' ');
+            previous.push_str(&cleaned);
+        } else {
+            parts.push((None, cleaned));
+            pushed = true;
+        }
+    }
+    buffer.clear();
 }
 
 fn clean_text(text: &str) -> String {
@@ -311,6 +341,15 @@ mod tests {
     }
 
     #[test]
+    fn uppercase_subrip_tags_are_removed() {
+        let parsed = parse(
+            "1\n00:00:01,000 --> 00:00:02,000\n<FONT color=\"red\"><I>Halo</I><BR><B>Dina</B></FONT>",
+            SubtitleFormat::SubRip,
+        ).unwrap();
+        assert_eq!(parsed.transcript.segments[0].text, "Halo Dina");
+    }
+
+    #[test]
     fn subrip_decodes_entities_and_keeps_timestamps_and_urls_in_the_text() {
         let parsed = parse(
             r#"1
@@ -395,5 +434,30 @@ Skip reversed cues.
         .unwrap();
         assert!(anonymous.speaker_names.is_empty());
         assert_eq!(cues(&anonymous), [("SPEAKER_00", 0.0, 0.0, "Hello")]);
+    }
+
+    #[test]
+    fn parses_short_hours_fractional_digits_multiline_speakers_and_chronological_labels() {
+        let parsed = parse(
+            "1\n1:02:03,5 --> 1:02:04,25\nBudi: Kedua.\n\n\
+             2\n0:00:01.2 --> 0:00:03.75\nDina: Halo semua,\nmari mulai.\nBudi: Siap!\n",
+            SubtitleFormat::SubRip,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.speaker_names,
+            BTreeMap::from([
+                ("SPEAKER_00".into(), "Dina".into()),
+                ("SPEAKER_01".into(), "Budi".into()),
+            ])
+        );
+        assert_eq!(
+            cues(&parsed),
+            [
+                ("SPEAKER_00", 1.2, 3.75, "Halo semua, mari mulai."),
+                ("SPEAKER_01", 1.2, 3.75, "Siap!"),
+                ("SPEAKER_01", 3723.5, 3724.25, "Kedua."),
+            ]
+        );
     }
 }

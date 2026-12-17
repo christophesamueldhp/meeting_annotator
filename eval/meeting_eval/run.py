@@ -59,12 +59,16 @@ def run_asr(cand: C.AsrCandidate, rset: RecordingSet, threads: int, engine_facto
     for rec in rset.recordings:
         by_lang.setdefault(lang_for(cand, rec), []).append(rec)
     hyps, process = {}, 0.0
-    with PeakRss() as mem:
-        engine.load(rset.glossary if cand.use_glossary else [])
-        for lang, recs in by_lang.items():
-            segments, seconds = engine.transcribe_many([r.audio for r in recs], lang)
-            process += seconds
-            hyps.update({r.id: s for r, s in zip(recs, segments)})
+    try:
+        with PeakRss() as mem:
+            engine.load(rset.glossary if cand.use_glossary else [])
+            for lang, recs in by_lang.items():
+                segments, seconds = engine.transcribe_many([r.audio for r in recs], lang)
+                process += seconds
+                hyps.update({r.id: s for r, s in zip(recs, segments)})
+    finally:
+        if hasattr(engine, "close"):
+            engine.close()
     audio = sum(audio_duration(r.audio) for r in rset.recordings)
     return {"kind": "asr", "candidate": cand.id, "set": rset.name, "status": "ok",
             **_timing(engine.load_seconds, process, audio, mem.peak_mb),

@@ -71,7 +71,15 @@ struct Evidence<'a> {
 }
 
 impl Evidence<'_> {
-    fn add(&mut self, kind: Kind, mut excerpt: String, anchor: Anchor<'_>, context_score: usize) {
+    fn add(&mut self, kind: Kind, excerpt: String, anchor: Anchor<'_>, context_score: usize) {
+        let speaker = anchor
+            .segment
+            .map_or("", |(_, segment)| segment.speaker.as_str());
+        let score = (2 * overlap(self.terms, [&excerpt, speaker])).max(context_score);
+        self.add_scored(kind, excerpt, anchor, score);
+    }
+
+    fn add_scored(&mut self, kind: Kind, mut excerpt: String, anchor: Anchor<'_>, score: usize) {
         let text = excerpt.trim();
         if text.is_empty() {
             return;
@@ -87,9 +95,8 @@ impl Evidence<'_> {
         if cost > EVIDENCE_BUDGET {
             return;
         }
-        let score = 2 * overlap(self.terms, [&excerpt, speaker.unwrap_or_default()]);
         self.passages.push(Passage {
-            score: score.max(context_score),
+            score,
             kind,
             cost,
             source: QaSource {
@@ -260,7 +267,7 @@ fn passages(lib: &Library, meta: &Meta, terms: &HashSet<String>, single: bool) -
         .load_transcript(id)
         .ok()
         .flatten()
-        .map(|t| named(meta, &t));
+        .map(|t| named(meta, t));
     let segments = transcript
         .as_ref()
         .map_or(&[][..], |t| t.segments.as_slice());
@@ -400,11 +407,11 @@ fn passages(lib: &Library, meta: &Meta, terms: &HashSet<String>, single: bool) -
                 Kind::Transcript
             };
             let previous_count = evidence.passages.len();
-            evidence.add(
+            evidence.add_scored(
                 kind,
                 text.into(),
                 Anchor::at_segment(index, segment),
-                (2 * adjacent).saturating_sub(1),
+                (2 * scores[index]).max((2 * adjacent).saturating_sub(1)),
             );
             opening = opening && previous_count == evidence.passages.len();
         }

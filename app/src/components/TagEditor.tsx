@@ -1,8 +1,8 @@
-import { useId, useRef, useState } from "react";
+import { memo, useId, useRef, useState } from "react";
 import { MAX_MEETING_TAGS, normalizeTags } from "../lib/tags";
 import { S } from "../strings";
 
-export function TagEditor({ tags, suggestions, onSave }: {
+export const TagEditor = memo(function TagEditor({ tags, suggestions, onSave }: {
   tags: readonly string[];
   suggestions: readonly string[];
   onSave: (tags: string[]) => Promise<void>;
@@ -10,6 +10,7 @@ export function TagEditor({ tags, suggestions, onSave }: {
   const [draft, setDraft] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const addButton = useRef<HTMLButtonElement>(null);
+  const finished = useRef(false);
   const suggestionsId = useId();
   const unused = suggestions.filter((tag) => !tags.includes(tag));
 
@@ -24,17 +25,18 @@ export function TagEditor({ tags, suggestions, onSave }: {
   }
 
   function close() {
+    finished.current = true;
     setDraft(null);
     requestAnimationFrame(() => addButton.current?.focus());
   }
 
-  function add(value: string) {
+  function add(value: string, focusAdd = true) {
+    if (finished.current) return;
+    finished.current = true;
     const next = normalizeTags([...tags, ...value.split(",")]);
-    if (next.length === tags.length) close();
-    else {
-      setDraft(null);
-      void save(next, true);
-    }
+    setDraft(null);
+    if (next.length !== tags.length) void save(next, focusAdd);
+    else if (focusAdd) requestAnimationFrame(() => addButton.current?.focus());
   }
 
   return (
@@ -49,7 +51,7 @@ export function TagEditor({ tags, suggestions, onSave }: {
       {draft === null ? (
         <button type="button" className="series-chip add-tag" ref={addButton} disabled={saving || tags.length >= MAX_MEETING_TAGS}
           title={tags.length >= MAX_MEETING_TAGS ? S.meetingTagLimit(MAX_MEETING_TAGS) : undefined}
-          onClick={() => setDraft("")}>{S.addMeetingTag}</button>
+          onClick={() => { finished.current = false; setDraft(""); }}>{S.addMeetingTag}</button>
       ) : (
         <input className="tag-input" aria-label={S.meetingTagInput} placeholder={S.meetingTagInput}
           autoFocus disabled={saving} list={unused.length ? suggestionsId : undefined} value={draft}
@@ -58,6 +60,7 @@ export function TagEditor({ tags, suggestions, onSave }: {
             if (value.includes(",")) add(value);
             else setDraft(value);
           }}
+          onBlur={(event) => add(event.currentTarget.value, false)}
           onKeyDown={(event) => {
             if (event.nativeEvent.isComposing) return;
             if (event.key === "Enter" || event.key === "Escape") {
@@ -71,4 +74,4 @@ export function TagEditor({ tags, suggestions, onSave }: {
       {unused.length > 0 && <datalist id={suggestionsId}>{unused.map((tag) => <option key={tag} value={tag} />)}</datalist>}
     </div>
   );
-}
+});

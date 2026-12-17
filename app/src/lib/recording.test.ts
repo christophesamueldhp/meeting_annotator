@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isProblem, reactTo, recordingStartReaction } from "./recording.ts";
+import { annotationLoadTarget, isProblem, reactTo, recordingStartReaction } from "./recording.ts";
 import { S } from "../strings.ts";
 
 test("a blocked permission shows its pane and ends the recording", () => {
@@ -38,4 +38,25 @@ test("a recording error during start applies only to the recording that started"
   ] as const;
   assert.equal(recordingStartReaction("other", [...errors]), null);
   assert.deepEqual(recordingStartReaction("current", [...errors]), { blocked: "system", toast: null, stop: true });
+});
+
+test("annotations are never fetched for a stopping or deleted meeting", () => {
+  const loaded = new Set<string>();
+  const deleted = new Set<string>(["discarded"]);
+  const target = (recordingId: string | undefined, stopping: boolean, statusId?: string) =>
+    annotationLoadTarget({
+      recordingId,
+      stopping,
+      statusId,
+      hasAnnotations: (id) => loaded.has(id),
+      isDeleted: (id) => deleted.has(id),
+    });
+
+  assert.equal(target("live-1", false), "live-1");
+  assert.equal(target("live-1", true), undefined);
+  assert.equal(target("discarded", false), undefined);
+  assert.equal(target(undefined, false, "discarded"), undefined);
+  assert.equal(target("live-1", true, "status-2"), "status-2");
+  loaded.add("status-2");
+  assert.equal(target("live-1", true, "status-2"), undefined);
 });

@@ -102,6 +102,14 @@ interface AnnotationDraft {
   migrateLegacy: boolean;
 }
 
+const TEXT_SAVE_DELAY_MS = 300;
+
+interface DelayedSave {
+  timer: ReturnType<typeof setTimeout>;
+  promise: Promise<void>;
+  finish: (write: boolean) => void;
+}
+
 export function createAnnotationStore(
   save: (id: string, data: MeetingAnnotations) => Promise<MeetingAnnotations>,
   storage?: AnnotationStorage,
@@ -109,6 +117,7 @@ export function createAnnotationStore(
   const drafts = new Map<string, AnnotationDraft>();
   const saves = createSaveQueue();
   const pendingActions = new Map<string, Set<string>>();
+  const delayed = new Map<string, DelayedSave>();
 
   async function writeDraft(id: string, draft: AnnotationDraft) {
     const { data } = draft;
@@ -125,12 +134,48 @@ export function createAnnotationStore(
     return saves.enqueue(id, () => writeDraft(id, draft));
   }
 
+  function release(id: string, write: boolean) {
+    const pending = delayed.get(id);
+    if (!pending) return;
+    delayed.delete(id);
+    clearTimeout(pending.timer);
+    pending.finish(write);
+    return pending.promise;
+  }
+
+  function scheduleTextSave(id: string) {
+    const previous = delayed.get(id);
+    if (previous) {
+      clearTimeout(previous.timer);
+      previous.timer = setTimeout(() => release(id, true), TEXT_SAVE_DELAY_MS);
+      return previous.promise;
+    }
+    let finish: DelayedSave["finish"] = () => {};
+    const promise = new Promise<void>((resolve, reject) => {
+      finish = (write) => {
+        const draft = drafts.get(id);
+        if (write && draft) void persist(id, draft).then(resolve, reject);
+        else resolve();
+      };
+    });
+    delayed.set(id, { promise, finish, timer: setTimeout(() => release(id, true), TEXT_SAVE_DELAY_MS) });
+    return promise;
+  }
+
   function openDraft(id: string, stored: MeetingAnnotations) {
     const legacy = hasAnnotations(stored) ? EMPTY_ANNOTATIONS : readLegacyAnnotations(id, storage);
     const migrateLegacy = hasAnnotations(legacy);
     const draft = { data: migrateLegacy ? legacy : stored, saved: stored, migrateLegacy };
     drafts.set(id, draft);
     return draft;
+  }
+
+  async function flush(id: string) {
+    const draft = drafts.get(id);
+    await (release(id, true) ?? saves.settled(id));
+    while (draft && drafts.get(id) === draft && draft.data !== draft.saved) {
+      await (release(id, true) ?? persist(id, draft));
+    }
   }
 
   return {
@@ -154,8 +199,23 @@ export function createAnnotationStore(
     edit(id: string, update: (data: MeetingAnnotations) => MeetingAnnotations) {
       const draft = drafts.get(id);
       if (!draft) return;
-      draft.data = update(draft.data);
-      return persist(id, draft);
+      const before = draft.data;
+      const after = update(before);
+      if (before === after) return;
+      draft.data = after;
+      const markerLabelOnly = before.liveMarkers !== after.liveMarkers &&
+        before.liveMarkers.length === after.liveMarkers.length &&
+        after.liveMarkers.every((marker, index) => {
+          const prev = before.liveMarkers[index];
+          return marker.id === prev.id && marker.time === prev.time && marker.tag === prev.tag && marker.createdAt === prev.createdAt;
+        }) &&
+        after.liveMarkers.some((marker, index) => marker.label !== before.liveMarkers[index].label);
+      const textChanged = before.scratchpad !== after.scratchpad || (
+        before.bookmarks !== after.bookmarks && before.bookmarks.length === after.bookmarks.length &&
+        after.bookmarks.some((bookmark, index) => bookmark.note !== before.bookmarks[index].note)
+      ) || markerLabelOnly;
+      if (textChanged) return scheduleTextSave(id);
+      return release(id, true) ?? persist(id, draft);
     },
     toggleAction({ id, key, load, toggle }: {
       id: string;
@@ -167,6 +227,7 @@ export function createAnnotationStore(
       if (pending.has(key)) return;
       pending.add(key);
       pendingActions.set(id, pending);
+      release(id, true);
       return saves.enqueue(id, async () => {
         try {
           if (!drafts.has(id) && hasAnnotations(readLegacyAnnotations(id, storage))) {
@@ -192,17 +253,26 @@ export function createAnnotationStore(
       });
     },
     replace(id: string, stored: MeetingAnnotations) {
+      release(id, false);
       drafts.set(id, { data: stored, saved: stored, migrateLegacy: false });
     },
-    async flush(id: string) {
-      const draft = drafts.get(id);
-      await saves.settled(id);
-      while (draft && drafts.get(id) === draft && draft.data !== draft.saved) {
-        await persist(id, draft);
-      }
+    flush,
+    async flushAll() {
+      const ids = Array.from(new Set([...delayed.keys(), ...drafts.keys()]));
+      const results = await Promise.allSettled(ids.map((id) => {
+        const draft = drafts.get(id);
+        if (!delayed.has(id) && (!draft || draft.data === draft.saved)) return Promise.resolve();
+        return flush(id);
+      }));
+      const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+      if (failed) throw failed.reason;
     },
-    settled: saves.settled,
+    settled(id: string) {
+      release(id, true);
+      return saves.settled(id);
+    },
     forget(id: string) {
+      release(id, false);
       drafts.delete(id);
       clearLegacyAnnotations(id, storage);
     },

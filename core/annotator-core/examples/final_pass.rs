@@ -39,11 +39,19 @@ fn rss_mb() -> String {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--loop") {
+        if args.len() < 4 {
+            eprintln!("usage: final_pass --loop <input> <output> <seconds>");
+            std::process::exit(2);
+        }
         let pcm = audio::load_16k(&PathBuf::from(&args[1])).unwrap();
         let seconds: usize = args[3].parse().unwrap();
         let out: Vec<f32> = pcm.iter().copied().cycle().take(seconds * 16_000).collect();
         std::fs::write(&args[2], audio::wav_bytes_16k(&out)).unwrap();
         return;
+    }
+    if args.is_empty() {
+        eprintln!("usage: final_pass <main-audio> [system-audio]");
+        std::process::exit(2);
     }
     let store = ModelStore::new(ModelStore::default_dir()).unwrap();
     let vad = SileroVad::new(&store.path("silero-vad").unwrap()).unwrap();

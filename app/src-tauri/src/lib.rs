@@ -1,4 +1,5 @@
 pub mod commands;
+mod engine_cache;
 pub mod export;
 pub mod inbox;
 pub mod jobs;
@@ -10,7 +11,6 @@ mod macos_tap;
 pub mod qa;
 pub mod recorder;
 pub mod search;
-mod secrets;
 pub mod session;
 pub mod settings;
 pub mod setup;
@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use annotator_core::models::ModelStore;
 use tauri::{Emitter, Manager, RunEvent};
 
-use commands::{AppState, JOB_PROGRESS, MEETING_UPDATED};
+use commands::{AppState, JOB_PROGRESS, MEETING_UPDATED, RecordingSlot};
 use jobs::{JobEvent, Jobs};
 use library::{Library, MeetingView};
 use settings::Settings;
@@ -34,16 +34,30 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn load_dotenv(
+    allow_cwd: bool,
+    load_cwd: impl FnOnce() -> Result<(), dotenvy::Error>,
+    load_app_data: impl FnOnce() -> Result<(), dotenvy::Error>,
+) -> Result<(), dotenvy::Error> {
+    if allow_cwd {
+        load_cwd().or_else(|e| {
+            if e.not_found() {
+                load_app_data()
+            } else {
+                Err(e)
+            }
+        })
+    } else {
+        load_app_data()
+    }
+}
+
 pub fn run() {
-    // dotenvy::dotenv() searches the working directory and its parents; an app launched from
-    // Finder starts in "/", so it never finds a .env there. Fall back to the app's data dir.
-    let dotenv = dotenvy::dotenv().map(|_| ()).or_else(|e| {
-        if e.not_found() {
-            dotenvy::from_path(Library::default_root().with_file_name(".env"))
-        } else {
-            Err(e)
-        }
-    });
+    let dotenv = load_dotenv(
+        cfg!(debug_assertions),
+        || dotenvy::dotenv().map(|_| ()),
+        || dotenvy::from_path(Library::default_root().with_file_name(".env")),
+    );
     match dotenv {
         Ok(_) => {}
         Err(e) if e.not_found() => {}
@@ -54,7 +68,7 @@ pub fn run() {
         Err(_) => log::warn("reading .env failed"),
     }
     let library = Library::new(Library::default_root());
-    let store = ModelStore::new(ModelStore::default_dir()).expect("model store");
+    let store = Arc::new(ModelStore::new(ModelStore::default_dir()).expect("model store"));
     tauri::Builder::default()
         // Registered first: a second launch exits here and focuses the running window.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -70,23 +84,6 @@ pub fn run() {
             if library.recover_after_crash(recorder::recover).is_err() {
                 log::warn("crash recovery failed");
             }
-            let retention_app = app.handle().clone();
-            let retention_library = library.clone();
-            thread::spawn(move || {
-                let mut last_run: Option<SystemTime> = None;
-                loop {
-                    let now = SystemTime::now();
-                    if last_run.is_none_or(|t| !now.duration_since(t).is_ok_and(|d| d < DAY)) {
-                        last_run = Some(now);
-                        let settings = Settings::load(&Settings::default_path());
-                        let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                        for meta in retention_library.delete_due_audio(&settings, now) {
-                            let _ = retention_app.emit(MEETING_UPDATED, MeetingView::from(meta));
-                        }
-                    }
-                    thread::sleep(HOUR);
-                }
-            });
             let handle = app.handle().clone();
             let notify: jobs::Notify = Arc::new(move |event| {
                 let _ = match event {
@@ -96,26 +93,45 @@ pub fn run() {
                     progress @ JobEvent::Progress { .. } => handle.emit(JOB_PROGRESS, progress),
                 };
             });
-            let secrets = Arc::new(secrets::KeyringStore);
-            let asr = Arc::new(Mutex::new(setup::Asr::from_env(
-                &Settings::load(&Settings::default_path()),
-                secrets.as_ref(),
-            )));
-            let loader_asr = Arc::clone(&asr);
-            let loader: jobs::Loader = Box::new(move || {
-                let asr = lock(&loader_asr).clone();
-                setup::load_engines(&ModelStore::new(ModelStore::default_dir())?, &asr)
+            let asr = Arc::new(Mutex::new(setup::Asr::from_env()));
+            let engines = Arc::new(engine_cache::EngineCache::new(engine_cache::IDLE_TIMEOUT));
+            let jobs = Arc::new(Jobs::start_cached(
+                library.clone(),
+                Settings::default_path(),
+                store.clone(),
+                asr.clone(),
+                engines.clone(),
+                notify,
+            ));
+            let retention_app = app.handle().clone();
+            let retention_jobs = jobs.clone();
+            thread::spawn(move || {
+                let mut last_run: Option<SystemTime> = None;
+                loop {
+                    let now = SystemTime::now();
+                    if last_run.is_none_or(|t| !now.duration_since(t).is_ok_and(|d| d < DAY)) {
+                        last_run = Some(now);
+                        let settings = Settings::load(&Settings::default_path());
+                        let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                        for meta in retention_jobs.delete_due_audio(&settings, now) {
+                            let _ = retention_app.emit(MEETING_UPDATED, MeetingView::from(meta));
+                        }
+                    }
+                    thread::sleep(HOUR);
+                }
             });
             app.manage(AppState {
-                jobs: Jobs::start(library.clone(), Settings::default_path(), loader, notify),
+                jobs,
+                engines,
                 library,
                 store,
                 asr,
-                secrets,
-                recording: Mutex::new(None),
-                downloading: Mutex::new(None),
-                asking: Mutex::new(None),
-                hud_restore: Mutex::new(None),
+                recording: Arc::new(Mutex::new(RecordingSlot::Idle)),
+                downloading: Arc::new(Mutex::new(None)),
+                asking: Arc::new(Mutex::new(None)),
+                hud_restore: Arc::new(Mutex::new(None)),
+                authorized_imports: Arc::default(),
+                authorized_exports: Arc::default(),
             });
             Ok(())
         })
@@ -124,6 +140,7 @@ pub fn run() {
             commands::download_models,
             commands::cancel_download,
             commands::processing_info,
+            commands::notes_destination,
             commands::list_meetings,
             commands::search_meetings,
             commands::list_action_items,
@@ -152,10 +169,7 @@ pub fn run() {
             commands::get_settings,
             commands::set_retention,
             commands::save_settings,
-            commands::set_api_key,
-            commands::clear_api_key,
             commands::list_audio_devices,
-            commands::list_notes_models,
             commands::retention_notice_counts,
             commands::answer_retention_notice,
             commands::export_meeting,
@@ -170,6 +184,8 @@ pub fn run() {
             commands::open_logs_folder,
             commands::open_mic_settings,
             commands::open_system_audio_settings,
+            commands::pick_open_file,
+            commands::pick_save_file,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the app")
@@ -199,5 +215,57 @@ mod tests {
         });
         assert!(state.is_poisoned());
         assert!(*lock(&state));
+    }
+
+    #[test]
+    fn release_dotenv_only_loads_app_data_env_and_debug_falls_back_on_missing_cwd() {
+        let loaded = std::cell::RefCell::new(Vec::new());
+        load_dotenv(
+            false,
+            || {
+                loaded.borrow_mut().push("cwd");
+                Ok(())
+            },
+            || {
+                loaded.borrow_mut().push("app-data");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*loaded.borrow(), ["app-data"]);
+
+        loaded.borrow_mut().clear();
+        load_dotenv(
+            true,
+            || {
+                loaded.borrow_mut().push("cwd");
+                Err(dotenvy::Error::Io(std::io::Error::from(
+                    std::io::ErrorKind::NotFound,
+                )))
+            },
+            || {
+                loaded.borrow_mut().push("app-data");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*loaded.borrow(), ["cwd", "app-data"]);
+
+        loaded.borrow_mut().clear();
+        assert!(
+            load_dotenv(
+                true,
+                || {
+                    loaded.borrow_mut().push("cwd");
+                    Err(dotenvy::Error::LineParse("bad".into(), 0))
+                },
+                || {
+                    loaded.borrow_mut().push("app-data");
+                    Ok(())
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(*loaded.borrow(), ["cwd"]);
     }
 }

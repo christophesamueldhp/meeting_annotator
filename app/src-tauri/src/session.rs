@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::thread::JoinHandle;
@@ -15,6 +17,11 @@ pub trait Capture: Send {
     fn path(&self) -> &Path;
     fn device(&self) -> &str;
     fn stop(self: Box<Self>) -> Result<f64>;
+
+    fn stop_with_sound(self: Box<Self>) -> Result<(f64, bool)> {
+        let path = self.path().to_path_buf();
+        Ok((self.stop()?, recorder::has_sound(&path)))
+    }
 }
 
 impl Capture for Recorder {
@@ -28,6 +35,10 @@ impl Capture for Recorder {
 
     fn stop(self: Box<Self>) -> Result<f64> {
         Recorder::stop(*self)
+    }
+
+    fn stop_with_sound(self: Box<Self>) -> Result<(f64, bool)> {
+        Recorder::stop_with_sound(*self)
     }
 }
 
@@ -165,26 +176,30 @@ impl Session {
         self.live_workers.extend(start(self.live_cancel.clone()));
     }
 
-    fn stop_tracks(self) -> (Result<f64>, bool) {
+    fn stop_tracks(self, join_live: bool) -> (Result<(f64, bool)>, bool, f64) {
         self.cancel_live();
-        let system = self.system.map(|c| (c.path().to_path_buf(), c.stop()));
-        let mic = self.mic.stop();
-        for worker in self.live_workers {
-            if worker.join().is_err() {
-                crate::log::warn("live draft worker panicked");
+        let system = self.system.map(|c| c.stop_with_sound());
+        let mic = self.mic.stop_with_sound();
+        if join_live {
+            for worker in self.live_workers {
+                if worker.join().is_err() {
+                    crate::log::warn("live draft worker panicked");
+                }
             }
         }
-        let system_kept =
-            system.is_none_or(|(path, d)| d.is_ok_and(|d| d > 0.0) && recorder::has_sound(&path));
-        (mic, system_kept)
+        let (system_kept, system_duration) = match system {
+            None => (true, 0.0),
+            Some(Ok((duration, true))) if duration > 0.0 => (true, duration),
+            Some(_) => (false, 0.0),
+        };
+        (mic, system_kept, system_duration)
     }
 
     pub fn stop(self, lib: &Library, queue: impl FnOnce(&str) -> Result<Meta>) -> Result<Stopped> {
         let id = self.id.clone();
-        let mic_path: PathBuf = self.mic.path().to_path_buf();
         let had_system = self.system.is_some();
-        let (mic, system_kept) = self.stop_tracks();
-        if mic.is_ok() && nothing_recorded(&mic_path, had_system && system_kept) {
+        let (mic, system_kept, system_duration) = self.stop_tracks(true);
+        if mic.as_ref().is_ok_and(|(_, sound)| !sound) && !(had_system && system_kept) {
             let meta = if lib.discard_empty_recording(&id)? {
                 None
             } else {
@@ -197,7 +212,13 @@ impl Session {
             });
         }
         let duration_s = match mic {
-            Ok(duration_s) => duration_s,
+            Ok((mic_duration, _)) => {
+                if system_kept {
+                    mic_duration.max(system_duration)
+                } else {
+                    mic_duration
+                }
+            }
             Err(e) => {
                 let failed =
                     RecordingEnd::Failed(format!("The recording could not be saved: {e:#}"));
@@ -230,19 +251,32 @@ impl Session {
 
     pub fn save_on_exit(self, lib: &Library) -> Result<()> {
         let id = self.id.clone();
-        let (mic, system_kept) = self.stop_tracks();
-        let duration_s = mic?;
-        lib.recording_ended(&id, system_kept, RecordingEnd::Recovered { duration_s })?;
-        Ok(())
+        let (mic, system_kept, system_duration) = self.stop_tracks(false);
+        match mic {
+            Ok((mic_duration, _)) => {
+                let duration_s = if system_kept {
+                    mic_duration.max(system_duration)
+                } else {
+                    mic_duration
+                };
+                lib.recording_ended(&id, system_kept, RecordingEnd::Recovered { duration_s })?;
+                Ok(())
+            }
+            Err(e) => {
+                let failed =
+                    RecordingEnd::Failed(format!("The recording could not be saved: {e:#}"));
+                let _ = lib.recording_ended(&id, system_kept, failed);
+                Err(e)
+            }
+        }
     }
-}
-
-fn nothing_recorded(mic: &Path, system_heard: bool) -> bool {
-    !system_heard && !recorder::has_sound(mic)
 }
 
 #[cfg(test)]
 mod tests {
+    fn nothing_recorded(mic: &Path, system_heard: bool) -> bool {
+        !system_heard && !recorder::has_sound(mic)
+    }
     use super::*;
     use std::sync::Mutex;
 
@@ -493,13 +527,15 @@ mod tests {
                     elapsed_s: paused.elapsed_s
                 }
             );
+            let cancel = session.live_cancel.clone();
             session.pause();
             if on_exit {
                 session.save_on_exit(&lib).unwrap();
+                assert!(cancel.is_cancelled());
             } else {
                 session.stop(&lib, queue(&lib)).unwrap();
+                assert!(live_finished.load(std::sync::atomic::Ordering::SeqCst));
             }
-            assert!(live_finished.load(std::sync::atomic::Ordering::SeqCst));
             let saved = lib.load(&meta.id).unwrap();
             assert_eq!(
                 saved.status,
@@ -656,15 +692,79 @@ mod tests {
             ..Rig::new()
         };
         let (mut session, meta) = rig.start(&lib, true).unwrap();
-        let live_finished = add_live_worker(&mut session);
+        let _live_finished = add_live_worker(&mut session);
         let cancel = session.live_cancel.clone();
         assert!(!cancel.is_cancelled());
         session.save_on_exit(&lib).unwrap();
         assert!(cancel.is_cancelled());
-        assert!(live_finished.load(std::sync::atomic::Ordering::SeqCst));
         let left = lib.load(&meta.id).unwrap();
         assert_eq!((left.status, left.duration_s), (Status::Recovered, 2.0));
         assert!(!left.online());
+    }
+
+    #[test]
+    fn save_on_exit_does_not_block_on_slow_live_workers_and_marks_mic_failure_failed() {
+        let (_d, lib) = lib();
+        let rig = Rig {
+            fail_stop: Some(Track::Mic),
+            ..Rig::new()
+        };
+        let (mut session, meta) = rig.start(&lib, false).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let cancel = session.live_cancel.clone();
+        session.start_live(|_| {
+            vec![std::thread::spawn(move || {
+                let _ = rx.recv();
+            })]
+        });
+        assert!(session.save_on_exit(&lib).is_err());
+        assert!(cancel.is_cancelled());
+        let failed = lib.load(&meta.id).unwrap();
+        assert_eq!(failed.status, Status::Failed);
+        assert!(failed.error.as_deref().unwrap().contains("disk full"));
+        let _ = tx.send(());
+    }
+
+    #[test]
+    fn stop_and_save_on_exit_use_max_of_mic_and_kept_system_duration() {
+        struct TimedCapture {
+            path: PathBuf,
+            duration: f64,
+        }
+        impl Capture for TimedCapture {
+            fn path(&self) -> &Path {
+                &self.path
+            }
+            fn device(&self) -> &str {
+                "Timed"
+            }
+            fn stop(self: Box<Self>) -> Result<f64> {
+                Ok(self.duration)
+            }
+        }
+
+        for on_exit in [false, true] {
+            let (_d, lib) = lib();
+            let (session, meta) =
+                Session::start(&lib, "T", true, true, &|_id, track, path, _, _, _| {
+                    write_wav(path, SPEECH);
+                    Ok(Box::new(TimedCapture {
+                        path: path.to_path_buf(),
+                        duration: match track {
+                            Track::Mic => 1.5,
+                            Track::System => 7.25,
+                        },
+                    }))
+                })
+                .unwrap();
+            if on_exit {
+                session.save_on_exit(&lib).unwrap();
+            } else {
+                session.stop(&lib, queue(&lib)).unwrap();
+            }
+            let saved = lib.load(&meta.id).unwrap();
+            assert_eq!(saved.duration_s, 7.25);
+        }
     }
 
     #[test]

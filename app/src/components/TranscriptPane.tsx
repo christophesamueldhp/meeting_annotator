@@ -1,4 +1,5 @@
-import { memo, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { memo, useCallback, useDeferredValue, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   api,
   audioSource,
@@ -21,13 +22,13 @@ import {
   allAnnotationTimes, filterSegments, nearestSegmentIndex, removeLiveMarker, setSegmentBookmarkNote,
   setScratchpad, setSegmentBookmarkTag, toggleSegmentBookmark, type AnnotationTime,
 } from "../lib/annotations";
-import { glossaryTermKey, suggestGlossaryTerms } from "../lib/glossarySuggest";
 import { createLatestRequest } from "../lib/latestRequest";
-import { copyMarkdown, transcriptToMarkdown } from "../lib/markdown";
-import { addNoteItem, blankNotes, keyedActions } from "../lib/noteItems";
-import { annotatorShortcut, isEditingTarget, playbackRate, SEEK_STEP_S, shortcutTargetBlocked, transcriptShortcut, type PlaybackRate } from "../lib/playback";
+import "./review.css";
+import { copyMarkdown, notesToMarkdown, transcriptToMarkdown } from "../lib/markdown";
+import { addNoteItem, blankNotes, keyedActions, type ActionNotesSave, type NotesEdit, type NotesEditOptions } from "../lib/noteItems";
+import { annotatorShortcut, isEditingTarget, playbackRate, SEEK_STEP_S, shortcutLabel, shortcutTargetBlocked, transcriptShortcut, type PlaybackRate } from "../lib/playback";
 import { notesSaves } from "../lib/saveQueue";
-import { stepMatch, transcriptMatches, type SearchJump } from "../lib/search";
+import { highlightTranscript, stepMatch, transcriptMatches, type SearchJump } from "../lib/search";
 import { currentIndex, meetingLength, speakerColor } from "../lib/timeline";
 import {
   latestTextUndo, pushTextUndo, remapTextUndo, splitOffset, type PendingTranscriptEdit, type TextUndo,
@@ -41,6 +42,7 @@ import { InlineInput } from "./InlineInput";
 import { NotesPanel } from "./NotesPanel";
 import { PaneHeader } from "./PaneHeader";
 import { Scratchpad } from "./Scratchpad";
+import { TranscriptList, type TranscriptListHandle } from "./TranscriptList";
 import { TagEditor } from "./TagEditor";
 import type { CarryOverSources } from "../lib/carryOver";
 import { SpeakerLanes } from "./SpeakerLanes";
@@ -56,20 +58,33 @@ const EXPORTS: { format: ExportFormat; label: string; ext: string }[] = [
 ];
 const NEW_SPEAKER = "__new__";
 const EMPTY_SEGMENTS: Segment[] = [];
-const REVIEW_PANELS: readonly ["transcript", "notes"] = ["transcript", "notes"];
+const EMPTY_SPEAKERS: Speaker[] = [];
+const EMPTY_BOOKMARKS: SegmentBookmark[] = [];
+const REVIEW_PANELS: readonly ["notes", "transcript", "personal"] = ["notes", "transcript", "personal"];
+const PANEL_LABELS = { notes: "Overview", transcript: S.transcript, personal: "My notes" };
+
+function transcriptMetadata(meta: Meta) {
+  return JSON.stringify([meta.speaker_names, meta.speaker_strip, meta.duration_s]);
+}
 
 type TranscriptJump =
   | { kind: "annotation"; index: number; mark: AnnotationTime }
   | { kind: "citation" | "search"; index: number; time: number };
 
 interface Props {
+  insertedNote?: { id: string; sequence: number };
+  onSettings?: () => void;
+  automaticBusy: boolean;
+  automaticError: string | null;
+  onClearAutomaticError: () => void;
   meta: Meta;
   tagSuggestions: readonly string[];
   onTagsChange: (tags: string[]) => Promise<void>;
   carryOver: CarryOverSources;
+  toolbar: HTMLDivElement | null;
+  onTranscriptVisibility: (visible: boolean) => void;
   searchJump: SearchJump | null;
   settings: Settings | null;
-  onAddGlossaryTerm: (term: string) => Promise<void>;
   annotations: MeetingAnnotations;
   onAnnotationsLoaded: (id: string, data: MeetingAnnotations) => void;
   onAnnotationsStored: (id: string, data: MeetingAnnotations) => void;
@@ -81,22 +96,39 @@ interface Props {
   pendingEdit: PendingTranscriptEdit | null;
   onTranscriptEdit: (id: string, edit: PendingTranscriptEdit | null) => boolean;
   onFlushAnnotations: () => Promise<void>;
+  onSaveActionNotes: (save: ActionNotesSave) => Promise<void>;
   onNotesChanged: () => void;
   onError: (e: unknown) => void;
   onNotice: (message: string) => void;
   onTranscribe: (numSpeakers: number | null) => void;
-  onDelete: () => void;
+  onDelete: () => Promise<void>;
   onMetaChanged: (meta: Meta) => void;
 }
 
 export function TranscriptPane({
-  meta, tagSuggestions, onTagsChange, carryOver, searchJump, settings, annotations, onAnnotationsLoaded, onAnnotationsStored, onAnnotationsChange,
-  onActionToggle, isActionToggleDisabled, onNotesChanged, onAddGlossaryTerm,
-  undoHistory, onUndoHistoryChange, pendingEdit, onTranscriptEdit, onFlushAnnotations,
+  insertedNote, onSettings, toolbar, onTranscriptVisibility, meta, tagSuggestions, onTagsChange, carryOver, searchJump, settings, automaticBusy, automaticError, onClearAutomaticError, annotations, onAnnotationsLoaded, onAnnotationsStored, onAnnotationsChange,
+  onActionToggle, isActionToggleDisabled, onNotesChanged,
+  undoHistory, onUndoHistoryChange, pendingEdit, onTranscriptEdit, onFlushAnnotations, onSaveActionNotes,
   onError, onNotice, onTranscribe, onDelete, onMetaChanged,
 }: Props) {
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
-  const [compactPanel, setCompactPanel] = useState<(typeof REVIEW_PANELS)[number]>("transcript");
+  const [compactPanel, setCompactPanel] = useState<(typeof REVIEW_PANELS)[number]>("notes");
+  useEffect(() => {
+    onTranscriptVisibility(compactPanel === "transcript");
+    return () => onTranscriptVisibility(false);
+  }, [compactPanel, onTranscriptVisibility]);
+  const lastInsertion = useRef(insertedNote?.sequence);
+  const [scratchReveal, setScratchReveal] = useState(0);
+  const [tagsOpen, setTagsOpen] = useState(false);
+  const showPersonal = useCallback(() => {
+    setCompactPanel("personal");
+    setScratchReveal((value) => value + 1);
+  }, []);
+  useEffect(() => {
+    if (!insertedNote || insertedNote.sequence === lastInsertion.current) return;
+    lastInsertion.current = insertedNote.sequence;
+    if (insertedNote.id === meta.id) showPersonal();
+  }, [insertedNote, meta.id, showPersonal]);
   const [liveMarkersOpen, setLiveMarkersOpen] = useState(false);
   const [speakerFilter, setSpeakerFilter] = useState<string | null>(null);
   const [onlyBookmarked, setOnlyBookmarked] = useState(false);
@@ -109,40 +141,26 @@ export function TranscriptPane({
   const [playing, setPlaying] = useState(false);
   const [rate, setRate] = useState<PlaybackRate>(1);
   const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
   const [matchPosition, setMatchPosition] = useState(0);
   const [generatingNotes, setGeneratingNotes] = useState(false);
   const [notesDraft, setNotesDraft] = useState<Notes | null>(null);
+  const [savingActionEdit, setSavingActionEdit] = useState(false);
   const [exporting, setExporting] = useState(false);
-  const [suggestions, setSuggestions] = useState<string[]>([]);
-  const [savingTerms, setSavingTerms] = useState<string[]>([]);
+  const exportInFlight = useRef(false);
   const pendingNotes = useRef<Notes | null>(null);
+  const actionEditInFlight = useRef(false);
   const audio = useRef<HTMLAudioElement>(null);
   const pendingSeek = useRef<number | null>(null);
   const search = useRef<HTMLInputElement>(null);
-  const segmentList = useRef<HTMLOListElement>(null);
+  const segmentList = useRef<TranscriptListHandle>(null);
   const focusedNotesSearch = useRef<SearchJump | null>(null);
   const detailRequests = useRef(createLatestRequest());
   const notesRevision = useRef(0);
   const reviewId = useId();
-  const panelIds = { transcript: `${reviewId}-transcript`, notes: `${reviewId}-notes` };
+  const panelIds = { personal: reviewId + "-personal", transcript: `${reviewId}-transcript`, notes: `${reviewId}-notes` };
   const liveMarkersId = `${reviewId}-live-markers`;
-  const titleId = `${panelIds.transcript}-heading`;
   const id = meta.id;
-  const glossary = settings?.glossary;
-  const glossaryKeys = new Set(glossary?.map(glossaryTermKey));
-  const visibleSuggestions = suggestions.filter((term) => !glossaryKeys.has(glossaryTermKey(term)));
-
-  async function addGlossaryTerm(term: string) {
-    setSavingTerms((pending) => [...pending, term]);
-    try {
-      await onAddGlossaryTerm(term);
-      setSuggestions((terms) => terms.filter((candidate) => candidate !== term));
-    } catch (error) {
-      onError(error);
-    } finally {
-      setSavingTerms((pending) => pending.filter((candidate) => candidate !== term));
-    }
-  }
 
   const showDetail = useCallback((next: MeetingDetail, notesAtRequest: number) => {
     onAnnotationsLoaded(id, next.annotations);
@@ -151,7 +169,7 @@ export function TranscriptPane({
       : next);
   }, [id, onAnnotationsLoaded]);
 
-  async function refreshDetail() {
+  const refreshDetail = useEffectEvent(async () => {
     const isCurrent = detailRequests.current.start();
     const notesAtRequest = notesRevision.current;
     try {
@@ -163,15 +181,21 @@ export function TranscriptPane({
     } catch (error) {
       if (isCurrent()) onError(error);
     }
-  }
+  });
 
   useEffect(() => {
-    if (pendingEdit === null) refreshDetail();
+    void refreshDetail();
     return () => detailRequests.current.invalidate();
-  }, [meta, settings, pendingEdit]);
-  useEvent(events.notesDone, (doneId) => {
-    if (doneId === meta.id) refreshDetail();
+  }, [id, meta.status, meta.audio_deleted_at, settings?.retention, automaticBusy]);
+  const metadata = useMemo(() => transcriptMetadata(meta), [meta]);
+  const refreshExternalEdit = useEffectEvent(() => {
+    if (detail && pendingEdit === null && transcriptMetadata(detail.meta) !== metadata) void refreshDetail();
   });
+  useEffect(() => { refreshExternalEdit(); }, [metadata]);
+  const refreshGeneratedNotes = useEffectEvent((doneId: string) => {
+    if (doneId === id) void refreshDetail();
+  });
+  useEvent(events.notesDone, (doneId) => refreshGeneratedNotes(doneId));
 
   const updateNotes = useCallback((notes: StoredNotes) => {
     notesRevision.current += 1;
@@ -181,46 +205,50 @@ export function TranscriptPane({
 
   const transcript = detail?.transcript;
   const segments = transcript?.segments ?? EMPTY_SEGMENTS;
-  const visible = useMemo(() => filterSegments(segments, { speaker: speakerFilter, onlyBookmarked, bookmarks: annotations.bookmarks }),
-    [segments, speakerFilter, onlyBookmarked, annotations.bookmarks]);
+  useEffect(() => {
+    if (transcript && speakerFilter !== null && !segments.some(({ speaker }) => speaker === speakerFilter)) {
+      setSpeakerFilter(null);
+      setMatchPosition(0);
+    }
+  }, [speakerFilter, segments, transcript]);
+  const filterBookmarks = onlyBookmarked ? annotations.bookmarks : EMPTY_BOOKMARKS;
+  const visible = useMemo(() => filterSegments(segments, { speaker: speakerFilter, onlyBookmarked, bookmarks: filterBookmarks }),
+    [segments, speakerFilter, onlyBookmarked, filterBookmarks]);
   const bookmarks = useMemo(() => new Map(annotations.bookmarks.map((item) => [item.segmentIndex, item])), [annotations.bookmarks]);
-  const marks = useMemo(() => allAnnotationTimes(annotations), [annotations]);
-  const matches = useMemo(() => transcriptMatches(visible.map(({ segment }) => segment), query)
-    .map((index) => visible[index].index), [visible, query]);
+  const marks = useMemo(() => allAnnotationTimes(annotations), [annotations.bookmarks, annotations.liveMarkers]);
+  const matches = useMemo(() => transcriptMatches(visible.map(({ segment }) => segment), deferredQuery)
+    .map((index) => visible[index].index), [visible, deferredQuery]);
   const matchedSegments = useMemo(() => new Set(matches), [matches]);
   const position = Math.min(matchPosition, matches.length - 1);
   const activeMatch = matches[position];
   const playingIndex = currentIndex(segments, current);
   const filtered = speakerFilter !== null || onlyBookmarked;
-  const notesBusy = generatingNotes || (detail?.notes_busy ?? false);
+  const notesBusy = automaticBusy || generatingNotes || (detail?.notes_busy ?? false);
   const changingSegments = pendingEdit !== null && pendingEdit !== "text";
-  const undoIndex = latestTextUndo(undoHistory, segments);
+  const undoIndex = useMemo(() => latestTextUndo(undoHistory, segments), [undoHistory, segments]);
   const exportSlug = meta.title.toLowerCase().normalize("NFC")
     .replace(/[^\p{L}\p{N}\p{M}]+/gu, "-").replace(/^-|-$/g, "") || "meeting";
 
-  function scrollSegment(index: number, smooth: boolean) {
-    if (index < 0) return;
-    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    segmentList.current?.querySelector(`[data-segment-index="${index}"]`)
-      ?.scrollIntoView({ block: "nearest", behavior: smooth && !reducedMotion ? "smooth" : "instant" });
-  }
+  const scrollSegment = useCallback((index: number, smooth: boolean) => {
+    segmentList.current?.scrollTo(index, smooth);
+  }, []);
 
   useEffect(() => {
-    if (activeMatch !== undefined) scrollSegment(activeMatch, false);
-  }, [activeMatch, query]);
+    if (query === deferredQuery && activeMatch !== undefined) scrollSegment(activeMatch, false);
+  }, [activeMatch, deferredQuery, query, scrollSegment]);
 
   useEffect(() => {
     if (autoFollow && playing) scrollSegment(playingIndex, true);
-  }, [autoFollow, playing, playingIndex, filtered, speakerFilter, onlyBookmarked]);
+  }, [autoFollow, playing, playingIndex, filtered, speakerFilter, onlyBookmarked, scrollSegment]);
 
   useEffect(() => {
     if (!jump) return;
-    scrollSegment(jump.index, jump.kind !== "search");
+    scrollSegment(jump.index, false);
     if (jump.kind === "search") {
       const timer = setTimeout(() => setJump((current) => current === jump ? null : current), 1800);
       return () => clearTimeout(timer);
     }
-  }, [jump]);
+  }, [jump, scrollSegment]);
 
   const playFailed = useCallback((e: unknown) => {
     if (!(e instanceof DOMException && e.name === "AbortError")) onError(S.audioUnavailable);
@@ -229,8 +257,10 @@ export function TranscriptPane({
   const toggle = useCallback(() => {
     const player = audio.current;
     if (!player) return;
-    if (player.paused) player.play().catch(playFailed);
-    else player.pause();
+    if (player.paused) {
+      setCompactPanel("transcript");
+      player.play().catch(playFailed);
+    } else player.pause();
   }, [playFailed]);
 
   const seek = useCallback((time: number) => {
@@ -293,9 +323,8 @@ export function TranscriptPane({
   const saveTextEdit = useCallback(async (index: number, before: Segment, text: string) => {
     const saved = await api.editSegmentText(id, index, text);
     onUndoHistoryChange(id, (history) => pushTextUndo(history, { index, before, after: text }));
-    setSuggestions(suggestGlossaryTerms(before.text, text, glossary ?? []));
     return saved;
-  }, [glossary, id, onUndoHistoryChange]);
+  }, [id, onUndoHistoryChange]);
   const editText = useCallback((index: number, before: Segment, text: string) =>
     runEdit("text", () => saveTextEdit(index, before, text)), [runEdit, saveTextEdit]);
   const splitSegment = useCallback((index: number, before: Segment, text: string, splitAt: number) =>
@@ -314,7 +343,6 @@ export function TranscriptPane({
     void runEdit("text", async () => {
       const next = await api.editSegmentText(id, entry.index, entry.before.text, entry.before.failed);
       onUndoHistoryChange(id, (history) => history.slice(0, undoIndex));
-      setSuggestions([]);
       return next;
     });
   }
@@ -324,36 +352,53 @@ export function TranscriptPane({
     audio.current?.play().catch(playFailed);
   }, [playFailed, seek]);
 
-  const exportClip = useCallback(async (index: number, start: number) => {
-    const seconds = Math.floor(start);
-    const minutes = Math.floor(seconds / 60).toString().padStart(2, "0");
-    const remainder = (seconds % 60).toString().padStart(2, "0");
+  const withExport = useCallback(async (run: () => Promise<void>) => {
+    if (exportInFlight.current) return;
+    exportInFlight.current = true;
     setExporting(true);
     try {
-      const path = await saveExportFile({
-        defaultPath: `${exportSlug}-${minutes}-${remainder}.wav`, filters: [{ name: S.clipFileType, extensions: ["wav"] }],
-      });
-      if (!path) return;
-      await api.exportAudioClip(id, index, path);
-      onNotice(S.exported(path));
+      await run();
     } catch (error) {
       onError(error);
     } finally {
+      exportInFlight.current = false;
       setExporting(false);
     }
-  }, [id, exportSlug, onError, onNotice]);
+  }, [onError]);
 
-  const saveNotes = useCallback((edit: (notes: Notes) => Notes, notice?: string) => {
-    if (notesBusy || changingSegments) return;
+  const exportClip = useCallback((index: number, start: number) => withExport(async () => {
+    const seconds = Math.floor(start);
+    const minutes = Math.floor(seconds / 60).toString().padStart(2, "0");
+    const remainder = (seconds % 60).toString().padStart(2, "0");
+    const path = await saveExportFile({
+      defaultPath: `${exportSlug}-${minutes}-${remainder}.wav`, filters: [{ name: S.clipFileType, extensions: ["wav"] }],
+    });
+    if (!path) return;
+    await api.exportAudioClip(id, index, path);
+    onNotice(S.exported(path));
+  }), [id, exportSlug, onNotice, withExport]);
+
+  const saveNotes = useCallback((edit: NotesEdit, options?: NotesEditOptions) => {
+    if (notesBusy || changingSegments || actionEditInFlight.current) return;
     const previous = pendingNotes.current ?? detail?.notes?.notes ?? blankNotes(settings?.asr_lang === "en" ? "en" : "id");
     const notes = edit(previous);
     if (notes === previous) return;
+    if (options?.kind === "action") {
+      actionEditInFlight.current = true;
+      setSavingActionEdit(true);
+      void onSaveActionNotes({ notes, previousActions: previous.action_items, change: options.change, onSaved: updateNotes })
+        .catch(onError).finally(() => {
+          actionEditInFlight.current = false;
+          setSavingActionEdit(false);
+        });
+      return;
+    }
     pendingNotes.current = notes;
     setNotesDraft(notes);
     void notesSaves.enqueue(id, async () => {
       try {
         updateNotes(await api.saveNotes(id, notes));
-        if (notice) onNotice(notice);
+        if (options?.kind === "notice") onNotice(options.message);
       } catch (error) {
         onError(error);
       } finally {
@@ -363,7 +408,7 @@ export function TranscriptPane({
         }
       }
     });
-  }, [changingSegments, detail?.notes, settings?.asr_lang, id, notesBusy, onError, onNotice, updateNotes]);
+  }, [changingSegments, detail?.notes, settings?.asr_lang, id, notesBusy, onError, onNotice, onSaveActionNotes, updateNotes]);
 
   const promote = useCallback((index: number, text: string, kind: "decision" | "action") => {
     const segment = segments[index];
@@ -371,47 +416,49 @@ export function TranscriptPane({
     if (!segment || segment.failed || !quote) return;
     const sources = [index];
     if (kind === "decision") {
-      saveNotes((notes) => addNoteItem(notes, { kind, text: quote, sources }), S.decisionAdded);
+      saveNotes((notes) => addNoteItem(notes, { kind, text: quote, sources }), { kind: "notice", message: S.decisionAdded });
     } else {
       const assignee = detail?.speakers.find((speaker) => speaker.label === segment.speaker)?.name ?? segment.speaker;
-      saveNotes((notes) => addNoteItem(notes, { kind, text: quote, assignee, sources }), S.actionAdded);
+      saveNotes((notes) => addNoteItem(notes, { kind, text: quote, assignee, sources }), { kind: "notice", message: S.actionAdded });
     }
   }, [detail?.speakers, saveNotes, segments]);
 
-  function clearFilters() {
+  const clearFilters = useCallback(() => {
     setSpeakerFilter(null);
     setOnlyBookmarked(false);
     setMatchPosition(0);
-  }
+  }, []);
 
-  function revealSegment(index: number, time: number) {
+  const revealSegment = useCallback((index: number, time: number) => {
     if (!visible.some((row) => row.index === index)) clearFilters();
     setCompactPanel("transcript");
     seek(time);
-  }
+  }, [clearFilters, seek, visible]);
 
-  function jumpToMark(mark: AnnotationTime) {
+  const jumpToMark = useCallback((mark: AnnotationTime) => {
     const bookmarked = mark.kind === "bookmark" ? segments[mark.segmentIndex] : undefined;
     const index = mark.kind === "bookmark" && bookmarked?.start === mark.start
       ? mark.segmentIndex : nearestSegmentIndex(segments, mark.time);
     revealSegment(index, mark.time);
     setJump({ kind: "annotation", index, mark });
-  }
+  }, [revealSegment, segments]);
 
-  function jumpToSegment(index: number) {
+  const jumpToSegment = useCallback((index: number) => {
     const segment = segments[index];
     if (!segment) return;
     setQuery("");
     setMatchPosition(0);
     revealSegment(index, segment.start);
     setJump({ kind: "citation", index, time: segment.start });
-  }
+  }, [revealSegment, segments]);
 
   const openSearchHit = useEffectEvent(({ hit }: SearchJump) => {
-    if (hit.kind === "scratchpad") return;
-    if (hit.kind === "notes" && hit.segment_index === null) {
+    if (hit.kind === "scratchpad") {
+      showPersonal();
+      return;
+    }
+    if (hit.kind === "notes" && hit.segment_index === null && hit.timestamp_s === null) {
       setCompactPanel("notes");
-      if (hit.timestamp_s !== null) seek(hit.timestamp_s);
       return;
     }
     const index = hit.segment_index;
@@ -451,7 +498,7 @@ export function TranscriptPane({
   const highlightedIndex = !playing && atJump ? jump?.index : playingIndex;
 
   const handleShortcut = useEffectEvent((e: KeyboardEvent) => {
-    if (document.querySelector("dialog[open]")) return;
+    if (document.querySelector("dialog[open], .app[inert]")) return;
     if (undoIndex >= 0 && !pendingEdit && !e.defaultPrevented && !e.isComposing && !e.shiftKey && !e.altKey
       && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && !isEditingTarget(e.target)) {
       e.preventDefault();
@@ -474,16 +521,18 @@ export function TranscriptPane({
       toggle();
       return;
     }
-    const action = annotatorShortcut(e, isEditingTarget(e.target));
+    const action = annotatorShortcut(e, blocked, compactPanel === "transcript");
     switch (action) {
       case "skip-back":
       case "skip-forward":
         if (!audio.current) return;
         seek(current + (action === "skip-back" ? -SEEK_STEP_S : SEEK_STEP_S));
         break;
-      case "bookmark":
-        toggleBookmark(playingIndex >= 0 ? playingIndex : visible[0]?.index ?? -1);
+      case "bookmark": {
+        const index = highlightedIndex ?? playingIndex;
+        toggleBookmark(index >= 0 ? index : visible[0]?.index ?? -1);
         break;
+      }
       case "toggle-follow":
         if (!audio.current) return;
         setAutoFollow((follow) => !follow);
@@ -503,13 +552,30 @@ export function TranscriptPane({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  const updateScratchpad = useCallback((update: (value: string) => string) => {
+    onAnnotationsChange((data) => setScratchpad(data, update(data.scratchpad)));
+  }, [onAnnotationsChange]);
+  const shareNotes = notesDraft ?? detail?.notes?.notes;
+  const copyNotes = useCallback(async () => {
+    if (!shareNotes) return;
+    try {
+      await copyMarkdown(notesToMarkdown(shareNotes));
+      onNotice(S.notesCopied);
+    } catch {
+      onNotice(S.copyFailed);
+    }
+  }, [onNotice, shareNotes]);
+
   const tagEditor = <TagEditor tags={meta.tags} suggestions={tagSuggestions} onSave={onTagsChange} />;
   const scratchpad = <Scratchpad meeting={meta} carryOver={carryOver} value={annotations.scratchpad} disabled={changingSegments}
-    reveal={searchJump?.hit.kind === "scratchpad" ? searchJump.sequence : undefined}
-    onUpdate={(update) => onAnnotationsChange((data) => setScratchpad(data, update(data.scratchpad)))} />;
+    reveal={transcript ? scratchReveal || undefined : searchJump?.hit.kind === "scratchpad" ? searchJump.sequence : undefined}
+    onUpdate={updateScratchpad} />;
   const notesPanel = detail && (
     <NotesPanel
       panelId={panelIds.notes}
+      onSettings={onSettings}
+      settings={settings}
+      onPersonal={transcript && !detail.transcript_error ? showPersonal : undefined}
       id={id}
       title={meta.title}
       createdAt={meta.created_at}
@@ -526,13 +592,72 @@ export function TranscriptPane({
       onSave={saveNotes}
       speakers={detail.speakers}
       busy={notesBusy}
-      transcriptEditing={changingSegments}
+      automaticError={automaticError}
+      onClearAutomaticError={onClearAutomaticError}
+      transcriptEditing={changingSegments || savingActionEdit}
       onGenerating={setGeneratingNotes}
       onError={onError}
-      onNotice={onNotice}
+      onCopy={copyNotes}
       onChange={updateNotes}
     />
   );
+  const audioDeletedNote = meta.audio_deleted_at !== null ? S.audioDeleted(formatLongDate(meta.audio_deleted_at)) : undefined;
+  const audioDeleted = audioDeletedNote !== undefined;
+  const transcriptOnly = detail?.audio_path === "" && !audioDeleted;
+  const hasAudio = !transcriptOnly && !audioDeleted;
+  useEffect(() => {
+    if (!hasAudio) {
+      setPlaying(false);
+      pendingSeek.current = null;
+    }
+  }, [hasAudio]);
+  const detailSpeakers = detail?.speakers ?? EMPTY_SPEAKERS;
+  const colorOf = useMemo(() => new Map(detailSpeakers.map((speaker, i) => [speaker.label, speakerColor(i)])), [detailSpeakers]);
+  const failedClips = useMemo(() => segments.filter((segment) => segment.failed).length, [segments]);
+  const actions = notesDraft?.action_items ?? detail?.notes?.notes.action_items;
+  const hasOpenActions = useMemo(() => !detail?.notes?.outdated &&
+    keyedActions(actions ?? []).some(({ key }) => !annotations.completedActions.includes(key)),
+  [actions, detail?.notes?.outdated, annotations.completedActions]);
+  const activeHighlight = playing || current > 0 || atJump ? highlightedIndex : undefined;
+  const activePlayingIndex = playing ? playingIndex : -1;
+  const searchTarget = jump?.kind === "search" ? jump.index : -1;
+  const renderRow = useCallback(({ segment: seg, index: i }: { segment: Segment; index: number }, position: number, rowCount: number) => (
+    <SegmentRow
+      key={`${i}:${seg.start}:${seg.end}`}
+      position={position}
+      rowCount={rowCount}
+      seg={seg}
+      index={i}
+      current={i === activeHighlight}
+      playing={i === activePlayingIndex}
+      searchTarget={i === searchTarget}
+      match={i === activeMatch ? "active" : matchedSegments.has(i) ? "match" : undefined}
+      query={matchedSegments.has(i) ? deferredQuery : ""}
+      color={colorOf.get(seg.speaker)}
+      speakers={detailSpeakers}
+      canPlay={hasAudio}
+      onPlay={play}
+      onMove={moveSegment}
+      onEditText={editText}
+      onSplit={splitSegment}
+      onMerge={i + 1 < segments.length ? mergeSegment : undefined}
+      onRetry={hasAudio && meta.can_transcribe ? retrySegment : undefined}
+      onExportClip={hasAudio ? exportClip : undefined}
+      exporting={exporting}
+      pendingEdit={pendingEdit}
+      bookmark={bookmarks.get(i)}
+      onBookmark={toggleBookmark}
+      onTag={updateTag}
+      onNote={updateMarginNote}
+      onPromote={promote}
+      notesBusy={notesBusy}
+    />
+  ), [
+    activeHighlight, activePlayingIndex, searchTarget, activeMatch, matchedSegments, deferredQuery, colorOf, detailSpeakers,
+    hasAudio, play, moveSegment, editText, splitSegment, segments.length, mergeSegment, meta.can_transcribe, retrySegment,
+    exportClip, exporting, pendingEdit, bookmarks, toggleBookmark, updateTag, updateMarginNote, promote, notesBusy,
+  ]);
+
   if (detail?.transcript_error || (detail && !transcript && notesRequested)) {
     return (
       <StatusPane meta={meta} transcriptError={detail.transcript_error ?? S.transcriptUnavailable}
@@ -551,21 +676,12 @@ export function TranscriptPane({
       </div>
     );
   }
-  const audioDeletedNote = meta.audio_deleted_at !== null ? S.audioDeleted(formatLongDate(meta.audio_deleted_at)) : undefined;
-  const audioDeleted = audioDeletedNote !== undefined;
-  const transcriptOnly = detail.audio_path === "" && !audioDeleted;
-  const hasAudio = !transcriptOnly && !audioDeleted;
   const audioDeletionNote =
     audioDeleted || detail.audio_deletion_at === null
       ? null
       : detail.audio_deletion_at <= Date.now() / 1000
         ? S.audioDeletedSoon
         : S.audioKeptUntil(formatLongDate(detail.audio_deletion_at));
-  const colorOf = new Map(detail.speakers.map((s, i) => [s.label, speakerColor(i)]));
-  const failedClips = transcript.segments.filter((s) => s.failed).length;
-  const actions = notesDraft?.action_items ?? detail.notes?.notes.action_items ?? [];
-  const hasOpenActions = !detail.notes?.outdated &&
-    keyedActions(actions).some(({ key }) => !annotations.completedActions.includes(key));
 
   function changeRate(next: PlaybackRate) {
     if (audio.current) {
@@ -592,46 +708,49 @@ export function TranscriptPane({
     setMatchPosition((previous) => stepMatch(previous, matches.length, direction));
   }
 
-  async function exportAs(format: ExportFormat, ext: string) {
-    const fileName = meta.title.replace(/[/:]/g, "-");
-    try {
-      const path = await saveExportFile({ defaultPath: `${fileName}.${ext}`, filters: [{ name: format, extensions: [ext] }] });
+  function exportAs(format: ExportFormat, ext: string) {
+    return withExport(async () => {
+      const path = await saveExportFile({ defaultPath: `${exportSlug}.${ext}`, filters: [{ name: format, extensions: [ext] }] });
       if (!path) return;
-      await onFlushAnnotations();
+      await Promise.all([notesSaves.settled(id), onFlushAnnotations()]);
       await api.exportMeeting(id, format, path);
       onNotice(S.exported(path));
-    } catch (e) {
-      onError(e);
-    }
+    });
   }
 
-  async function exportCalendar() {
-    setExporting(true);
-    try {
+  function exportCalendar() {
+    return withExport(async () => {
       const path = await saveExportFile({
         defaultPath: `${exportSlug}-action-items.ics`, filters: [{ name: S.exportCalendar, extensions: ["ics"] }],
       });
       if (!path) return;
-      await notesSaves.settled(id);
-      await onFlushAnnotations();
+      await Promise.all([notesSaves.settled(id), onFlushAnnotations()]);
       onNotice(S.calendarExported(await api.exportActionItemsIcs(path, id)));
-    } catch (error) {
-      onError(error);
-    } finally {
-      setExporting(false);
-    }
+    });
   }
 
   async function deleteAudio() {
+    const player = audio.current;
+    const source = player?.getAttribute("src");
+    const time = player?.currentTime ?? 0;
     try {
-      const updated = await api.deleteAudio(id);
+      player?.pause();
+      player?.removeAttribute("src");
+      player?.load();
+      pendingSeek.current = null;
       setPlaying(false);
+      const updated = await api.deleteAudio(id);
       setCurrent(0);
       onMetaChanged(updated);
     } catch (e) {
+      if (player && typeof source === "string") {
+        pendingSeek.current = time;
+        player.setAttribute("src", source);
+      }
       onError(e);
+    } finally {
+      setDialog(null);
     }
-    setDialog(null);
   }
 
   async function renameMeeting(title: string) {
@@ -658,13 +777,15 @@ export function TranscriptPane({
             summary={
               <>
                 <Icon name="export" />
-                {S.exportMenu}
+                Share
                 <Icon name="down" size={13} />
               </>
             }
           >
+            <button onClick={copyNotes} disabled={!shareNotes || notesBusy}>{S.copyNotes}</button>
+            <button onClick={copyTranscript}>{S.copyTranscript}</button>
             {EXPORTS.map((x) => (
-              <button key={x.format} onClick={() => exportAs(x.format, x.ext)}>
+              <button key={x.format} disabled={exporting} onClick={() => exportAs(x.format, x.ext)}>
                 {x.label}
               </button>
             ))}
@@ -672,21 +793,9 @@ export function TranscriptPane({
               {S.exportCalendar}
             </button>
           </Menu>
-          <Menu summaryClass="icon-btn" label={S.shortcuts} summary={<Icon name="help" />}>
-            <div className="shortcuts">
-              <h2>{S.shortcuts}</h2>
-              <dl>
-                {hasAudio && <div><dt><kbd>Space</kbd></dt><dd>Play or pause</dd></div>}
-                <div><dt><kbd>⌘F</kbd> <kbd>Ctrl+F</kbd></dt><dd>{S.searchTranscript}</dd></div>
-                <div><dt><kbd>⌘Z</kbd> <kbd>Ctrl+Z</kbd></dt><dd>{S.undoTextEdit}</dd></div>
-                {hasAudio && <div><dt><kbd>← / →</kbd> <kbd>J / K</kbd></dt><dd>Skip 5 seconds</dd></div>}
-                <div><dt><kbd>B</kbd></dt><dd>Bookmark current segment</dd></div>
-                {hasAudio && <div><dt><kbd>F</kbd></dt><dd>Toggle auto-follow</dd></div>}
-              </dl>
-            </div>
-          </Menu>
           <Menu summaryClass="icon-btn" label={S.moreMenu} summary={<Icon name="more" />}>
             <button onClick={() => setRenaming(true)}>{S.renameMeeting}</button>
+            <button aria-expanded={tagsOpen} onClick={() => setTagsOpen(!tagsOpen)}>{S.meetingTags} ({meta.tags.length})</button>
             {!transcriptOnly && <button
               onClick={() => setDialog("retranscribe")}
               disabled={!meta.can_transcribe || notesBusy || pendingEdit !== null}
@@ -701,7 +810,7 @@ export function TranscriptPane({
           </Menu>
         </div>
       </header>
-      {tagEditor}
+      {tagsOpen && tagEditor}
       {(meta.error || audioDeletionNote || failedClips > 0) && (
         <div className="review-notices">
           {meta.error && <p><Icon name="alert" size={14} />{meta.error}</p>}
@@ -730,6 +839,11 @@ export function TranscriptPane({
           onPlay={() => setPlaying(true)}
           onPause={() => setPlaying(false)}
           onEnded={() => setPlaying(false)}
+          onError={(e) => {
+            pendingSeek.current = null;
+            setPlaying(false);
+            if (e.currentTarget.getAttribute("src")) onError(S.audioUnavailable);
+          }}
         />
       )}
       <SpeakerLanes
@@ -739,6 +853,13 @@ export function TranscriptPane({
         current={current}
         playing={playing}
         rate={rate}
+        markerControl={annotations.liveMarkers.length > 0 && (
+          <button type="button" className="btn btn-mark compact" aria-expanded={liveMarkersOpen} aria-controls={liveMarkersId}
+            onClick={() => setLiveMarkersOpen((open) => !open)}>
+            <Icon name="flag" size={14} />{S.liveMarkers}<span className="mono">{annotations.liveMarkers.length}</span>
+            <Icon name={liveMarkersOpen ? "up" : "down"} size={13} />
+          </button>
+        )}
         marks={marks}
         markIndex={markIndex}
         speakerFilter={speakerFilter}
@@ -760,43 +881,48 @@ export function TranscriptPane({
           transcriptOnly ? { kind: "transcript" } : { kind: "audio" }}
       />
 
-      <div className="review-panel-controls">
+      {toolbar && createPortal(<div className="review-panel-controls">
         <div className="segmented workspace-switch" role="group" aria-label={S.reviewPanels}>
           {REVIEW_PANELS.map((panel) => (
             <button key={panel} type="button" aria-pressed={compactPanel === panel} aria-controls={panelIds[panel]}
-              onClick={() => setCompactPanel(panel)}>{S[panel]}</button>
+              onClick={() => panel === "personal" ? showPersonal() : setCompactPanel(panel)}>{PANEL_LABELS[panel]}</button>
           ))}
         </div>
-        {annotations.liveMarkers.length > 0 && (
-          <button type="button" className="btn btn-mark compact" aria-expanded={liveMarkersOpen} aria-controls={liveMarkersId}
-            onClick={() => setLiveMarkersOpen((open) => !open)}>
-            <Icon name="flag" size={14} />{S.liveMarkers}<span className="mono">{annotations.liveMarkers.length}</span>
-            <Icon name={liveMarkersOpen ? "up" : "down"} size={13} />
-          </button>
-        )}
-      </div>
+      </div>, toolbar)}
       {annotations.liveMarkers.length > 0 && (
         <section className="live-marker-banner" id={liveMarkersId} aria-label={S.liveMarkers} data-compact-open={liveMarkersOpen || undefined}>
           <h2><Icon name="flag" size={15} />{S.liveMarkers}</h2>
-          <MarkerList markers={annotations.liveMarkers} onJump={(mark) => jumpToMark({ ...mark, kind: "live" })}
+          <MarkerList markers={annotations.liveMarkers} onJump={(mark) => { setLiveMarkersOpen(false); jumpToMark({ ...mark, kind: "live" }); }}
             onRemove={changingSegments ? undefined : (id) => onAnnotationsChange((data) => removeLiveMarker(data, id))} />
         </section>
       )}
-      {scratchpad}
-
       <div className="columns" data-panel={compactPanel}>
-        {notesPanel}
-        <section className="transcript" id={panelIds.transcript} aria-labelledby={titleId}>
+        <div className="paper-document">
+          <div hidden={compactPanel !== "personal"} id={panelIds.personal}>{scratchpad}</div>
+          <div hidden={compactPanel === "personal"}>{notesPanel}</div>
+        </div>
+        <section className="transcript" id={panelIds.transcript} aria-label={S.transcript}>
           <div className="transcript-tools">
             <div className="section-head">
               <div className="transcript-heading">
-                <h2 id={titleId} className="section-title">{S.transcript}</h2>
                 <span className="segment-count mono">{S.showingSegments(visible.length, segments.length)}</span>
               </div>
               <div className="section-tools">
                 {undoIndex >= 0 && <button className="btn btn-quiet compact" onClick={undoText}
                   disabled={pendingEdit !== null} title={S.undoTextEdit}><Icon name="back" size={14} />{S.undo}</button>}
-                <button className="btn btn-secondary compact" onClick={copyTranscript}><Icon name="copy" size={14} />{S.copyTranscript}</button>
+                <Menu summaryClass="icon-btn" label={S.shortcuts} summary={<Icon name="help" />}>
+                  <div className="shortcuts">
+                    <h2>{S.shortcuts}</h2>
+                    <dl>
+                      {hasAudio && <div><dt><kbd>Space</kbd></dt><dd>Play or pause</dd></div>}
+                      <div><dt><kbd>{shortcutLabel("F")}</kbd></dt><dd>{S.searchTranscript}</dd></div>
+                      <div><dt><kbd>{shortcutLabel("Z")}</kbd></dt><dd>{S.undoTextEdit}</dd></div>
+                      {hasAudio && <div><dt><kbd>← / →</kbd> <kbd>J / K</kbd></dt><dd>Skip 5 seconds</dd></div>}
+                      <div><dt><kbd>B</kbd></dt><dd>Bookmark current segment</dd></div>
+                      {hasAudio && <div><dt><kbd>F</kbd></dt><dd>Toggle auto-follow</dd></div>}
+                    </dl>
+                  </div>
+                </Menu>
               </div>
             </div>
             <div className="transcript-filters" role="group" aria-label="Filter transcript">
@@ -836,7 +962,7 @@ export function TranscriptPane({
                   }
                 }}
               />
-              {!query && <kbd aria-hidden="true">⌘F</kbd>}
+              {!query && <kbd aria-hidden="true">{shortcutLabel("F")}</kbd>}
               {query.trim() && (
                 <span className={matches.length > 0 ? "match-count mono" : "match-count"} role="status">
                   {matches.length === 0 ? S.noMatches : S.matchPosition(position + 1, matches.length)}
@@ -853,52 +979,10 @@ export function TranscriptPane({
                 <Icon name="down" />
               </button>
             </div>
-            {visibleSuggestions.length > 0 && (
-              <div className="glossary-suggestions" role="group" aria-label={S.glossarySuggestions}>
-                <span role="status">{S.glossarySuggestions}</span>
-                {visibleSuggestions.map((term) => (
-                  <button key={term} type="button" className="filter-btn" disabled={savingTerms.includes(term)}
-                    onClick={() => addGlossaryTerm(term)}>+ {term}</button>
-                ))}
-                <button type="button" className="icon-btn small" aria-label={S.dismissGlossarySuggestions}
-                  onClick={() => setSuggestions([])}><Icon name="close" size={14} /></button>
-              </div>
-            )}
           </div>
           <div className="transcript-results">
             {visible.length === 0 && <p className="transcript-empty muted">{S.noMatchingSegments}</p>}
-            <ol className="segments" ref={segmentList}>
-              {visible.map(({ segment: seg, index: i }) => (
-                <SegmentRow
-                  key={`${i}:${seg.start}:${seg.end}`}
-                  seg={seg}
-                  index={i}
-                  current={i === highlightedIndex && (playing || current > 0 || atJump)}
-                  playing={playing && i === playingIndex}
-                  searchTarget={jump?.kind === "search" && jump.index === i}
-                  match={i === activeMatch ? "active" : matchedSegments.has(i) ? "match" : undefined}
-                  query={matchedSegments.has(i) ? query : ""}
-                  color={colorOf.get(seg.speaker)}
-                  speakers={detail.speakers}
-                  canPlay={hasAudio}
-                  onPlay={play}
-                  onMove={moveSegment}
-                  onEditText={editText}
-                  onSplit={splitSegment}
-                  onMerge={i + 1 < segments.length ? mergeSegment : undefined}
-                  onRetry={hasAudio && meta.can_transcribe ? retrySegment : undefined}
-                  onExportClip={hasAudio ? exportClip : undefined}
-                  exporting={exporting}
-                  pendingEdit={pendingEdit}
-                  bookmark={bookmarks.get(i)}
-                  onBookmark={toggleBookmark}
-                  onTag={updateTag}
-                  onNote={updateMarginNote}
-                  onPromote={promote}
-                  notesBusy={notesBusy}
-                />
-              ))}
-            </ol>
+            <TranscriptList rows={visible} renderRow={renderRow} ref={segmentList} />
           </div>
         </section>
       </div>
@@ -934,7 +1018,10 @@ export function TranscriptPane({
           body={S.confirmDeleteBody}
           confirmLabel={S.delete}
           danger
-          onConfirm={onDelete}
+          onConfirm={async () => {
+            try { await onDelete(); }
+            finally { setDialog(null); }
+          }}
           onCancel={() => setDialog(null)}
         />
       )}
@@ -944,6 +1031,8 @@ export function TranscriptPane({
 
 interface RowProps {
   seg: Segment;
+  position: number;
+  rowCount: number;
   index: number;
   current: boolean;
   playing: boolean;
@@ -971,19 +1060,36 @@ interface RowProps {
 }
 
 const SegmentRow = memo(function SegmentRow({
-  seg, index, current, playing, searchTarget, match, query, color, speakers, canPlay, onPlay, onMove, onEditText, onSplit,
+  seg, index, position, rowCount, current, playing, searchTarget, match, query, color, speakers, canPlay, onPlay, onMove, onEditText, onSplit,
   onMerge, onRetry, onExportClip, exporting, pendingEdit, bookmark, onBookmark, onTag, onNote, onPromote, notesBusy,
 }: RowProps) {
   const edited = useRef<{ original: string; text: string } | null>(null);
+  const [pendingText, setPendingText] = useState<{ original: string; text: string } | null>(null);
   const editor = useRef<HTMLDivElement>(null);
+  const pointerCaret = useRef<number | null>(null);
   const [splitAt, setSplitAt] = useState<number>();
   const [editing, setEditing] = useState(false);
   const [editingAnnotation, setEditingAnnotation] = useState(false);
   const [retryOpen, setRetryOpen] = useState(false);
   const [hint, setHint] = useState("");
   const editBlocked = pendingEdit !== null || notesBusy;
+  const structuralEditBlocked = (pendingEdit !== null && pendingEdit !== "text") || notesBusy;
   const retrying = pendingEdit !== "text" && pendingEdit?.kind === "retry" && pendingEdit.index === index;
-  const quote = () => edited.current?.original === seg.text ? edited.current.text : seg.text;
+  const displayedText = pendingText?.original === seg.text ? pendingText.text : seg.text;
+  const quote = () => edited.current?.original === seg.text ? edited.current.text : displayedText;
+
+  useLayoutEffect(() => {
+    edited.current = null;
+    setPendingText(null);
+  }, [seg.text]);
+  useLayoutEffect(() => {
+    const offset = pointerCaret.current;
+    const node = editor.current?.firstChild;
+    pointerCaret.current = null;
+    if (editing && offset !== null && node instanceof Text && offset <= node.length) {
+      window.getSelection()?.collapse(node, offset);
+    }
+  }, [editing]);
 
   function updateSplitOffset() {
     const node = editor.current;
@@ -1001,27 +1107,35 @@ const SegmentRow = memo(function SegmentRow({
   }
 
   function finishEditing() {
-    const text = (editor.current?.textContent ?? seg.text).trim();
+    const node = editor.current;
+    const text = (node?.textContent ?? seg.text).trim();
     setEditing(false);
     setSplitAt(undefined);
-    if (text !== seg.text) {
-      edited.current = { original: seg.text, text };
-      void onEditText(index, seg, text).then((saved) => {
-        if (!saved && editor.current) {
-          edited.current = null;
-          editor.current.textContent = seg.text;
-        }
-      });
+    if (text === seg.text) {
+      if (node && node.textContent !== seg.text) node.textContent = seg.text;
+      return;
     }
+    if (node && node.textContent !== text) node.textContent = text;
+    const change = { original: seg.text, text };
+    edited.current = change;
+    setPendingText(change);
+    void onEditText(index, seg, text).then((saved) => {
+      if (edited.current === change) edited.current = null;
+      setPendingText((current) => current === change ? null : current);
+      if (!saved && editor.current && editor.current.textContent !== seg.text) {
+        editor.current.textContent = seg.text;
+      }
+    });
   }
 
   async function split() {
     if (splitAt === undefined) return;
     const node = editor.current;
     const text = (node?.textContent ?? seg.text).trim();
+    if (node && node.textContent !== seg.text) node.textContent = seg.text;
     setEditing(false);
     setSplitAt(undefined);
-    if (!await onSplit(index, seg, text, splitAt) && node && editor.current === node) node.textContent = seg.text;
+    await onSplit(index, seg, text, splitAt);
   }
 
   function closeRetry() {
@@ -1033,10 +1147,10 @@ const SegmentRow = memo(function SegmentRow({
       .filter(Boolean)
       .join(" ");
     return (
-      <li className={className} data-segment-index={index} data-bookmarked={bookmark !== undefined || undefined}>
+      <li className={className} aria-posinset={position + 1} aria-setsize={rowCount} data-segment-index={index} data-bookmarked={bookmark !== undefined || undefined}>
         {canPlay ? <button
           className="timestamp mono"
-          title={S.playFrom(formatTimestamp(seg.start))}
+          data-preview={formatTimestamp(seg.start) + " – " + formatTimestamp(seg.end)}
           aria-label={S.playFrom(formatTimestamp(seg.start))}
           onClick={() => onPlay(seg.start)}
         >
@@ -1080,7 +1194,7 @@ const SegmentRow = memo(function SegmentRow({
           }}>
             <div
               ref={editor}
-              key={seg.text}
+              key={displayedText}
               className={seg.failed ? "segment-text failed" : "segment-text"}
               contentEditable={pendingEdit === null ? "plaintext-only" : false}
               role="textbox"
@@ -1088,6 +1202,18 @@ const SegmentRow = memo(function SegmentRow({
               aria-readonly={pendingEdit !== null || undefined}
               suppressContentEditableWarning
               spellCheck={false}
+              onPointerDown={(event) => {
+                if (!match || editing || pendingEdit !== null || event.button !== 0) return;
+                const node = event.currentTarget;
+                const caret = document.caretPositionFromPoint?.(event.clientX, event.clientY);
+                const range = caret?.offsetNode ? document.createRange() : document.caretRangeFromPoint?.(event.clientX, event.clientY);
+                if (caret?.offsetNode && range) range.setStart(caret.offsetNode, caret.offset);
+                if (!range || !node.contains(range.startContainer)) return;
+                const prefix = document.createRange();
+                prefix.selectNodeContents(node);
+                prefix.setEnd(range.startContainer, range.startOffset);
+                pointerCaret.current = prefix.toString().length;
+              }}
               onFocus={() => setEditing(true)}
               onSelect={updateSplitOffset}
               onPointerUp={updateSplitOffset}
@@ -1104,7 +1230,7 @@ const SegmentRow = memo(function SegmentRow({
                 }
               }}
             >
-              {match && !editing ? <HighlightedText text={seg.text} query={query} match={match} /> : seg.text}
+              {match && !editing ? <HighlightedText text={displayedText} query={query} match={match} /> : displayedText}
             </div>
             {editing && (
               <button type="button" className="btn btn-secondary compact"
@@ -1175,9 +1301,9 @@ const SegmentRow = memo(function SegmentRow({
                 <Icon name="edit" size={13} />{editingAnnotation ? S.doneEditing : S.editAnnotation}
               </button>
             )}
-            <button className="annotation-action" aria-label={S.promoteDecision} title={S.promoteDecision} disabled={editBlocked || seg.failed || !seg.text.trim()}
+            <button className="annotation-action" aria-label={S.promoteDecision} title={S.promoteDecision} disabled={structuralEditBlocked || seg.failed || !displayedText.trim()}
               onClick={() => onPromote(index, quote(), "decision")}><Icon name="arrow" size={13} />Decision</button>
-            <button className="annotation-action" aria-label={S.promoteAction} title={S.promoteAction} disabled={editBlocked || seg.failed || !seg.text.trim()}
+            <button className="annotation-action" aria-label={S.promoteAction} title={S.promoteAction} disabled={structuralEditBlocked || seg.failed || !displayedText.trim()}
               onClick={() => onPromote(index, quote(), "action")}><Icon name="arrow" size={13} />Action</button>
             {(onMerge || onRetry && !seg.failed || onExportClip) && (
               <Menu summaryClass="annotation-action segment-actions" label={S.segmentActions} summary={<Icon name="more" size={14} />}>
@@ -1202,19 +1328,9 @@ const SegmentRow = memo(function SegmentRow({
 
 function HighlightedText({ text, query, match }: { text: string; query: string; match: "active" | "match" }) {
   const className = match === "active" ? "match-text active" : "match-text";
-  const needle = query.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const matches = [...text.matchAll(new RegExp(needle, "giu"))];
-  if (!matches.length) return <mark className={className}>{text}</mark>;
-  let from = 0;
-  return (
-    <>
-      {matches.map(({ 0: value, index }) => {
-        const start = from;
-        from = index + value.length;
-        return <span key={index}>{text.slice(start, index)}<mark className={className}>{value}</mark></span>;
-      })}
-      {text.slice(from)}
-    </>
+  return highlightTranscript(text, query).map((piece, index) => piece.match
+    ? <mark key={index} className={className}>{piece.text}</mark>
+    : piece.text,
   );
 }
 

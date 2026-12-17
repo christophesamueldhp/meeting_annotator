@@ -2,7 +2,7 @@ import time
 
 import psutil
 
-from meeting_eval.perf import PeakRss, machine_profile
+from meeting_eval.perf import PeakRss, machine_id, machine_profile
 
 
 def test_machine_profile_fields(monkeypatch):
@@ -22,6 +22,15 @@ def test_peak_rss_sees_allocation():
         time.sleep(0.3)
     assert len(block) == 64 * 2**20
     assert mem.peak_mb - baseline_mb > 50
+
+
+def test_machine_id_sanitizes_eval_machine_id_env(monkeypatch):
+    monkeypatch.setenv("EVAL_MACHINE_ID", "../../evil")
+    assert machine_id() == "evil"
+    monkeypatch.setenv("EVAL_MACHINE_ID", "../foo/bar..baz")
+    assert machine_id() == "foo-bar-baz"
+    monkeypatch.setenv("EVAL_MACHINE_ID", "../../")
+    assert machine_id() == "machine"
 
 
 def test_default_threads_uses_performance_cores_on_apple_silicon():

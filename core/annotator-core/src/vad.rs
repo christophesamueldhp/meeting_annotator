@@ -3,8 +3,10 @@ use std::sync::Mutex;
 
 use sherpa_onnx::{SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 
+use crate::aec::{self, EchoCancel};
 use crate::audio::SAMPLE_RATE;
 use crate::config;
+use crate::pipeline::CancelToken;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -19,6 +21,16 @@ pub type Utterance = (f64, Vec<f32>);
 /// Speech regions of a whole recording.
 pub trait VoiceDetector: Send + Sync {
     fn regions(&self, pcm: &[f32]) -> Result<Vec<Speech>>;
+
+    fn regions_with_echo(
+        &self,
+        mic: &[f32],
+        reference: &[f32],
+        mode: EchoCancel,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Speech>> {
+        self.regions(&aec::cancel_echo(mic, reference, mode, cancel)?)
+    }
 }
 
 /// Utterance endpointing for live audio.
@@ -119,10 +131,10 @@ impl SileroVad {
             stream: Mutex::new(None),
         })
     }
-}
-
-impl VoiceDetector for SileroVad {
-    fn regions(&self, pcm: &[f32]) -> Result<Vec<Speech>> {
+    fn detect(
+        &self,
+        feed: impl FnOnce(&mut dyn FnMut(&[f32])) -> Result<()>,
+    ) -> Result<Vec<Speech>> {
         let mut cached = self
             .stream
             .lock()
@@ -134,16 +146,63 @@ impl VoiceDetector for SileroVad {
         stream.vad.reset();
         stream.pending.clear();
         let mut regions = Vec::new();
-        let mut keep = |utterances: Vec<Utterance>| {
-            regions.extend(utterances.into_iter().map(|(start, s)| Speech {
-                start,
-                end: start + s.len() as f64 / SAMPLE_RATE as f64,
-            }))
+        let mut drain = |vad: &VoiceActivityDetector| {
+            while let Some(seg) = vad.front() {
+                let start = f64::from(seg.start()) / f64::from(SAMPLE_RATE);
+                regions.push(Speech {
+                    start,
+                    end: start + f64::from(seg.n()) / f64::from(SAMPLE_RATE),
+                });
+                vad.pop();
+            }
         };
-        for chunk in pcm.chunks(SAMPLE_RATE as usize * 10) {
-            keep(stream.push(chunk));
+        let mut tail = [0.0; WINDOW];
+        let mut pending = 0;
+        feed(&mut |mut pcm| {
+            if pending != 0 {
+                let take = (WINDOW - pending).min(pcm.len());
+                tail[pending..pending + take].copy_from_slice(&pcm[..take]);
+                pending += take;
+                pcm = &pcm[take..];
+                if pending < WINDOW {
+                    return;
+                }
+                stream.vad.accept_waveform(&tail);
+                drain(&stream.vad);
+            }
+            let (windows, rest) = pcm.as_chunks::<WINDOW>();
+            for window in windows {
+                stream.vad.accept_waveform(window);
+                drain(&stream.vad);
+            }
+            pending = rest.len();
+            tail[..pending].copy_from_slice(rest);
+        })?;
+        if pending > 0 {
+            tail[pending..].fill(0.0);
+            stream.vad.accept_waveform(&tail);
         }
-        keep(stream.flush());
+        stream.vad.flush();
+        drain(&stream.vad);
         Ok(regions)
+    }
+}
+
+impl VoiceDetector for SileroVad {
+    fn regions(&self, pcm: &[f32]) -> Result<Vec<Speech>> {
+        self.detect(|emit| {
+            emit(pcm);
+            Ok(())
+        })
+    }
+
+    fn regions_with_echo(
+        &self,
+        mic: &[f32],
+        reference: &[f32],
+        mode: EchoCancel,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Speech>> {
+        self.detect(|emit| aec::process_chunks(mic, reference, mode, cancel, emit))
     }
 }

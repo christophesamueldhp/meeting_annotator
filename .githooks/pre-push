@@ -2,7 +2,7 @@
 set -e
 
 # Rust may be installed where a non-login shell does not look.
-for dir in "$HOME/.cargo/bin" /opt/homebrew/opt/rustup/bin; do
+for dir in "$HOME/.cargo/bin" /opt/homebrew/opt/rustup/bin /opt/homebrew/bin "$HOME/.local/bin"; do
   [ -d "$dir" ] && PATH="$dir:$PATH"
 done
 export PATH
@@ -11,5 +11,5 @@ cd "$(git rev-parse --show-toplevel)"
 
 cargo test --workspace --quiet
 cargo clippy --workspace --all-targets --quiet -- -D warnings
-(cd app && npm test --silent && npm run --silent typecheck)
+(cd app && npm test --silent && npm run --silent typecheck && npm run --silent build)
 (cd eval && uv run --locked pytest -q)

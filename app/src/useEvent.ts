@@ -10,9 +10,11 @@ export function useEvent<T>(
     latest.current = handler;
   });
   useEffect(() => {
-    const unlisten = subscribe((value) => latest.current(value));
+    let active = true;
+    const unlisten = subscribe((value) => { if (active) latest.current(value); }).catch(() => undefined);
     return () => {
-      void unlisten.then((stop) => stop());
+      active = false;
+      void unlisten.then((stop) => stop?.()).catch(() => {});
     };
   }, [subscribe]);
 }

@@ -13,13 +13,26 @@ from meeting_eval.metrics import normalize_text
 
 NOTES_DIR = Path(__file__).resolve().parent.parent / "notes"
 TRANSCRIPTS = ("sales-weekly", "standup", "messy")
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+OPENAI_MODELS = (
+    "gpt-6-luna",
+    "gpt-5.6-luna",
+)
 MODELS = (
-    "qwen/qwen3-235b-a22b-2507",
+    *OPENAI_MODELS,
     "deepseek/deepseek-v3.2",
     "google/gemma-4-31b-it",
-    "openai/gpt-oss-120b",
 )
-USAGE = re.compile(r"OpenRouter usage: (\d+) prompt \+ (\d+) completion tokens .* in ([\d.]+) s")
+USAGE = re.compile(r"(?:OpenRouter|API) usage: (\d+) prompt \+ (\d+) completion tokens .* in ([\d.]+) s")
+
+
+def provider_base_url(model: str) -> str | None:
+    if "/" in model:
+        return OPENROUTER_BASE_URL
+    if model in OPENAI_MODELS:
+        return OPENAI_BASE_URL
+    return None
 
 
 def found(keywords: list[str], text: str) -> bool:
@@ -55,20 +68,31 @@ def parse_usage(stderr: str) -> tuple[int, int, float]:
 
 
 def prices(models: tuple[str, ...]) -> dict[str, tuple[float, float]]:
-    data = httpx.get("https://openrouter.ai/api/v1/models", timeout=30).json()["data"]
+    r = httpx.get("https://openrouter.ai/api/v1/models", timeout=30)
+    r.raise_for_status()
+    data = r.json()["data"]
     by_id = {m["id"]: m["pricing"] for m in data}
     return {m: (float(by_id[m]["prompt"]), float(by_id[m]["completion"])) for m in models if m in by_id}
 
 
 def run(
-    cli: Path, transcript: Path, model: str, lang: str, out: Path, reasoning: bool = True
+    cli: Path,
+    transcript: Path,
+    model: str,
+    lang: str,
+    out: Path,
+    reasoning: bool = True,
+    base_url: str | None = None,
 ) -> tuple[dict, tuple[int, int, float]]:
     out.mkdir(parents=True, exist_ok=True)
-    p = subprocess.run(
-        [str(cli), "notes", str(transcript), "--lang", lang, "--model", model, "--out", str(out)]
-        + ["--reasoning", "true" if reasoning else "false"],
-        capture_output=True, text=True,
-    )
+    cmd = [
+        str(cli), "notes", str(transcript), "--lang", lang, "--model", model, "--out", str(out),
+        "--reasoning", "true" if reasoning else "false",
+    ]
+    resolved_base_url = base_url if base_url is not None else provider_base_url(model)
+    if resolved_base_url:
+        cmd += ["--base-url", resolved_base_url]
+    p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
         raise RuntimeError(f"{model} on {transcript.name}: {p.stderr.strip()[-500:]}")
     notes = json.loads((out / f"{transcript.stem}.notes.json").read_text(encoding="utf-8"))

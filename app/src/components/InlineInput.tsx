@@ -17,6 +17,7 @@ export function InlineInput({ initial, className, label, onDone }: { initial: st
       onChange={(e) => setValue(e.target.value)}
       onBlur={() => finish(value)}
       onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing) return;
         if (e.key === "Enter") finish(value);
         if (e.key === "Escape") finish(initial);
       }}

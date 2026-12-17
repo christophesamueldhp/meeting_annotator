@@ -28,6 +28,25 @@ fn vad_finds_both_utterances() {
     );
 }
 
+#[test]
+#[ignore]
+fn streaming_aec_preserves_the_offline_vad_results() {
+    use annotator_core::aec::{EchoCancel, cancel_echo};
+
+    let mic = audio::load_16k(&fixture("dual_mic.wav")).unwrap();
+    let system = audio::load_16k(&fixture("dual_system.wav")).unwrap();
+    let vad = SileroVad::new(&store().ready_path("silero-vad").unwrap().unwrap()).unwrap();
+    let cancel = CancelToken::default();
+    let full = cancel_echo(&mic, &system, EchoCancel::Full, &cancel).unwrap();
+    let reference = vad.regions(&full).unwrap();
+    assert!(!reference.is_empty());
+    assert_eq!(
+        vad.regions_with_echo(&mic, &system, EchoCancel::Full, &cancel)
+            .unwrap(),
+        reference
+    );
+}
+
 use annotator_core::diarize::{Diarizer, SherpaDiarizer};
 
 fn diarizer() -> SherpaDiarizer {
@@ -91,10 +110,10 @@ fn repeated_onnx_runs_reuse_models_and_reset_vad_timestamps() {
     let moved = dir.path().join("used-segmentation.onnx");
     std::fs::rename(&segmentation, &moved).unwrap();
     assert_eq!(diarizer.diarize(&pcm, Some(2)).unwrap(), expected);
-    std::fs::rename(moved, segmentation).unwrap();
     let single_speaker = diarizer.diarize(&pcm, Some(1)).unwrap();
     assert!(!single_speaker.is_empty());
     assert!(single_speaker.iter().all(|turn| turn.speaker == 0));
+    assert_eq!(diarizer.diarize(&pcm, Some(2)).unwrap(), expected);
 }
 
 use annotator_core::asr::whisper::WhisperEngine;

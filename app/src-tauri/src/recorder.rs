@@ -1,8 +1,8 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -31,13 +31,21 @@ impl Track {
     }
 }
 
-pub struct ActiveClock(Mutex<ClockState>);
+const CLOCK_TRANSITION: u64 = 1;
+const CLOCK_PAUSED: u64 = 2;
+
+pub struct ActiveClock {
+    started_at: Instant,
+    control: Mutex<ClockState>,
+    generation: AtomicU64,
+    paused_total_ns: AtomicU64,
+    resumed_at_ns: AtomicU64,
+}
 
 struct ClockState {
     started_at: Instant,
     paused_at: Option<Instant>,
     paused_total: Duration,
-    resumed_at: Option<Instant>,
 }
 
 impl ClockState {
@@ -51,16 +59,21 @@ impl ClockState {
 
 impl ActiveClock {
     pub fn new(started_at: Instant) -> Self {
-        Self(Mutex::new(ClockState {
+        Self {
             started_at,
-            paused_at: None,
-            paused_total: Duration::ZERO,
-            resumed_at: None,
-        }))
+            control: Mutex::new(ClockState {
+                started_at,
+                paused_at: None,
+                paused_total: Duration::ZERO,
+            }),
+            generation: AtomicU64::new(0),
+            paused_total_ns: AtomicU64::new(0),
+            resumed_at_ns: AtomicU64::new(0),
+        }
     }
 
     pub fn is_paused(&self) -> bool {
-        lock(&self.0).paused_at.is_some()
+        lock(&self.control).paused_at.is_some()
     }
 
     pub fn pause(&self) -> f64 {
@@ -68,8 +81,14 @@ impl ActiveClock {
     }
 
     fn pause_at(&self, now: impl FnOnce() -> Instant) -> Duration {
-        let mut state = lock(&self.0);
-        let now = *state.paused_at.get_or_insert_with(now);
+        let mut state = lock(&self.control);
+        if let Some(paused_at) = state.paused_at {
+            return state.elapsed_at(paused_at);
+        }
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let now = now();
+        state.paused_at = Some(now);
+        self.generation.fetch_add(1, Ordering::SeqCst);
         state.elapsed_at(now)
     }
 
@@ -78,32 +97,50 @@ impl ActiveClock {
     }
 
     fn resume_at(&self, now: impl FnOnce() -> Instant) -> Duration {
-        let mut state = lock(&self.0);
+        let mut state = lock(&self.control);
+        let Some(paused_at) = state.paused_at else {
+            return state.elapsed_at(now());
+        };
+        self.generation.fetch_add(1, Ordering::SeqCst);
         let now = now();
-        if let Some(paused_at) = state.paused_at.take() {
-            state.paused_total += now.saturating_duration_since(paused_at);
-            state.resumed_at = Some(now);
-        }
+        state.paused_at = None;
+        state.paused_total += now.saturating_duration_since(paused_at);
+        self.paused_total_ns
+            .store(nanos(state.paused_total), Ordering::SeqCst);
+        self.resumed_at_ns.store(
+            nanos(now.saturating_duration_since(self.started_at)),
+            Ordering::SeqCst,
+        );
+        self.generation.fetch_add(1, Ordering::SeqCst);
         state.elapsed_at(now)
     }
 
     pub fn active_elapsed(&self) -> Duration {
-        lock(&self.0).elapsed_at(Instant::now())
+        lock(&self.control).elapsed_at(Instant::now())
     }
 
     fn position_at(&self, now: impl FnOnce() -> Instant) -> Option<CapturePosition> {
-        let state = lock(&self.0);
-        if state.paused_at.is_some() {
+        let generation = self.generation.load(Ordering::SeqCst);
+        if generation & (CLOCK_TRANSITION | CLOCK_PAUSED) != 0 {
             return None;
         }
-        let now = now();
+        let paused = Duration::from_nanos(self.paused_total_ns.load(Ordering::SeqCst));
+        let resume = Duration::from_nanos(self.resumed_at_ns.load(Ordering::SeqCst));
+        let now = now().saturating_duration_since(self.started_at);
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return None;
+        }
         Some(CapturePosition {
-            elapsed: state.elapsed_at(now),
-            resumed_at: state.resumed_at,
-            since_resume: now
-                .saturating_duration_since(state.resumed_at.unwrap_or(state.started_at)),
+            elapsed: now.saturating_sub(paused),
+            resumed_at: (generation != 0).then(|| self.started_at + resume),
+            since_resume: now.saturating_sub(resume),
+            dropped: 0,
         })
     }
+}
+
+fn nanos(duration: Duration) -> u64 {
+    duration.as_nanos().try_into().unwrap_or(u64::MAX)
 }
 
 #[derive(Clone, Copy)]
@@ -111,6 +148,7 @@ struct CapturePosition {
     elapsed: Duration,
     resumed_at: Option<Instant>,
     since_resume: Duration,
+    dropped: u64,
 }
 
 pub(crate) struct DraftAudio {
@@ -126,8 +164,10 @@ struct WavSink {
     unflushed: usize,
     written: u64,
     needs_align: bool,
+    last_elapsed: Option<Duration>,
+    has_sound: Arc<AtomicBool>,
     resumed_at: Option<Instant>,
-    live: Option<SyncSender<DraftAudio>>,
+    live: Option<Sender<DraftAudio>>,
 }
 
 impl WavSink {
@@ -147,26 +187,37 @@ impl WavSink {
             unflushed: 0,
             written: 0,
             needs_align: true,
+            last_elapsed: None,
+            has_sound: Arc::new(AtomicBool::new(false)),
             resumed_at: None,
             live: None,
         })
     }
 
-    pub fn with_live(mut self, live: SyncSender<DraftAudio>) -> Self {
+    pub fn with_live(mut self, live: Sender<DraftAudio>) -> Self {
         self.live = Some(live);
         self
     }
 
-    fn align(&mut self, position: CapturePosition, frames: usize) -> Result<()> {
-        if self.resumed_at != position.resumed_at {
-            let next = StreamResampler::new(self.input_rate)?;
+    fn align(&mut self, position: CapturePosition, frames: usize, input_rate: u32) -> Result<()> {
+        let chunk_seconds = frames as f64 / f64::from(input_rate);
+        let missed_audio = self.last_elapsed.is_some_and(|previous| {
+            position.elapsed.saturating_sub(previous).as_secs_f64() > chunk_seconds + 0.08
+        });
+        if input_rate != self.input_rate
+            || self.resumed_at != position.resumed_at
+            || missed_audio
+            || self.needs_align && self.last_elapsed.is_some()
+        {
+            let next = StreamResampler::new(input_rate)?;
             let tail = std::mem::replace(&mut self.resampler, next).finish()?;
             self.append_live(tail)?;
+            self.input_rate = input_rate;
             self.resumed_at = position.resumed_at;
             self.needs_align = true;
         }
+        self.last_elapsed = Some(position.elapsed);
         if self.needs_align {
-            let chunk_seconds = frames as f64 / self.input_rate as f64;
             let start_seconds = (position.elapsed.as_secs_f64() - chunk_seconds).max(0.0);
             let expected = (start_seconds * f64::from(SAMPLE_RATE)).round() as u64;
             let pad = expected.saturating_sub(self.written);
@@ -191,7 +242,7 @@ impl WavSink {
         let start_frame = self.written;
         self.append(&pcm)?;
         if let Some(live) = &self.live {
-            let _ = live.try_send(DraftAudio {
+            let _ = live.send(DraftAudio {
                 start_frame,
                 resumed_at: self.resumed_at,
                 pcm,
@@ -202,7 +253,11 @@ impl WavSink {
 
     fn append(&mut self, pcm: &[f32]) -> Result<()> {
         for &s in pcm {
-            self.writer.write_sample(to_i16(s))?;
+            let sample = to_i16(s);
+            self.writer.write_sample(sample)?;
+            if sample != 0 && !self.has_sound.load(Ordering::Relaxed) {
+                self.has_sound.store(true, Ordering::Relaxed);
+            }
         }
         self.written += pcm.len() as u64;
         self.unflushed += pcm.len();
@@ -213,20 +268,12 @@ impl WavSink {
         Ok(())
     }
 
-    pub fn finish(self) -> Result<f64> {
-        let Self {
-            mut writer,
-            resampler,
-            mut written,
-            ..
-        } = self;
-        let tail = resampler.finish()?;
-        for &s in &tail {
-            writer.write_sample(to_i16(s))?;
-        }
-        written += tail.len() as u64;
-        writer.finalize()?;
-        Ok(written as f64 / SAMPLE_RATE as f64)
+    pub fn finish(mut self) -> Result<f64> {
+        let replacement = StreamResampler::new(SAMPLE_RATE)?;
+        let tail = std::mem::replace(&mut self.resampler, replacement).finish()?;
+        self.append(&tail)?;
+        self.writer.finalize()?;
+        Ok(self.written as f64 / f64::from(SAMPLE_RATE))
     }
 }
 
@@ -247,25 +294,39 @@ pub fn recover(path: &Path) -> Result<f64> {
     if n < 12 || &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
         bail!("{} is not a WAV file", path.display());
     }
-    let mut pos = 12;
+    let mut pos = 12usize;
     let data_start = loop {
-        if pos + 8 > head.len() {
+        if pos.saturating_add(8) > head.len() {
             bail!("{} has no audio data", path.display());
         }
         let size = u32::from_le_bytes(head[pos + 4..pos + 8].try_into()?) as usize;
         if &head[pos..pos + 4] == b"data" {
             break (pos + 8) as u64;
         }
-        pos += 8 + size + (size & 1);
+        pos = pos
+            .checked_add(8)
+            .and_then(|pos| pos.checked_add(size))
+            .and_then(|pos| pos.checked_add(size & 1))
+            .context("WAV chunk size overflow")?;
     };
-    let data_len = (file.metadata()?.len() - data_start) & !1;
-    file.set_len(data_start + data_len)?;
+    let data_len = file
+        .metadata()?
+        .len()
+        .checked_sub(data_start)
+        .context("Invalid WAV data offset")?
+        & !1;
+    let length = data_start
+        .checked_add(data_len)
+        .context("WAV size overflow")?;
+    let riff_len = u32::try_from(length - 8)?;
+    let data_len = u32::try_from(data_len)?;
+    file.set_len(length)?;
     file.seek(SeekFrom::Start(4))?;
-    file.write_all(&((data_start + data_len - 8) as u32).to_le_bytes())?;
+    file.write_all(&riff_len.to_le_bytes())?;
     file.seek(SeekFrom::Start(data_start - 4))?;
-    file.write_all(&(data_len as u32).to_le_bytes())?;
+    file.write_all(&data_len.to_le_bytes())?;
     file.sync_all()?;
-    Ok(data_len as f64 / 2.0 / SAMPLE_RATE as f64)
+    Ok(f64::from(data_len) / 2.0 / f64::from(SAMPLE_RATE))
 }
 
 pub fn downmix(interleaved: &[f32], channels: usize) -> Vec<f32> {
@@ -282,14 +343,26 @@ pub fn rms(pcm: &[f32]) -> f32 {
     if pcm.is_empty() {
         return 0.0;
     }
-    (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt()
+    let sum_sq: f32 = pcm
+        .iter()
+        .copied()
+        .filter_map(|s| {
+            let sq = s * s;
+            (s.is_finite() && sq.is_finite()).then_some(sq)
+        })
+        .sum();
+    (sum_sq / pcm.len() as f32).sqrt()
 }
 
 pub fn mix(a: &Path, b: &Path, out: &Path) -> Result<()> {
     let mut ra = hound::WavReader::open(a)?;
     let mut rb = hound::WavReader::open(b)?;
-    let tmp = out.with_extension("wav.tmp");
-    let mut writer = WavWriter::create(&tmp, ra.spec())?;
+    anyhow::ensure!(
+        ra.spec() == rb.spec(),
+        "Audio tracks have different formats."
+    );
+    let (write, mut file) = crate::library::AtomicWrite::create(out)?;
+    let mut writer = WavWriter::new(BufWriter::new(&mut file), ra.spec())?;
     let mut sa = ra.samples::<i16>();
     let mut sb = rb.samples::<i16>();
     loop {
@@ -298,12 +371,23 @@ pub fn mix(a: &Path, b: &Path, out: &Path) -> Result<()> {
         if x.is_none() && y.is_none() {
             break;
         }
-        let sum = x.unwrap_or(0) as i32 + y.unwrap_or(0) as i32;
-        writer.write_sample(sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16)?;
+        let (x, y) = (x.unwrap_or(0), y.unwrap_or(0));
+        let sum = f32::from(x) + f32::from(y);
+        let sample = if x == 0 || y == 0 {
+            sum as i16
+        } else {
+            const KNEE: f32 = 29_000.0;
+            const HEADROOM: f32 = 3_767.0;
+            let excess = (sum.abs() - KNEE).max(0.0);
+            let compressed = sum.abs().min(KNEE) + HEADROOM * (1.0 - (-excess / HEADROOM).exp());
+            (sum.signum() * compressed).round() as i16
+        };
+        writer.write_sample(sample)?;
     }
     writer.finalize()?;
-    fs::rename(&tmp, out)?;
-    Ok(())
+    file.sync_all()?;
+    drop(file);
+    write.commit()
 }
 
 const PERMISSION_DENIED: &str = "microphone-permission-denied";
@@ -336,27 +420,46 @@ impl Problem {
 }
 const LEVEL_INTERVAL: Duration = Duration::from_millis(100);
 const MIC_SILENCE_CHECK: Duration = Duration::from_secs(2);
+const CAPTURE_QUEUE_CAPACITY: usize = 512;
 
 enum Msg {
-    Audio(CapturePosition, Vec<f32>),
+    Audio {
+        position: CapturePosition,
+        sample_rate: u32,
+        samples: Vec<f32>,
+    },
     Error(String),
+    Xrun,
 }
 
 pub(crate) struct AudioInput {
-    tx: mpsc::Sender<Msg>,
+    tx: SyncSender<Msg>,
     clock: Arc<ActiveClock>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl AudioInput {
-    pub fn send(&self, read: impl FnOnce() -> Vec<f32>) {
-        self.send_at(Instant::now, read);
+    pub fn send(&self, sample_rate: u32, read: impl FnOnce() -> Vec<f32>) {
+        self.send_at(sample_rate, Instant::now, read);
     }
 
-    fn send_at(&self, now: impl FnOnce() -> Instant, read: impl FnOnce() -> Vec<f32>) {
-        if let Some(position) = self.clock.position_at(now) {
+    fn send_at(
+        &self,
+        sample_rate: u32,
+        now: impl FnOnce() -> Instant,
+        read: impl FnOnce() -> Vec<f32>,
+    ) {
+        if let Some(mut position) = self.clock.position_at(now) {
             let samples = read();
-            if !samples.is_empty() {
-                let _ = self.tx.send(Msg::Audio(position, samples));
+            position.dropped = self.dropped.load(Ordering::Relaxed);
+            if !samples.is_empty()
+                && let Err(TrySendError::Full(_)) = self.tx.try_send(Msg::Audio {
+                    position,
+                    sample_rate,
+                    samples,
+                })
+            {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -437,7 +540,10 @@ enum InputStream {
 
 pub struct Recorder {
     stream: InputStream,
+    #[cfg(target_os = "macos")]
+    _mic_unmute: Option<crate::macos_tap::InputUnmuteGuard>,
     writer: JoinHandle<Result<f64>>,
+    has_sound: Arc<AtomicBool>,
     path: PathBuf,
     pub device: String,
 }
@@ -446,7 +552,7 @@ impl Recorder {
     pub(crate) fn start(
         input: RecordingTrack<'_>,
         clock: Arc<ActiveClock>,
-        live: Option<SyncSender<DraftAudio>>,
+        live: Option<Sender<DraftAudio>>,
         system_sound: Option<Arc<AtomicBool>>,
         on_level: impl Fn(f32) + Send + 'static,
         on_error: impl Fn(String) + Send + 'static,
@@ -489,8 +595,17 @@ impl Recorder {
             .description()
             .map(|d| d.name().to_string())
             .unwrap_or_else(|_| track.name().into());
-        let (tx, rx) = mpsc::channel();
-        let audio = AudioInput { tx, clock };
+        #[cfg(target_os = "macos")]
+        let mic_uid = (track == Track::Mic)
+            .then(|| device.id().ok().map(|id| id.id().to_owned()))
+            .flatten();
+        let (tx, rx) = mpsc::sync_channel(CAPTURE_QUEUE_CAPACITY);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let audio = AudioInput {
+            tx,
+            clock,
+            dropped: dropped.clone(),
+        };
         #[cfg(target_os = "macos")]
         let native = if track == Track::System {
             let device_id = if preferred_device == Some(name.as_str()) {
@@ -505,6 +620,10 @@ impl Recorder {
             None
         };
         #[cfg(target_os = "macos")]
+        let mut mic_unmute = (track == Track::Mic)
+            .then(|| crate::macos_tap::InputUnmuteGuard::acquire(mic_uid.as_deref()))
+            .flatten();
+        #[cfg(target_os = "macos")]
         let (stream, rate, channels) = match native {
             Some(tap) => {
                 let rate = tap.sample_rate;
@@ -516,7 +635,13 @@ impl Recorder {
                     1,
                 )
             }
-            None => start_cpal(&device, track, audio)?,
+            None => {
+                let started = start_cpal(&device, track, audio)?;
+                if let Some(guard) = mic_unmute.as_mut() {
+                    guard.ensure_unmuted();
+                }
+                started
+            }
         };
         #[cfg(not(target_os = "macos"))]
         let (stream, rate, channels) = start_cpal(&device, track, audio)?;
@@ -525,20 +650,56 @@ impl Recorder {
         if let Some(live) = live {
             sink = sink.with_live(live);
         }
+        let has_sound = sink.has_sound.clone();
         let writer = thread::spawn(move || {
-            write_loop(
-                rx,
+            let mut warned = false;
+            let messages = rx.into_iter().inspect(|_| {
+                if !warned && dropped.load(Ordering::Relaxed) != 0 {
+                    warned = true;
+                    on_error(format!(
+                        "{} capture dropped audio because its recording buffer filled.",
+                        track.name()
+                    ));
+                }
+            });
+            let mic_muted = || {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::macos_tap::is_input_muted(mic_uid.as_deref())
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    false
+                }
+            };
+            let callbacks = WriteCallbacks {
+                on_level: &on_level,
+                on_error: &on_error,
+                mic_muted: &mic_muted,
+            };
+            let result = write_loop_with_callbacks(
+                messages,
                 sink,
                 channels,
                 track,
                 system_sound.as_deref(),
-                &on_level,
-                &on_error,
-            )
+                callbacks,
+            );
+            let count = dropped.load(Ordering::Relaxed);
+            if count > 0 {
+                crate::log::warn(&format!(
+                    "{} capture dropped {count} audio chunks",
+                    track.name()
+                ));
+            }
+            result
         });
         Ok(Self {
             stream,
+            #[cfg(target_os = "macos")]
+            _mic_unmute: mic_unmute,
             writer,
+            has_sound,
             path: path.to_path_buf(),
             device: name,
         })
@@ -549,10 +710,16 @@ impl Recorder {
     }
 
     pub fn stop(self) -> Result<f64> {
+        self.stop_with_sound().map(|(duration, _)| duration)
+    }
+
+    pub(crate) fn stop_with_sound(self) -> Result<(f64, bool)> {
         drop(self.stream);
+        #[cfg(target_os = "macos")]
+        drop(self._mic_unmute);
         match self.writer.join() {
-            Ok(Ok(duration)) => Ok(duration),
-            _ => recover(&self.path),
+            Ok(Ok(duration)) => Ok((duration, self.has_sound.load(Ordering::Relaxed))),
+            _ => Ok((recover(&self.path)?, has_sound(&self.path))),
         }
     }
 }
@@ -567,19 +734,22 @@ fn start_cpal(
         Track::System => device.default_output_config(),
     }
     .map_err(|e| start_err(track, e))?;
+    anyhow::ensure!(config.channels() > 0, "Audio input has no channels.");
+    let sample_rate = config.sample_rate();
     let err_tx = audio.tx.clone();
     let on_stream_error = move |e: cpal::Error| {
         if e.kind() == cpal::ErrorKind::Xrun {
+            let _ = err_tx.try_send(Msg::Xrun);
             return;
         }
-        let _ = err_tx.send(Msg::Error(format!("{} error: {e}", track.name())));
+        let _ = err_tx.try_send(Msg::Error(format!("{} error: {e}", track.name())));
     };
     // CPAL enables WASAPI loopback when building an input stream on a playback device.
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => device.build_input_stream(
             config.config(),
             move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                audio.send(|| data.to_vec());
+                audio.send(sample_rate, || data.to_vec());
             },
             on_stream_error,
             None,
@@ -587,23 +757,18 @@ fn start_cpal(
         cpal::SampleFormat::I16 => {
             build_converting_stream::<i16>(device, config.config(), audio, on_stream_error)
         }
-        #[cfg(target_os = "windows")]
         cpal::SampleFormat::U8 => {
             build_converting_stream::<u8>(device, config.config(), audio, on_stream_error)
         }
-        #[cfg(target_os = "windows")]
         cpal::SampleFormat::I24 => {
             build_converting_stream::<cpal::I24>(device, config.config(), audio, on_stream_error)
         }
-        #[cfg(target_os = "windows")]
         cpal::SampleFormat::I32 => {
             build_converting_stream::<i32>(device, config.config(), audio, on_stream_error)
         }
-        #[cfg(target_os = "windows")]
         cpal::SampleFormat::I64 => {
             build_converting_stream::<i64>(device, config.config(), audio, on_stream_error)
         }
-        #[cfg(target_os = "windows")]
         cpal::SampleFormat::F64 => {
             build_converting_stream::<f64>(device, config.config(), audio, on_stream_error)
         }
@@ -613,7 +778,7 @@ fn start_cpal(
     stream.play().map_err(|e| start_err(track, e))?;
     Ok((
         InputStream::Cpal { _stream: stream },
-        config.sample_rate(),
+        sample_rate,
         config.channels() as usize,
     ))
 }
@@ -627,10 +792,13 @@ fn build_converting_stream<T: cpal::SizedSample>(
 where
     f32: cpal::FromSample<T>,
 {
+    let sample_rate = config.sample_rate;
     device.build_input_stream(
         config,
         move |data: &[T], _| {
-            audio.send(|| data.iter().map(|sample| sample.to_sample()).collect());
+            audio.send(sample_rate, || {
+                data.iter().map(|sample| sample.to_sample()).collect()
+            });
         },
         on_error,
         None,
@@ -656,15 +824,50 @@ fn start_err(track: Track, e: cpal::Error) -> anyhow::Error {
     }
 }
 
+struct WriteCallbacks<'a> {
+    on_level: &'a dyn Fn(f32),
+    on_error: &'a dyn Fn(String),
+    mic_muted: &'a dyn Fn() -> bool,
+}
+
+#[cfg(test)]
 fn write_loop(
-    rx: Receiver<Msg>,
-    mut sink: WavSink,
+    messages: impl IntoIterator<Item = Msg>,
+    sink: WavSink,
     channels: usize,
     track: Track,
     system_sound: Option<&AtomicBool>,
     on_level: &dyn Fn(f32),
     on_error: &dyn Fn(String),
 ) -> Result<f64> {
+    write_loop_with_callbacks(
+        messages,
+        sink,
+        channels,
+        track,
+        system_sound,
+        WriteCallbacks {
+            on_level,
+            on_error,
+            mic_muted: &|| false,
+        },
+    )
+}
+
+fn write_loop_with_callbacks(
+    messages: impl IntoIterator<Item = Msg>,
+    mut sink: WavSink,
+    channels: usize,
+    track: Track,
+    system_sound: Option<&AtomicBool>,
+    callbacks: WriteCallbacks<'_>,
+) -> Result<f64> {
+    let WriteCallbacks {
+        on_level,
+        on_error,
+        mic_muted,
+    } = callbacks;
+    anyhow::ensure!(channels > 0, "Audio input has no channels.");
     let mut last_level: Option<Instant> = None;
     let mut sum_sq = 0.0f32;
     let mut count = 0usize;
@@ -672,16 +875,25 @@ fn write_loop(
     let mic_silence_frames = sink.input_rate as u64 * MIC_SILENCE_CHECK.as_secs();
     let mut checking_mic = track == Track::Mic;
     let mut silent_frames = 0u64;
-    while let Ok(msg) = rx.recv() {
+    let mut dropped = 0;
+    for msg in messages {
         match msg {
-            Msg::Audio(position, data) => {
+            Msg::Audio {
+                position,
+                sample_rate,
+                samples,
+            } => {
                 if failed {
                     continue;
                 }
-                let mut data = data.as_slice();
+                if dropped != position.dropped {
+                    sink.needs_align = true;
+                    dropped = position.dropped;
+                }
+                let mut data = samples.as_slice();
                 if sink.resumed_at != position.resumed_at {
                     let active_frames = (position.since_resume.as_secs_f64()
-                        * f64::from(sink.input_rate))
+                        * f64::from(sample_rate))
                     .round() as usize;
                     let trim = (data.len() / channels).saturating_sub(active_frames) * channels;
                     data = &data[trim..];
@@ -705,20 +917,33 @@ fn write_loop(
                     } else {
                         silent_frames += mono.len() as u64;
                         if silent_frames >= mic_silence_frames {
-                            let online = system_sound.is_some_and(|s| s.load(Ordering::Relaxed));
-                            on_error(
-                                if online {
-                                    MIC_SILENT
-                                } else {
-                                    PERMISSION_DENIED
+                            if mic_muted() {
+                                on_error(MIC_SILENT.into());
+                                checking_mic = false;
+                            } else {
+                                match system_sound {
+                                    None => {
+                                        on_error(PERMISSION_DENIED.into());
+                                        checking_mic = false;
+                                    }
+                                    Some(sound) if sound.load(Ordering::Relaxed) => {
+                                        on_error(MIC_SILENT.into());
+                                        checking_mic = false;
+                                    }
+                                    Some(_) => {}
                                 }
-                                .to_string(),
-                            );
-                            checking_mic = false;
+                            }
                         }
                     }
                 }
-                sum_sq += mono.iter().map(|s| s * s).sum::<f32>();
+                for &s in &mono {
+                    if s.is_finite() {
+                        let sq = s * s;
+                        if sq.is_finite() {
+                            sum_sq += sq;
+                        }
+                    }
+                }
                 count += mono.len();
                 if last_level.is_none_or(|t| t.elapsed() >= LEVEL_INTERVAL) {
                     on_level((sum_sq / count.max(1) as f32).sqrt());
@@ -727,7 +952,7 @@ fn write_loop(
                     count = 0;
                 }
                 if let Err(e) = sink
-                    .align(position, mono.len())
+                    .align(position, mono.len(), sample_rate)
                     .and_then(|()| sink.write(&mono))
                 {
                     failed = true;
@@ -735,6 +960,7 @@ fn write_loop(
                 }
             }
             Msg::Error(e) => on_error(e),
+            Msg::Xrun => sink.needs_align = true,
         }
     }
     if failed {
@@ -746,24 +972,28 @@ fn write_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::Receiver;
 
-    fn test_audio(samples: Vec<f32>) -> Msg {
-        Msg::Audio(
-            CapturePosition {
+    fn test_audio(sample_rate: u32, samples: Vec<f32>) -> Msg {
+        Msg::Audio {
+            position: CapturePosition {
                 elapsed: Duration::ZERO,
                 resumed_at: None,
                 since_resume: Duration::ZERO,
+                dropped: 0,
             },
+            sample_rate,
             samples,
-        )
+        }
     }
 
     fn test_input(clock: &Arc<ActiveClock>) -> (AudioInput, Receiver<Msg>) {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(CAPTURE_QUEUE_CAPACITY);
         (
             AudioInput {
                 tx,
                 clock: Arc::clone(clock),
+                dropped: Arc::default(),
             },
             rx,
         )
@@ -825,7 +1055,7 @@ mod tests {
     }
 
     #[test]
-    fn mix_clamps_to_i16_range() {
+    fn mix_compresses_double_talk_peaks() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("a.wav");
         let b = dir.path().join("b.wav");
@@ -833,7 +1063,9 @@ mod tests {
         write_i16_wav(&a, &[30000, -30000]);
         write_i16_wav(&b, &[10000, -10000]);
         mix(&a, &b, &out).unwrap();
-        assert_eq!(read_i16_wav(&out), vec![32767, -32768]);
+        let samples = read_i16_wav(&out);
+        assert!((30_000..i16::MAX).contains(&samples[0]));
+        assert_eq!(samples[1], -samples[0]);
     }
 
     #[test]
@@ -938,7 +1170,7 @@ mod tests {
         let path = dir.path().join("a.wav");
         let t0 = Instant::now();
         let clock = ActiveClock::new(t0);
-        let (tx, rx) = mpsc::sync_channel(32);
+        let (tx, rx) = mpsc::channel();
         let mut sink = WavSink::create(&path, 16_000).unwrap().with_live(tx);
         let first = clock
             .position_at(|| t0 + Duration::from_millis(600))
@@ -946,9 +1178,9 @@ mod tests {
         let later = clock
             .position_at(|| t0 + Duration::from_millis(760))
             .unwrap();
-        sink.align(first, 1_600).unwrap();
+        sink.align(first, 1_600, SAMPLE_RATE).unwrap();
         sink.write(&sine(16_000, 0.1, 1)).unwrap();
-        sink.align(later, 1_600).unwrap();
+        sink.align(later, 1_600, SAMPLE_RATE).unwrap();
         sink.write(&sine(16_000, 0.1, 1)).unwrap();
         let forwarded: Vec<f32> = rx.try_iter().flat_map(|packet| packet.pcm).collect();
         assert_eq!(forwarded.len(), 11_200);
@@ -967,7 +1199,7 @@ mod tests {
     #[test]
     fn sink_forwards_16k_audio_to_the_live_channel() {
         let dir = tempfile::tempdir().unwrap();
-        let (tx, rx) = mpsc::sync_channel(32);
+        let (tx, rx) = mpsc::channel();
         let mut sink = WavSink::create(&dir.path().join("a.wav"), 48_000)
             .unwrap()
             .with_live(tx);
@@ -978,12 +1210,125 @@ mod tests {
         let forwarded: usize = rx.try_iter().map(|c| c.pcm.len()).sum();
         assert!((14_000..=16_000).contains(&forwarded), "{forwarded}");
 
-        let (tx, rx) = mpsc::sync_channel(32);
+        let (tx, rx) = mpsc::channel();
         drop(rx);
         let mut sink = WavSink::create(&dir.path().join("b.wav"), 16_000)
             .unwrap()
             .with_live(tx);
         sink.write(&sine(16_000, 0.1, 1)).unwrap();
+    }
+
+    #[test]
+    fn capture_drops_from_a_full_queue_and_realigns_the_next_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture.wav");
+        let t0 = Instant::now();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let input = AudioInput {
+            tx,
+            clock: Arc::new(ActiveClock::new(t0)),
+            dropped: Arc::default(),
+        };
+        let send = |ms| {
+            input.send_at(
+                SAMPLE_RATE,
+                || t0 + Duration::from_millis(ms),
+                || vec![0.5; 160],
+            )
+        };
+        send(10);
+        send(20);
+        send(30);
+        let first = rx.try_recv().unwrap();
+        assert_eq!(input.dropped.load(Ordering::Relaxed), 2);
+        send(40);
+        let last = rx.try_recv().unwrap();
+        let sink = WavSink::create(&path, SAMPLE_RATE).unwrap();
+        write_loop(
+            [first, last],
+            sink,
+            1,
+            Track::System,
+            None,
+            &|_| {},
+            &|error| panic!("{error}"),
+        )
+        .unwrap();
+        let samples = read_i16_wav(&path);
+        assert_eq!(samples.len(), 640);
+        assert!(samples[..160].iter().all(|&s| s == to_i16(0.5)));
+        assert!(samples[160..480].iter().all(|&s| s == 0));
+        assert!(samples[480..].iter().all(|&s| s == to_i16(0.5)));
+    }
+
+    #[test]
+    fn capture_rate_changes_keep_the_wav_aligned_to_the_active_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rate-switch.wav");
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let clock = Arc::new(ActiveClock::new(t0));
+        let (input, messages) = test_input(&clock);
+        input.send_at(48_000, || at(20), || vec![0.25; 960]);
+        clock.pause_at(|| at(20));
+        clock.resume_at(|| at(1_020));
+        input.send_at(
+            SAMPLE_RATE,
+            || at(1_030),
+            || [&[0.8; 160][..], &[-0.5; 160][..]].concat(),
+        );
+        input.send_at(SAMPLE_RATE, || at(1_050), || vec![-0.5; 320]);
+        input.send_at(48_000, || at(1_080), || vec![0.75; 960]);
+        drop(input);
+
+        let (live, captured) = mpsc::channel();
+        let sink = WavSink::create(&path, 48_000).unwrap().with_live(live);
+        let duration = write_loop(messages, sink, 1, Track::System, None, &|_| {}, &|error| {
+            panic!("{error}")
+        })
+        .unwrap();
+        assert_eq!(duration, 0.08);
+
+        let mut reader = hound::WavReader::open(&path).unwrap();
+        let spec = reader.spec();
+        assert_eq!(
+            (spec.sample_rate, spec.channels, spec.bits_per_sample),
+            (SAMPLE_RATE, 1, 16)
+        );
+        let pcm: Vec<_> = reader.samples::<i16>().map(Result::unwrap).collect();
+        assert_eq!(pcm.len(), 1_280);
+        assert!((pcm[160] - to_i16(0.25)).abs() <= 100);
+        assert!(pcm[320..800].iter().all(|&s| s == to_i16(-0.5)));
+        assert!(pcm[800..960].iter().all(|&s| s == 0));
+        assert!((pcm[1_120] - to_i16(0.75)).abs() <= 100);
+        let resumed = captured
+            .try_iter()
+            .find(|chunk| chunk.resumed_at == Some(at(1_020)))
+            .unwrap();
+        assert_eq!(resumed.start_frame, 320);
+    }
+
+    #[test]
+    fn a_control_transition_never_blocks_the_capture_callback() {
+        let now = Instant::now();
+        let clock = ActiveClock::new(now);
+        clock.pause_at(|| {
+            assert!(
+                clock
+                    .position_at(|| panic!("transition must not read audio time"))
+                    .is_none()
+            );
+            now
+        });
+        clock.resume_at(|| {
+            assert!(
+                clock
+                    .position_at(|| panic!("transition must not read audio time"))
+                    .is_none()
+            );
+            now
+        });
+        assert!(clock.position_at(|| now).is_some());
     }
 
     #[test]
@@ -1017,23 +1362,28 @@ mod tests {
         let clock = Arc::new(ActiveClock::new(t0));
         let (mic, mic_rx) = test_input(&clock);
         let (system, system_rx) = test_input(&clock);
-        mic.send_at(|| at(100), || vec![0.25; 1_600]);
-        system.send_at(|| at(100), || vec![0.25; 4_800]);
+        mic.send_at(SAMPLE_RATE, || at(100), || vec![0.25; 1_600]);
+        system.send_at(48_000, || at(100), || vec![0.25; 4_800]);
         clock.pause_at(|| at(100));
         for input in [&mic, &system] {
-            input.send_at(|| at(3_100), || panic!("paused capture was read"));
+            input.send_at(
+                SAMPLE_RATE,
+                || at(3_100),
+                || panic!("paused capture was read"),
+            );
         }
         clock.resume_at(|| at(5_100));
         mic.send_at(
+            SAMPLE_RATE,
             || at(5_120),
             || [&[-0.8; 1_280][..], &[0.25; 320][..]].concat(),
         );
-        mic.send_at(|| at(5_250), || vec![0.25; 2_080]);
-        mic.send_at(|| at(5_270), || vec![0.8; 320]);
-        system.send_at(|| at(5_270), || vec![0.8; 960]);
+        mic.send_at(SAMPLE_RATE, || at(5_250), || vec![0.25; 2_080]);
+        mic.send_at(SAMPLE_RATE, || at(5_270), || vec![0.8; 320]);
+        system.send_at(48_000, || at(5_270), || vec![0.8; 960]);
         drop((mic, system));
 
-        let (tx, rx) = mpsc::sync_channel(32);
+        let (tx, rx) = mpsc::channel();
         let mic = WavSink::create(&mic_path, 16_000).unwrap();
         let system = WavSink::create(&system_path, 48_000).unwrap().with_live(tx);
         let no_error = |e| panic!("capture failed: {e}");
@@ -1079,13 +1429,13 @@ mod tests {
         let clock = Arc::new(ActiveClock::new(t0));
         let (mic, mic_rx) = test_input(&clock);
         let (system, system_rx) = test_input(&clock);
-        mic.send_at(|| at(750), || vec![0.0; 12_000]);
+        mic.send_at(SAMPLE_RATE, || at(750), || vec![0.0; 12_000]);
         clock.pause_at(|| at(750));
-        mic.send_at(|| at(4_750), || vec![0.0; 64_000]);
-        system.send_at(|| at(4_750), || vec![0.5; 64_000]);
+        mic.send_at(SAMPLE_RATE, || at(4_750), || vec![0.0; 64_000]);
+        system.send_at(SAMPLE_RATE, || at(4_750), || vec![0.5; 64_000]);
         clock.resume_at(|| at(4_750));
-        mic.send_at(|| at(5_750), || vec![0.0; 16_000]);
-        mic.send_at(|| at(6_000), || vec![0.5; 4_000]);
+        mic.send_at(SAMPLE_RATE, || at(5_750), || vec![0.0; 16_000]);
+        mic.send_at(SAMPLE_RATE, || at(6_000), || vec![0.5; 4_000]);
         drop((mic, system));
 
         let system_sound = AtomicBool::new(false);
@@ -1104,7 +1454,7 @@ mod tests {
         assert_eq!(duration, 0.0);
         assert!(!system_sound.load(Ordering::Relaxed));
         system_sound.store(true, Ordering::Relaxed);
-        let (tx, rx) = mpsc::sync_channel(4);
+        let (tx, rx) = mpsc::channel();
         let sink = WavSink::create(&dir.path().join("mic.wav"), 16_000)
             .unwrap()
             .with_live(tx);
@@ -1126,11 +1476,11 @@ mod tests {
     }
 
     #[test]
-    fn a_full_draft_channel_does_not_block_or_lose_recorded_audio() {
+    fn an_undrained_draft_channel_preserves_chunks_and_recorded_audio() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.wav");
-        let (tx, rx) = mpsc::sync_channel(1);
-        let (done, result) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::channel();
+        let (done, result) = mpsc::channel();
         let writer = thread::spawn(move || {
             let mut sink = WavSink::create(&path, 16_000).unwrap().with_live(tx);
             for _ in 0..2 {
@@ -1139,8 +1489,53 @@ mod tests {
             done.send(sink.finish().unwrap()).unwrap();
         });
         assert_eq!(result.recv_timeout(Duration::from_secs(2)).unwrap(), 0.2);
-        assert_eq!(rx.try_iter().count(), 1);
+        assert_eq!(rx.try_iter().count(), 2);
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn a_capture_gap_preserves_the_elapsed_position_of_the_next_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gap.wav");
+        let mut sink = WavSink::create(&path, SAMPLE_RATE).unwrap();
+        for elapsed in [100, 500] {
+            sink.align(
+                CapturePosition {
+                    elapsed: Duration::from_millis(elapsed),
+                    resumed_at: None,
+                    since_resume: Duration::from_millis(elapsed),
+                    dropped: 0,
+                },
+                1_600,
+                SAMPLE_RATE,
+            )
+            .unwrap();
+            sink.write(&[0.5; 1_600]).unwrap();
+        }
+        assert_eq!(sink.finish().unwrap(), 0.5);
+        let pcm = read_i16_wav(&path);
+        assert!(pcm[1_600..6_400].iter().all(|&sample| sample == 0));
+        assert_ne!(pcm[6_400], 0);
+    }
+
+    #[test]
+    fn online_mic_silence_before_remote_audio_never_reports_permission_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = WavSink::create(&dir.path().join("silent.wav"), SAMPLE_RATE).unwrap();
+        let system_sound = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        tx.send(test_audio(SAMPLE_RATE, vec![0.0; 48_000])).unwrap();
+        drop(tx);
+        write_loop(
+            rx,
+            sink,
+            1,
+            Track::Mic,
+            Some(&system_sound),
+            &|_| {},
+            &|error| panic!("unexpected recording error: {error}"),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1233,7 +1628,7 @@ mod tests {
         let sink = WavSink::create(&path, 48_000).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         for chunk in sine(48_000, 1.0, 2).chunks(9_600) {
-            tx.send(test_audio(chunk.to_vec())).unwrap();
+            tx.send(test_audio(48_000, chunk.to_vec())).unwrap();
         }
         tx.send(Msg::Error("Microphone error: unplugged".into()))
             .unwrap();
@@ -1268,7 +1663,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let frames = (16_000.0 * 2.1) as usize;
         for chunk in vec![0.0f32; frames].chunks(1_600) {
-            tx.send(test_audio(chunk.to_vec())).unwrap();
+            tx.send(test_audio(SAMPLE_RATE, chunk.to_vec())).unwrap();
         }
         drop(tx);
         let errors = std::sync::Mutex::new(Vec::new());
@@ -1288,7 +1683,7 @@ mod tests {
         let system_sound = AtomicBool::new(false);
         let system = WavSink::create(&dir.path().join("s.wav"), 16_000).unwrap();
         let (tx, rx) = mpsc::channel();
-        tx.send(test_audio(vec![0.5f32; 100])).unwrap();
+        tx.send(test_audio(SAMPLE_RATE, vec![0.5f32; 100])).unwrap();
         drop(tx);
         write_loop(
             rx,
@@ -1304,7 +1699,7 @@ mod tests {
         let mic = WavSink::create(&dir.path().join("a.wav"), 16_000).unwrap();
         let (tx, rx) = mpsc::channel();
         for chunk in vec![0.0f32; 33_600].chunks(1_600) {
-            tx.send(test_audio(chunk.to_vec())).unwrap();
+            tx.send(test_audio(SAMPLE_RATE, chunk.to_vec())).unwrap();
         }
         drop(tx);
         let errors = std::sync::Mutex::new(Vec::new());
@@ -1321,10 +1716,10 @@ mod tests {
         let path = dir.path().join("a.wav");
         let sink = WavSink::create(&path, 16_000).unwrap();
         let (tx, rx) = mpsc::channel();
-        tx.send(test_audio(vec![0.5f32; 100])).unwrap();
+        tx.send(test_audio(SAMPLE_RATE, vec![0.5f32; 100])).unwrap();
         let frames = (16_000.0 * 3.0) as usize;
         for chunk in vec![0.0f32; frames].chunks(1_600) {
-            tx.send(test_audio(chunk.to_vec())).unwrap();
+            tx.send(test_audio(SAMPLE_RATE, chunk.to_vec())).unwrap();
         }
         drop(tx);
         let errors = std::sync::Mutex::new(Vec::new());
@@ -1353,5 +1748,132 @@ mod tests {
             handle.join().unwrap().unwrap();
         });
         assert!(errors.into_inner().unwrap().is_empty());
+    }
+
+    #[test]
+    fn write_loop_warns_instead_of_blocking_when_the_mic_is_muted() {
+        let dir = tempfile::tempdir().unwrap();
+        let frames = (16_000.0 * 2.1) as usize;
+        for system_sound in [None, Some(AtomicBool::new(false))] {
+            let path = dir.path().join(if system_sound.is_some() {
+                "online-muted.wav"
+            } else {
+                "in-person-muted.wav"
+            });
+            let sink = WavSink::create(&path, 16_000).unwrap();
+            let (tx, rx) = mpsc::channel();
+            for chunk in vec![0.0f32; frames].chunks(1_600) {
+                tx.send(test_audio(SAMPLE_RATE, chunk.to_vec())).unwrap();
+            }
+            drop(tx);
+            let errors = std::sync::Mutex::new(Vec::new());
+            write_loop_with_callbacks(
+                rx,
+                sink,
+                1,
+                Track::Mic,
+                system_sound.as_ref(),
+                WriteCallbacks {
+                    on_level: &|_| {},
+                    on_error: &|e| errors.lock().unwrap().push(e),
+                    mic_muted: &|| true,
+                },
+            )
+            .unwrap();
+            assert_eq!(errors.into_inner().unwrap(), vec![MIC_SILENT.to_string()]);
+        }
+    }
+
+    #[test]
+    fn rms_and_write_loop_ignore_non_finite_samples() {
+        assert!(rms(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5]).is_finite());
+        assert!((rms(&[f32::NAN, 1.0, f32::INFINITY, 1.0]) - (0.5f32).sqrt()).abs() < 1e-6);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("non_finite.wav");
+        let sink = WavSink::create(&path, 16_000).unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(test_audio(
+            16_000,
+            vec![f32::NAN, 0.5, f32::INFINITY, -0.5, f32::NEG_INFINITY],
+        ))
+        .unwrap();
+        drop(tx);
+        let levels = Mutex::new(Vec::new());
+        write_loop_with_callbacks(
+            rx,
+            sink,
+            1,
+            Track::Mic,
+            None,
+            WriteCallbacks {
+                on_level: &|level| levels.lock().unwrap().push(level),
+                on_error: &|_| {},
+                mic_muted: &|| false,
+            },
+        )
+        .unwrap();
+        let levels = levels.into_inner().unwrap();
+        assert_eq!(levels.len(), 1);
+        assert!(levels[0].is_finite() && levels[0] > 0.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn macos_live_microphone_unmutes_captures_audio_and_restores_mute() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mic.wav");
+        let was_muted = crate::macos_tap::is_input_muted(None);
+        let clock = Arc::new(ActiveClock::new(Instant::now()));
+        let (draft_tx, draft_rx) = mpsc::channel();
+        let max_level = Arc::new(Mutex::new(0.0f32));
+        let max_level_cb = Arc::clone(&max_level);
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let errors_cb = Arc::clone(&errors);
+
+        let recorder = Recorder::start(
+            RecordingTrack {
+                kind: Track::Mic,
+                path: &path,
+                preferred_device: None,
+            },
+            clock,
+            Some(draft_tx),
+            None,
+            move |rms| {
+                let mut peak = max_level_cb.lock().unwrap();
+                if rms > *peak {
+                    *peak = rms;
+                }
+            },
+            move |err| errors_cb.lock().unwrap().push(err),
+        )
+        .unwrap();
+
+        thread::sleep(Duration::from_millis(1_500));
+        let (duration, sound) = recorder.stop_with_sound().unwrap();
+
+        let draft_nonzero = draft_rx
+            .into_iter()
+            .flat_map(|chunk| chunk.pcm)
+            .filter(|&sample| sample != 0.0)
+            .count();
+        let peak = *max_level.lock().unwrap();
+        let recorded_errors = errors.lock().unwrap().clone();
+
+        assert!(
+            recorded_errors.is_empty(),
+            "unexpected errors: {recorded_errors:?}"
+        );
+        assert!(duration >= 1.0, "expected >= 1s duration, got {duration}");
+        assert!(sound, "expected recorded mic audio to have sound");
+        assert!(peak > 0.0, "expected non-zero mic RMS level, got {peak}");
+        assert!(
+            draft_nonzero > 0,
+            "expected non-zero DraftAudio PCM samples"
+        );
+        assert!(has_sound(&path), "expected WAV on disk to have sound");
+        assert_eq!(crate::macos_tap::is_input_muted(None), was_muted);
     }
 }

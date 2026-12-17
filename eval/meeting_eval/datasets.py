@@ -97,9 +97,14 @@ def prepare_fleurs(lang: str, data_dir: Path = DATA_DIR, n: int = 200, seed: int
             duration = round(audio_duration(rec_dir / "audio.wav"), 3)
             save_recording(Recording(Path(name).stem, rec_dir, lang,
                                      [Segment("S", 0.0, duration, wanted[name], lang)]))
-    found = sum(1 for d in set_dir.iterdir() if d.is_dir())
-    if found != len(wanted):
-        raise RuntimeError(f"fleurs-{lang}: expected {len(wanted)} files, extracted {found}")
+    wanted_stems = {Path(name).stem for name in wanted}
+    extracted = (
+        {d.name for d in set_dir.iterdir()
+         if d.is_dir() and d.name in wanted_stems and (d / "reference.json").exists()}
+        if set_dir.exists() else set()
+    )
+    if len(extracted) != len(wanted_stems):
+        raise RuntimeError(f"fleurs-{lang}: expected {len(wanted_stems)} files, extracted {len(extracted)}")
     (set_dir / "subset.json").write_text(json.dumps({"seed": seed, "n": n, "files": sorted(wanted)}, indent=1))
     (set_dir / ".complete").write_text("")
     return set_dir

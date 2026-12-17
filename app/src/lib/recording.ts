@@ -43,3 +43,20 @@ export function isProblem(e: unknown): e is RecordingProblem {
       return false;
   }
 }
+
+export function annotationLoadTarget({
+  recordingId,
+  stopping,
+  statusId,
+  hasAnnotations,
+  isDeleted,
+}: {
+  recordingId: string | undefined;
+  stopping: boolean;
+  statusId: string | undefined;
+  hasAnnotations: (id: string) => boolean;
+  isDeleted: (id: string) => boolean;
+}): string | undefined {
+  const candidates = [stopping ? undefined : recordingId, statusId];
+  return candidates.find((id): id is string => id !== undefined && !isDeleted(id) && !hasAnnotations(id));
+}

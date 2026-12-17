@@ -1,15 +1,15 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import type { Meta } from "../api";
 import { appendCarryOverChecklist, buildCarryOverChecklist, type CarryOverSources } from "../lib/carryOver";
 import { S } from "../strings";
 import { Icon } from "./Icon";
 
-export function Scratchpad({ value, onUpdate, disabled, reveal, live, meeting, carryOver }: {
+export const Scratchpad = memo(function Scratchpad({ value, onUpdate, disabled, reveal, live, meeting, carryOver }: {
   value: string;
   onUpdate: (update: (value: string) => string) => void;
   disabled?: boolean;
   reveal?: number;
-  live?: { inputRef: Ref<HTMLTextAreaElement>; timestampButton: ReactNode };
+  live?: { inputRef: Ref<HTMLTextAreaElement>; tools: ReactNode; markers: ReactNode; commitCommand: (input: HTMLTextAreaElement) => boolean };
   meeting: Pick<Meta, "id" | "tags">;
   carryOver: CarryOverSources;
 }) {
@@ -27,7 +27,8 @@ export function Scratchpad({ value, onUpdate, disabled, reveal, live, meeting, c
     currentMeeting: meeting, meetingsById: carryOver.meetingsById, scratchpad: value, viewAll,
   }), [carryOver, meeting, value, viewAll]);
   const showCarry = carryOpen && brief.count > 0;
-  const selected = brief.items.filter(({ line, inserted }) => !inserted && !excluded.has(line));
+  const available = brief.items.filter(({ inserted }) => !inserted);
+  const selected = available.filter(({ line }) => !excluded.has(line));
 
   useEffect(() => {
     if (reveal === undefined || !card.current) return;
@@ -49,9 +50,9 @@ export function Scratchpad({ value, onUpdate, disabled, reveal, live, meeting, c
         <div className="scratchpad-tools">
           {brief.count > 0 && (
             <button type="button" className="btn btn-secondary compact" aria-expanded={showCarry} aria-controls={carryId}
-              onClick={() => { setExpanded(true); setCarryOpen(!showCarry); }}>{S.carryOver(brief.count)}</button>
+              onClick={() => { setExpanded(true); setCarryOpen(!showCarry); }}>{S.carryOver(available.length)}</button>
           )}
-          {live?.timestampButton}
+          {live?.tools}
         </div>
       </div>
       <div className="scratchpad-body" id={bodyId} hidden={!open}>
@@ -59,7 +60,7 @@ export function Scratchpad({ value, onUpdate, disabled, reveal, live, meeting, c
           {showCarry && <>
             <div className="carry-over-tools">
               {brief.canSwitchScope ? (
-                <div className="segmented">
+                <div className="segmented" role="group" aria-label={S.carryOverScope}>
                   <button type="button" aria-pressed={!brief.showingAll} onClick={() => setViewAll(false)}>{S.matchingActions(brief.matchingTags)}</button>
                   <button type="button" aria-pressed={brief.showingAll} onClick={() => setViewAll(true)}>{S.allOpenActions}</button>
                 </div>
@@ -89,11 +90,19 @@ export function Scratchpad({ value, onUpdate, disabled, reveal, live, meeting, c
           </>}
         </div>
         <textarea ref={live?.inputRef} className="scratchpad-input" aria-label={label} placeholder={S.scratchpadPlaceholder}
+          onKeyDown={(event) => {
+            if (live && event.key === "Enter" && !event.nativeEvent.isComposing && !event.repeat &&
+              !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey && live.commitCommand(event.currentTarget)) {
+              event.preventDefault();
+            }
+          }}
           rows={4} value={value} readOnly={disabled} onChange={(event) => {
             const next = event.currentTarget.value;
             onUpdate(() => next);
           }} />
+        {live && <p className="command-hint">Start a line with /action, /decision, /question or /mark and press Enter.</p>}
+        {live?.markers}
       </div>
     </section>
   );
-}
+});

@@ -15,6 +15,7 @@ import {
   type RecordingMode,
   type Settings,
 } from "./api";
+import { CommandPalette, MeetingFinder } from "./components/MeetingFinder";
 import { ActionInboxPane } from "./components/ActionInboxPane";
 import { AskPane } from "./components/AskPane";
 import { BrandMark } from "./components/BrandMark";
@@ -26,19 +27,21 @@ import { RetentionNotice } from "./components/RetentionNotice";
 import { Scratchpad } from "./components/Scratchpad";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { SetupScreen } from "./components/SetupScreen";
-import { Sidebar } from "./components/Sidebar";
+import { Sidebar, type Selection } from "./components/Sidebar";
 import { StatusPane } from "./components/StatusPane";
 import { TagEditor } from "./components/TagEditor";
-import { Toast } from "./components/Toast";
+import { THEME_KEY, loadTheme, type Theme } from "./lib/theme";
+import { Toast, useToast } from "./components/Toast";
 import { TranscriptPane } from "./components/TranscriptPane";
 import { meetingTitle } from "./format";
+import { automaticNotes, generateAfterFlush } from "./lib/automaticNotes";
 import { consentText } from "./lib/consent";
 import { annotationCount, createAnnotationStore, EMPTY_ANNOTATIONS, pendingLegacyMarkCounts, setScratchpad } from "./lib/annotations";
-import { glossaryTermKey } from "./lib/glossarySuggest";
 import { createLatestRequest } from "./lib/latestRequest";
+import { remapCompletedActions, type ActionNotesSave } from "./lib/noteItems";
 import type { SearchJump } from "./lib/search";
 import { choosePane } from "./lib/pane";
-import { isProblem, reactTo, recordingStartReaction, type Reaction } from "./lib/recording";
+import { annotationLoadTarget, isProblem, reactTo, recordingStartReaction, type Reaction } from "./lib/recording";
 import { activeElapsed, recordingClock, type RecordingClock } from "./lib/recordingClock";
 import { createSaveQueue, notesSaves } from "./lib/saveQueue";
 import { libraryTags } from "./lib/tags";
@@ -50,21 +53,6 @@ import { useEvent } from "./useEvent";
 const AUDIO_EXTENSIONS = ["wav", "mp3", "m4a", "aac", "mp4", "flac", "ogg"];
 const TRANSCRIPT_EXTENSIONS = ["vtt", "srt"];
 const MODE_KEY = "recording-mode";
-const THEME_KEY = "meeting-annotator:theme";
-
-type Theme = "light" | "dark";
-
-function loadTheme(): Theme {
-  if (typeof window === "undefined") return "light";
-  const query = new URLSearchParams(window.location.search).get("theme");
-  if (query === "light" || query === "dark") return query;
-  try {
-    const saved = localStorage.getItem(THEME_KEY);
-    if (saved === "light" || saved === "dark") return saved;
-  } catch {
-  }
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-}
 
 function loadMode(): RecordingMode {
   try {
@@ -77,7 +65,7 @@ function loadMode(): RecordingMode {
 export default function App() {
   const [missing, setMissing] = useState<MissingModel[] | null>(null);
   const [ready, setReady] = useState(false);
-  const [setupError, setSetupError] = useState<string | null>(null);
+  const [setupError, setSetupError, clearSetupError] = useToast();
   const [settings, setSettings] = useState<Settings | null>(null);
   const [settingsSaves] = useState(createSaveQueue);
   const [settingsOpen, setSettingsOpen] = useState(initialPreview?.settingsOpen ?? false);
@@ -88,7 +76,7 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
-  function toggleTheme() {
+  const toggleTheme = useCallback(() => {
     setTheme((current) => {
       const next: Theme = current === "dark" ? "light" : "dark";
       try {
@@ -97,20 +85,21 @@ export default function App() {
       }
       return next;
     });
-  }
+  }, []);
   const check = useCallback(() => {
     return api.setupStatus().then((models) => {
       setMissing(models);
       if (models.length === 0) setReady(true);
-      setSetupError(null);
+      clearSetupError();
     }).catch((e) => setSetupError(errorText(e)));
-  }, []);
+  }, [clearSetupError, setSetupError]);
+  useEvent(events.setupDone, () => { void check(); });
   useEffect(() => {
     void check();
     settingsSaves.enqueue("preferences", async () => setSettings(await api.getSettings()))
       .catch((e) => setSetupError(errorText(e)));
     void refreshProcessing();
-  }, [check, settingsSaves]);
+  }, [check, setSettings, settingsSaves, setSetupError]);
 
   async function refreshProcessing() {
     const isCurrent = processingRequest.current.start();
@@ -122,11 +111,19 @@ export default function App() {
     );
   }
 
-  async function openSettings() {
+  const openSettings = useCallback(async () => {
     await settingsSaves.settled("preferences");
+    if (settings === null) {
+      try {
+        await settingsSaves.enqueue("preferences", async () => setSettings(await api.getSettings()));
+      } catch (e) {
+        setSetupError(errorText(e));
+        return;
+      }
+    }
     setSettingsOpen(true);
     void refreshProcessing();
-  }
+  }, [settings, settingsSaves, setSetupError]);
 
   async function saveSettings(next: Settings) {
     await settingsSaves.enqueue("preferences", async () => setSettings(await api.saveSettings(next)));
@@ -134,29 +131,12 @@ export default function App() {
     setSettingsOpen(false);
   }
 
-  function addGlossaryTerm(term: string) {
-    return settingsSaves.enqueue("preferences", async () => {
-      const latest = await api.getSettings();
-      const key = glossaryTermKey(term);
-      if (latest.glossary.some((entry) => glossaryTermKey(entry) === key)) {
-        setSettings(latest);
-        return;
-      }
-      setSettings(await api.saveSettings({ ...latest, glossary: [...latest.glossary, term] }));
-    });
-  }
-
-  async function updateApiKey(key: string | null) {
-    await (key === null ? api.clearApiKey() : api.setApiKey(key));
-    await Promise.all([refreshProcessing(), check()]);
-  }
-
-  if (missing === null) return setupError ? <p className="empty error-text">{setupError}</p> : null;
+  if (missing === null) return setupError ? <p className="empty error-text">{setupError.message}</p> : null;
   return (
     <>
       {ready ? (
-        <Main settings={settings} provider={processing?.provider} theme={theme} onThemeToggle={toggleTheme} onSettings={openSettings}
-          onSettingsChange={setSettings} onAddGlossaryTerm={addGlossaryTerm} />
+        <Main settings={settings} theme={theme} onThemeToggle={toggleTheme} onSettings={openSettings}
+          onSettingsChange={setSettings} />
       ) : (
         <SetupScreen missing={missing} onDone={check} onSettings={openSettings} />
       )}
@@ -168,12 +148,11 @@ export default function App() {
           missingModels={ready ? missing : []}
           onModelsDownloaded={check}
           onSave={saveSettings}
-          onKeyChange={updateApiKey}
           onOpenLogs={api.openLogsFolder}
           onCancel={() => setSettingsOpen(false)}
         />
       )}
-      {setupError && <Toast message={setupError} onClose={() => setSetupError(null)} />}
+      {setupError && <Toast message={setupError.message} revision={setupError.revision} onClose={clearSetupError} />}
     </>
   );
 }
@@ -188,26 +167,32 @@ interface Recording {
 }
 
 interface RecordingConsent {
+  destination: string | null;
   mode: RecordingMode;
   info: ProcessingInfo;
 }
 
-function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettingsChange, onAddGlossaryTerm }: {
+function Main({ settings, theme, onThemeToggle, onSettings, onSettingsChange }: {
   settings: Settings | null;
-  provider: ProcessingInfo["provider"] | undefined;
   theme: Theme;
   onThemeToggle: () => void;
   onSettings: () => void;
   onSettingsChange: (settings: Settings) => void;
-  onAddGlossaryTerm: (term: string) => Promise<void>;
 }) {
   const [meetings, setMeetings] = useState<Meta[]>([]);
   const [selected, setSelected] = useState(initialPreview?.selected ?? null);
+  const [reviewTools, setReviewTools] = useState<HTMLDivElement | null>(null);
+  const [transcriptVisible, setTranscriptVisible] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth > 760);
+  const [commandsOpen, setCommandsOpen] = useState(false);
+  const [insertedNote, setInsertedNote] = useState<{ id: string; sequence: number }>();
+  const [askExpanded, setAskExpanded] = useState(false);
   const [workspace, setWorkspace] = useState<"meeting" | "inbox" | "ask">(initialPreview?.inboxOpen ? "inbox" : "meeting");
   const [inbox, setInbox] = useState<
     { kind: "loading" | "failed" } | { kind: "ready"; items: InboxActionItem[] }
   >({ kind: "loading" });
   const [inboxRevision, setInboxRevision] = useState(0);
+  const inboxRequests = useRef(createLatestRequest());
   const [searchJump, setSearchJump] = useState<SearchJump | null>(null);
   const [recording, setRecording] = useState<Recording | null>(initialPreview?.recording ?? null);
   const activeRecording = useRef(recording);
@@ -223,34 +208,73 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
   const [changingHud, setChangingHud] = useState(false);
   const pendingHud = useRef<Promise<void> | null>(null);
   const [progress, setProgress] = useState<Record<string, JobProgress>>({});
-  const [toast, setToast] = useState<string | null>(null);
+  const [automatic] = useState(automaticNotes);
+  const [generating, setGenerating] = useState<readonly string[]>([]);
+  const [automaticErrors, setAutomaticErrors] = useState<Readonly<Record<string, string>>>({});
+  const clearAutomaticError = useCallback((id: string) => {
+    setAutomaticErrors((previous) => {
+      if (!Object.hasOwn(previous, id)) return previous;
+      const { [id]: _gone, ...rest } = previous;
+      return rest;
+    });
+  }, []);
+  const jobStatuses = useRef(new Map<string, Meta["status"] | null>());
+  const [toast, setToast, closeToast] = useToast();
   const [micBlocked, setMicBlocked] = useState(false);
+  const [micSilent, setMicSilent] = useState(false);
   const [systemBlocked, setSystemBlocked] = useState(false);
   const [mode, setMode] = useState<RecordingMode>(loadMode);
   const [legacyStrips, setLegacyStrips] = useState<Record<string, Strip>>({});
   const [annotations] = useState(() => createAnnotationStore(api.saveAnnotations));
+  const actionNoteEdits = useRef(new Set<string>());
   const [undoHistory, setUndoHistory] = useState(() => new Map<string, readonly TextUndo[]>());
   const [transcriptEdits] = useState(() => new Map<string, PendingTranscriptEdit>());
-  const [, renderTranscriptEdits] = useState(0);
+  const [transcriptEditRevision, renderTranscriptEdits] = useState(0);
   const [storedMarkCounts, setStoredMarkCounts] = useState<Record<string, number>>({});
   const paneRef = useRef<HTMLElement>(null);
   const [, renderAnnotations] = useState(0);
+  const [actionRevision, renderActions] = useState(0);
+  const [markRevision, renderMarks] = useState(0);
 
   useEffect(() => { paneRef.current?.scrollTo(0, 0); }, [selected, workspace]);
+  useEffect(() => {
+    const flush = () => { void annotations.flushAll().catch(() => {}); };
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("beforeunload", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("beforeunload", flush);
+    };
+  }, [annotations]);
 
-  const annotationError = useCallback((e: unknown) => setToast(S.annotationSaveFailed(errorText(e))), []);
-  const refreshInbox = useCallback(() => setInboxRevision((revision) => revision + 1), []);
+  const annotationError = useCallback((e: unknown) => setToast(S.annotationSaveFailed(errorText(e))), [setToast]);
+  const refreshInbox = useCallback(() => {
+    inboxRequests.current.invalidate();
+    setInboxRevision((revision) => revision + 1);
+  }, []);
+
+  const publishAnnotations = useCallback((before: MeetingAnnotations | undefined, after: MeetingAnnotations) => {
+    renderAnnotations((revision) => revision + 1);
+    if (before === undefined || annotationCount(before) !== annotationCount(after)) renderMarks((revision) => revision + 1);
+    if (!sameActions(before ?? EMPTY_ANNOTATIONS, after)) renderActions((revision) => revision + 1);
+  }, []);
 
   const openAnnotations = useCallback((id: string, stored: MeetingAnnotations) => {
     if (annotations.get(id)) return;
-    void annotations.open(id, stored)?.then(refreshInbox, annotationError);
-    renderAnnotations((revision) => revision + 1);
-  }, [annotations, annotationError, refreshInbox]);
+    const migration = annotations.open(id, stored);
+    const data = annotations.get(id) ?? stored;
+    void migration?.then(() => {
+      if (!sameActions(stored, data)) refreshInbox();
+    }, annotationError);
+    publishAnnotations(undefined, data);
+  }, [annotations, annotationError, publishAnnotations, refreshInbox]);
 
   const replaceAnnotations = useCallback((id: string, stored: MeetingAnnotations) => {
+    const before = annotations.get(id) ?? EMPTY_ANNOTATIONS;
     annotations.replace(id, stored);
-    renderAnnotations((revision) => revision + 1);
-  }, [annotations]);
+    publishAnnotations(before, stored);
+    if (!sameActions(before, stored)) refreshInbox();
+  }, [annotations, publishAnnotations, refreshInbox]);
 
   const updateUndoHistory = useCallback((id: string, update: (history: readonly TextUndo[]) => readonly TextUndo[]) => {
     setUndoHistory((previous) => {
@@ -272,19 +296,50 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
     return true;
   }, [transcriptEdits]);
 
-  function editAnnotations(id: string, edit: (data: MeetingAnnotations) => MeetingAnnotations) {
+  const editAnnotations = useCallback((id: string, edit: (data: MeetingAnnotations) => MeetingAnnotations) => {
     const active = transcriptEdits.get(id);
     if (active && active !== "text") return;
-    void annotations.edit(id, edit)?.then(refreshInbox, annotationError);
-    renderAnnotations((revision) => revision + 1);
-  }
+    const before = annotations.get(id) ?? EMPTY_ANNOTATIONS;
+    const save = annotations.edit(id, edit);
+    const after = annotations.get(id) ?? EMPTY_ANNOTATIONS;
+    publishAnnotations(before, after);
+    void save?.then(() => {
+      if (!sameActions(before, after)) refreshInbox();
+    }, annotationError);
+  }, [annotations, annotationError, publishAnnotations, refreshInbox]);
 
-  function actionToggleDisabled(id: string, key: string) {
+  const actionToggleDisabled = useCallback((id: string, key: string) => {
     const active = transcriptEdits.get(id);
-    return (active !== undefined && active !== "text") || annotations.isActionPending(id, key);
-  }
+    return actionNoteEdits.current.has(id) || (active !== undefined && active !== "text") || annotations.isActionPending(id, key);
+  }, [annotations, transcriptEdits]);
 
-  function toggleAction(id: string, key: string) {
+  const saveActionNotes = useCallback((id: string, save: ActionNotesSave) => {
+    actionNoteEdits.current.add(id);
+    renderActions((revision) => revision + 1);
+    return notesSaves.enqueue(id, async () => {
+      await annotations.flush(id);
+      const stored = await api.saveNotes(id, save.notes);
+      const before = annotations.get(id) ?? EMPTY_ANNOTATIONS;
+      const write = annotations.edit(id, (data) => {
+        const completedActions = remapCompletedActions({
+          previousActions: save.previousActions, nextActions: stored.notes.action_items,
+          change: save.change, completedActions: data.completedActions,
+        });
+        return completedActions === data.completedActions ? data : { ...data, completedActions };
+      });
+      const after = annotations.get(id) ?? EMPTY_ANNOTATIONS;
+      if (before !== after) publishAnnotations(before, after);
+      setInbox((current) => current.kind === "ready"
+        ? { kind: "ready", items: current.items.filter((item) => item.meeting_id !== id) } : current);
+      save.onSaved(stored);
+      if (write) await write.then(refreshInbox, annotationError);
+    }).finally(() => {
+      actionNoteEdits.current.delete(id);
+      renderActions((revision) => revision + 1);
+    });
+  }, [annotations, annotationError, publishAnnotations, refreshInbox]);
+
+  const toggleAction = useCallback((id: string, key: string) => {
     if (actionToggleDisabled(id, key)) return;
     const save = annotations.toggleAction({
       id, key,
@@ -292,62 +347,68 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
       toggle: () => api.toggleMeetingAction(id, key),
     });
     if (!save) return;
-    renderAnnotations((revision) => revision + 1);
-    void save.catch(annotationError).finally(() => {
-      renderAnnotations((revision) => revision + 1);
-      refreshInbox();
+    renderActions((revision) => revision + 1);
+    void save.then(refreshInbox, annotationError).finally(() => {
+      renderActions((revision) => revision + 1);
     });
-  }
+  }, [actionToggleDisabled, annotations, annotationError, refreshInbox]);
 
-  function openMeeting(id: string, hit?: SearchJump["hit"]) {
+  const openMeeting = useCallback((id: string, hit?: SearchJump["hit"]) => {
+    setAskExpanded(false);
     setWorkspace("meeting");
     setSelected(id);
     setSearchJump((previous) => hit ? { hit, sequence: (previous?.sequence ?? 0) + 1 } : null);
-  }
+  }, []);
 
-  function changeMode(next: RecordingMode) {
+  const changeMode = useCallback((next: RecordingMode) => {
     setMode(next);
     try {
       localStorage.setItem(MODE_KEY, next);
     } catch {
     }
-  }
+  }, []);
   function show({ blocked, toast }: Reaction) {
     if (blocked === "mic") setMicBlocked(true);
     if (blocked === "system") setSystemBlocked(true);
     if (toast !== null) setToast(toast);
   }
-  const fail = (e: unknown) => setToast(errorText(e));
-  async function changeTags(id: string, tags: string[]) {
+  const fail = useCallback((e: unknown) => setToast(errorText(e)), [setToast]);
+  const changeTags = useCallback(async (id: string, tags: string[]) => {
     try {
       const updated = await api.setMeetingTags(id, tags);
       setMeetings((list) => list.map((meeting) => meeting.id === id ? { ...meeting, tags: updated.tags } : meeting));
     } catch (error) {
       fail(error);
     }
-  }
+  }, [fail]);
   useEffect(() => {
-    let current = true;
+    const request = inboxRequests.current;
+    const isCurrent = request.start();
     const timer = setTimeout(() => {
       void api.listActionItems().then(
-        (items) => { if (current) setInbox({ kind: "ready", items }); },
-        () => { if (current) setInbox({ kind: "failed" }); },
+        (items) => { if (isCurrent()) setInbox({ kind: "ready", items }); },
+        () => { if (isCurrent()) setInbox({ kind: "failed" }); },
       );
     }, 80);
     return () => {
-      current = false;
+      request.invalidate();
       clearTimeout(timer);
     };
-  }, [meetings, inboxRevision]);
+  }, [inboxRevision]);
   useEvent(events.notesDone, refreshInbox);
   useEffect(() => {
     let active = true;
     api.listMeetings().then(async ({ meetings: list, annotation_counts }) => {
       if (!active) return;
       setStoredMarkCounts({ ...pendingLegacyMarkCounts(), ...annotation_counts });
+      for (const { id, status } of list) {
+        if (jobStatuses.current.has(id)) continue;
+        jobStatuses.current.set(id, status);
+        if (status !== "queued" && status !== "transcribing") clearProgress(id);
+      }
       setMeetings((previous) => {
         const updated = new Set(previous.map((m) => m.id));
-        return [...previous, ...list.filter((m) => !updated.has(m.id))].sort(newestFirst);
+        return [...previous, ...list.filter((m) => !updated.has(m.id) && jobStatuses.current.get(m.id) !== null)].sort(newestFirst);
       });
       if (list.some((m) => m.status === "ready" && m.speaker_strip === null)) {
         const strips = await api.meetingStrips();
@@ -359,23 +420,57 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
     return () => { active = false; };
   }, []);
   useEvent(events.meetingUpdated, (meta) => {
+    if (jobStatuses.current.get(meta.id) === null) return;
     setMeetings((list) => upsert(list, meta));
-    if (meta.status === "queued") {
-      setProgress(({ [meta.id]: _stale, ...rest }) => rest);
+    const status = jobStatuses.current.get(meta.id);
+    jobStatuses.current.set(meta.id, meta.status);
+    const request = automatic.take(meta, settings);
+    if (request) {
+      clearAutomaticError(meta.id);
+      setGenerating((ids) => [...ids, meta.id]);
+      void generateAfterFlush(request, notesSaves, annotations, api.generateNotes)
+        .then(() => {
+          clearAutomaticError(meta.id);
+          setToast(`Unified Notes ready for ${meta.title}.`);
+        }, (error) => {
+          const message = errorText(error);
+          if (message !== "cancelled") {
+            setAutomaticErrors((previous) => ({ ...previous, [meta.id]: message }));
+          }
+          setToast(`Unified Notes for ${meta.title}: ${message}`);
+        })
+        .finally(() => setGenerating((ids) => ids.filter((id) => id !== meta.id)));
     }
+    const previous = meetings.find((meeting) => meeting.id === meta.id);
+    if ((status !== meta.status && (status === "ready" || meta.status === "ready")) ||
+      (previous && status === "ready" && previous.title !== meta.title)) refreshInbox();
+    if (meta.status !== "transcribing") clearProgress(meta.id);
   });
-  useEvent(events.jobProgress, (p) => setProgress((all) => ({ ...all, [p.id]: p })));
+  useEvent(events.jobProgress, (p) => {
+    const status = jobStatuses.current.get(p.id);
+    if (status !== undefined && status !== "queued" && status !== "transcribing") return;
+    setProgress((all) => ({ ...all, [p.id]: p }));
+  });
+
+  function clearProgress(id: string) {
+    setProgress((all) => {
+      if (!Object.hasOwn(all, id)) return all;
+      const { [id]: _stale, ...rest } = all;
+      return rest;
+    });
+  }
   useEvent(events.recordingError, (event) => {
     if (starting.current) {
       starting.current.push(event);
     } else if (event.id === activeRecording.current?.id) {
+      if (event.problem.kind === "mic_silent") setMicSilent(true);
       handleRecordingReaction(reactTo(event.problem));
     }
   });
 
   function handleRecordingReaction(reaction: Reaction) {
     show(reaction);
-    if (reaction.stop) void stopRecording(activeRecording.current?.speakers ?? null);
+    if (reaction.stop) void stopRecording(activeRecording.current?.speakers ?? null, "problem");
   }
 
   function updateRecording(next: Recording | null) {
@@ -383,17 +478,19 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
     setRecording(next);
   }
 
-  async function requestConsent(recordMode: RecordingMode) {
+  const requestConsent = useCallback(async (recordMode: RecordingMode) => {
     if (consentRequest.current || consent || starting.current || activeRecording.current || isStopping.current) return;
     consentRequest.current = true;
     try {
-      setConsent({ mode: recordMode, info: await api.processingInfo() });
+      const info = await api.processingInfo();
+      const destination = settings?.automatic_notes ? await api.notesDestination() : null;
+      setConsent({ mode: recordMode, info, destination });
     } catch (e) {
       fail(e);
     } finally {
       consentRequest.current = false;
     }
-  }
+  }, [consent, fail, settings?.automatic_notes]);
 
   async function startRecording(confirmed: RecordingConsent) {
     if (starting.current || activeRecording.current || isStopping.current) return;
@@ -402,9 +499,11 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
     setStartingRecording(true);
     setConsent(null);
     setMicBlocked(false);
+    setMicSilent(false);
     setSystemBlocked(false);
     try {
       const started = await api.startRecording(meetingTitle(new Date()), confirmed.mode, true);
+      automatic.record(started.meta.id, confirmed.destination);
       openAnnotations(started.meta.id, EMPTY_ANNOTATIONS);
       setMeetings((list) => list.some((m) => m.id === started.meta.id) ? list : upsert(list, started.meta));
       updateRecording({
@@ -416,6 +515,9 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
         speakers: null,
       });
       openMeeting(started.meta.id);
+      if (earlyErrors.some((error) => error.id === started.meta.id && error.problem.kind === "mic_silent")) {
+        setMicSilent(true);
+      }
       const reaction = recordingStartReaction(started.meta.id, earlyErrors);
       if (reaction) handleRecordingReaction(reaction);
     } catch (e) {
@@ -453,7 +555,7 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
     }
   }
 
-  async function stopRecording(numSpeakers: number | null) {
+  async function stopRecording(numSpeakers: number | null, reason: "user" | "problem" = "user") {
     if (isStopping.current) return;
     isStopping.current = true;
     const active = activeRecording.current;
@@ -463,20 +565,29 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
       if (stoppedId) await annotations.flush(stoppedId).catch(annotationError);
       await pendingHud.current;
       const meta = await api.stopRecording(numSpeakers);
+      updateRecording(null);
+      setMicSilent(false);
+      setMiniHud(false);
       if (meta === null && stoppedId) {
+        automatic.forget(stoppedId);
         annotations.forget(stoppedId);
+        jobStatuses.current.set(stoppedId, null);
+        clearProgress(stoppedId);
         setMeetings((list) => list.filter((m) => m.id !== stoppedId));
         setSelected((id) => (id === stoppedId ? null : id));
+        if (reason === "user") setToast(S.noAudioRecorded);
       }
       if (active?.systemDevice && meta && !meta.online) {
         setToast(S.systemAudioMissing);
       }
     } catch (e) {
+      if (stoppedId) automatic.forget(stoppedId);
       fail(e);
     } finally {
-      await api.setMiniHud(false).catch(fail);
-      setMiniHud(false);
       updateRecording(null);
+      setMicSilent(false);
+      setMiniHud(false);
+      await api.setMiniHud(false).catch(fail);
       isStopping.current = false;
       setStopping(false);
     }
@@ -491,7 +602,7 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
     });
   }
 
-  async function importFile() {
+  const importFile = useCallback(async () => {
     try {
       const path = await openAudioFile({
         multiple: false, directory: false,
@@ -507,7 +618,7 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
     } catch (e) {
       fail(e);
     }
-  }
+  }, [fail, openMeeting]);
 
   async function transcribe(id: string, numSpeakers: number | null) {
     try {
@@ -524,6 +635,10 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
       await annotations.settled(id);
       await api.deleteMeeting(id);
       annotations.forget(id);
+      clearAutomaticError(id);
+      jobStatuses.current.set(id, null);
+      clearProgress(id);
+      refreshInbox();
       updateUndoHistory(id, () => EMPTY_UNDO);
       setMeetings((list) => list.filter((m) => m.id !== id));
       setLegacyStrips(({ [id]: _gone, ...rest }) => rest);
@@ -540,8 +655,36 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
   const recordingMeta = recording && meetingsById.get(recording.id);
   const paneKind = miniHud ? "recording" : workspace !== "meeting" && !micBlocked && !systemBlocked ? workspace
     : choosePane({ micBlocked, systemBlocked, meta, recordingId: recording?.id ?? null });
+  const [narrowViewport, setNarrowViewport] = useState(() => window.matchMedia("(max-width: 760px)").matches);
+  useEffect(() => {
+    const narrow = window.matchMedia("(max-width: 760px)");
+    const adapt = () => {
+      setNarrowViewport(narrow.matches);
+      setSidebarOpen(!narrow.matches && paneKind !== "recording" && paneKind !== "empty" && !transcriptVisible);
+    };
+    adapt();
+    narrow.addEventListener("change", adapt);
+    return () => narrow.removeEventListener("change", adapt);
+  }, [paneKind, selected, transcriptVisible]);
+  const sidebarToggle = useRef<HTMLButtonElement>(null);
+  const showSidebar = useCallback(() => {
+    setAskExpanded(false);
+    setSidebarOpen(true);
+    requestAnimationFrame(() => document.querySelector<HTMLInputElement>("#library input[type=search]")?.focus());
+  }, []);
+  const closeSidebar = useCallback(() => {
+    setSidebarOpen(false);
+    sidebarToggle.current?.focus();
+  }, []);
+  const dockAsk = paneKind === "empty" || paneKind === "transcript";
   const statusId = paneKind === "progress" || paneKind === "status" ? meta?.id : undefined;
-  const loadAnnotationId = [recording?.id, statusId].find((id) => id !== undefined && !annotations.get(id));
+  const loadAnnotationId = annotationLoadTarget({
+    recordingId: recording?.id,
+    stopping,
+    statusId,
+    hasAnnotations: (id) => Boolean(annotations.get(id)),
+    isDeleted: (id) => jobStatuses.current.get(id) === null,
+  });
   useEffect(() => {
     if (loadAnnotationId === undefined) return;
     let current = true;
@@ -553,12 +696,62 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
     return () => { current = false; };
   }, [loadAnnotationId, openAnnotations]);
 
-  const actionItems = inbox.kind === "ready" ? inbox.items.map((item) => ({
+  const actionItems = useMemo(() => inbox.kind === "ready" ? inbox.items.map((item) => ({
     ...item, completed: annotations.isActionCompleted(item.meeting_id, item.action_key, item.completed),
-  })) : [];
-  const openItems = actionItems.filter((item) => !item.completed);
-  const carryOver = { openItems, meetingsById };
-  const openActionCount = openItems.length;
+  })) : [], [inbox, annotations, actionRevision]);
+  const carryOver = useMemo(() => ({
+    openItems: actionItems.filter((item) => !item.completed), meetingsById,
+  }), [actionItems, meetingsById]);
+  const openActionCount = carryOver.openItems.length;
+  const markCounts = useMemo(() => new Map(meetings.map(({ id }) => {
+    const data = annotations.get(id);
+    return [id, data ? annotationCount(data) : storedMarkCounts[id] ?? 0];
+  })), [meetings, annotations, storedMarkCounts, markRevision]);
+  const editSelectedAnnotations = useCallback((edit: (data: MeetingAnnotations) => MeetingAnnotations) => {
+    if (selected !== null) editAnnotations(selected, edit);
+  }, [editAnnotations, selected]);
+  const saveSelectedTags = useCallback(async (tags: string[]) => {
+    if (selected !== null) await changeTags(selected, tags);
+  }, [changeTags, selected]);
+  const flushSelectedAnnotations = useCallback(() => selected === null ? Promise.resolve() : annotations.flush(selected),
+    [annotations, selected]);
+  const clearSelectedAutomaticError = useCallback(() => {
+    if (selected !== null) clearAutomaticError(selected);
+  }, [clearAutomaticError, selected]);
+  const saveSelectedActionNotes = useCallback((save: ActionNotesSave) => selected === null ? Promise.resolve() : saveActionNotes(selected, save),
+    [saveActionNotes, selected]);
+  const toggleSelectedAction = useCallback((key: string) => {
+    if (selected !== null) toggleAction(selected, key);
+  }, [selected, toggleAction]);
+  const inboxToggleDisabled = useCallback((item: InboxActionItem) => actionToggleDisabled(item.meeting_id, item.action_key),
+    [actionToggleDisabled, actionRevision, transcriptEditRevision]);
+  const selectedActionDisabled = useCallback((key: string) => selected !== null && actionToggleDisabled(selected, key),
+    [selected, actionToggleDisabled, actionRevision, transcriptEditRevision]);
+  const onSelect = useCallback((selection: Selection) => {
+    if (window.innerWidth <= 760) setSidebarOpen(false);
+    setAskExpanded(false);
+    if (selection.kind === "library") {
+      setSelected(null);
+      setWorkspace("meeting");
+      setSearchJump(null);
+      paneRef.current?.focus();
+    } else if (selection.kind === "inbox" || selection.kind === "ask") {
+      setWorkspace(selection.kind);
+      setSearchJump(null);
+      if (selection.kind === "inbox") refreshInbox();
+      paneRef.current?.focus({ preventScroll: true });
+    } else if (selection.kind === "askMeeting") {
+      openMeeting(selection.id);
+      setAskExpanded(true);
+    } else if (selection.kind === "hit") {
+      openMeeting(selection.hit.meeting_id, selection.hit);
+      paneRef.current?.focus({ preventScroll: true });
+    } else {
+      openMeeting(selection.id);
+      paneRef.current?.focus({ preventScroll: true });
+    }
+  }, [openMeeting, refreshInbox]);
+  const recordFromSidebar = useCallback(() => requestConsent(mode), [mode, requestConsent]);
   const statusAnnotations = statusId === undefined ? undefined : annotations.get(statusId);
   const statusTools = meta && statusId !== undefined && <>
     <TagEditor tags={meta.tags} suggestions={tagSuggestions} onSave={(tags) => changeTags(statusId, tags)} />
@@ -577,7 +770,7 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
         openCount={openActionCount}
         loadState={inbox.kind}
         onRetry={refreshInbox}
-        isToggleDisabled={(item) => actionToggleDisabled(item.meeting_id, item.action_key)}
+        isToggleDisabled={inboxToggleDisabled}
         onToggle={(item) => toggleAction(item.meeting_id, item.action_key)}
         onExport={async (path) => {
           await Promise.all(meetings.flatMap(({ id }) => [notesSaves.settled(id), annotations.settled(id)]));
@@ -609,7 +802,12 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
       );
       break;
     case "empty":
-      pane = <EmptyWorkspace mode={mode} onRecord={requestConsent} onImport={importFile} recording={recording !== null || startingRecording || stopping} />;
+      pane = meetings.length ? <MeetingFinder kind="home" meetings={meetings} onSelect={onSelect}
+        tasks={inbox.kind === "ready" ? carryOver.openItems : null} progress={progress}
+        onCommands={() => setCommandsOpen(true)}
+        onRetry={async meeting => {
+          if (meeting.status === "failed" && meeting.can_transcribe) await transcribe(meeting.id, meeting.num_speakers);
+        }} /> : <EmptyWorkspace mode={mode} onRecord={requestConsent} onImport={importFile} recording={recording !== null || startingRecording || stopping} />;
       break;
     case "recording":
       pane = null;
@@ -626,14 +824,17 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
           key={meta.id}
           meta={meta}
           tagSuggestions={tagSuggestions}
-          onTagsChange={(tags) => changeTags(meta.id, tags)}
+          onTagsChange={saveSelectedTags}
           carryOver={carryOver}
+          toolbar={reviewTools}
+          onSettings={onSettings}
+          onTranscriptVisibility={setTranscriptVisible}
+          insertedNote={insertedNote?.id === meta.id ? insertedNote : undefined}
           searchJump={activeSearchJump}
           settings={settings}
-          onAddGlossaryTerm={async (term) => {
-            await onAddGlossaryTerm(term);
-            setToast(S.glossaryTermAdded(term));
-          }}
+          automaticBusy={generating.includes(meta.id)}
+          automaticError={automaticErrors[meta.id] ?? null}
+          onClearAutomaticError={clearSelectedAutomaticError}
           annotations={annotations.get(meta.id) ?? EMPTY_ANNOTATIONS}
           onAnnotationsLoaded={openAnnotations}
           onAnnotationsStored={replaceAnnotations}
@@ -641,16 +842,20 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
           onUndoHistoryChange={updateUndoHistory}
           pendingEdit={transcriptEdits.get(meta.id) ?? null}
           onTranscriptEdit={setTranscriptEdit}
-          onAnnotationsChange={(edit) => editAnnotations(meta.id, edit)}
-          onActionToggle={(key) => toggleAction(meta.id, key)}
-          isActionToggleDisabled={(key) => actionToggleDisabled(meta.id, key)}
-          onFlushAnnotations={() => annotations.flush(meta.id)}
+          onAnnotationsChange={editSelectedAnnotations}
+          onActionToggle={toggleSelectedAction}
+          isActionToggleDisabled={selectedActionDisabled}
+          onFlushAnnotations={flushSelectedAnnotations}
+          onSaveActionNotes={saveSelectedActionNotes}
           onNotesChanged={refreshInbox}
           onError={fail}
           onNotice={setToast}
           onTranscribe={(n) => transcribe(meta.id, n)}
           onDelete={() => remove(meta.id)}
-          onMetaChanged={(m) => setMeetings((list) => upsert(list, m))}
+          onMetaChanged={(m) => {
+            setMeetings((list) => upsert(list, m));
+            if (m.title !== meta.title) refreshInbox();
+          }}
         />
       );
       break;
@@ -663,11 +868,37 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
     }
   }
 
+  useEffect(() => {
+    if (miniHud) return;
+    function shortcut(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey ||
+          !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k" ||
+          paneRef.current?.closest("[inert]") || document.querySelector("dialog[open]")) return;
+      event.preventDefault();
+      setCommandsOpen(true);
+    }
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [miniHud]);
+
+  const showLibrary = sidebarOpen && !(dockAsk && askExpanded);
+  const recordDisabled = !!recording || startingRecording || stopping;
   const needsRetentionNotice = settings !== null && !settings.retention_notice_answered;
   return (
     <>
       <div className={miniHud ? "app mini-hud" : "app"} inert={needsRetentionNotice || undefined}>
+        {!miniHud && commandsOpen && <CommandPalette kind="palette" meetings={meetings} onSelect={onSelect}
+          onDismiss={() => setCommandsOpen(false)} commands={[
+            { label: S.recordOnline, keywords: "start meeting recording", icon: "online", disabled: recordDisabled, run: () => requestConsent("online") },
+            { label: S.recordInPerson, keywords: "start meeting recording", icon: "mic", disabled: recordDisabled, run: () => requestConsent("in-person") },
+            { label: S.importFile, icon: "import", run: importFile },
+            { label: S.actionInbox, icon: "check", run: () => onSelect({ kind: "inbox" }) },
+            { label: theme === "dark" ? S.switchToLight : S.switchToDark, keywords: "theme toggle", icon: theme === "dark" ? "sun" : "moon", run: onThemeToggle },
+            { label: S.settings, icon: "settings", run: onSettings },
+          ]} />}
         {!miniHud && <Sidebar
+          open={showLibrary}
+          onClose={closeSidebar}
           meetings={meetings}
           tags={tagSuggestions}
           selected={workspace === "meeting" ? selected : null}
@@ -679,42 +910,58 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
           mode={recording ? (recording.systemDevice ? "online" : "in-person") : mode}
           progress={progress}
           legacyStrips={legacyStrips}
-          provider={provider}
           theme={theme}
           onThemeToggle={onThemeToggle}
-          markCounts={new Map(meetings.map(({ id }) => {
-            const data = annotations.get(id);
-            return [id, data ? annotationCount(data) : storedMarkCounts[id] ?? 0];
-          }))}
-          onSelect={(selection) => {
-            if (selection.kind === "inbox" || selection.kind === "ask") {
-              setWorkspace(selection.kind);
-              setSearchJump(null);
-              if (selection.kind === "inbox") refreshInbox();
-              paneRef.current?.focus({ preventScroll: true });
-            } else if (selection.kind === "hit") {
-              openMeeting(selection.hit.meeting_id, selection.hit);
-              paneRef.current?.focus({ preventScroll: true });
-            } else {
-              openMeeting(selection.id);
-              if (selection.fromDrawer) paneRef.current?.focus({ preventScroll: true });
-            }
-          }}
+          markCounts={markCounts}
+          onSelect={onSelect}
           onModeChange={changeMode}
-          onRecord={() => requestConsent(mode)}
+          onRecord={recordFromSidebar}
           onImport={importFile}
           onSettings={onSettings}
         />}
-        <main className="pane" ref={paneRef} tabIndex={-1}>
-          <div hidden={paneKind !== "ask"}>
-            <AskPane currentMeeting={meta} onCitation={(citation) => {
+        {!miniHud && showLibrary && <button className="drawer-shade" aria-label="Dismiss library" onClick={closeSidebar} />}
+        <div className="desk" data-asking={dockAsk && askExpanded || undefined}
+          inert={(!miniHud && showLibrary && narrowViewport) || undefined}>
+          {!miniHud && <header className="desk-bar">
+            <button ref={sidebarToggle} className="icon-btn" aria-label="Toggle library" aria-expanded={showLibrary}
+              aria-controls="library" onClick={showLibrary ? closeSidebar : showSidebar}><Icon name="lanes" /></button>
+            {!showLibrary && <BrandMark active size={24} />}
+            <button className="btn btn-quiet compact library-link" onClick={() => onSelect({ kind: "library" })}>Library</button>
+            {paneKind === "transcript" && <div className="desk-tools" ref={setReviewTools} />}
+            {paneKind === "empty" && meetings.length > 0 && !showLibrary && <>
+              <button className="btn btn-quiet compact desk-import" onClick={importFile}><Icon name="import" />{S.importFile}</button>
+              <select aria-label={S.recordingMode} value={mode} disabled={!!recording || startingRecording || stopping}
+                onChange={(event) => changeMode(event.target.value === "online" ? "online" : "in-person")}>
+                <option value="online">{S.online}</option>
+                <option value="in-person">{S.inPerson}</option>
+              </select>
+              <button className="btn btn-primary" disabled={!!recording || startingRecording || stopping} onClick={recordFromSidebar}>New meeting</button>
+            </>}
+            {recordingMeta && paneKind !== "recording" &&
+              <button className="btn btn-mark compact" onClick={() => openMeeting(recordingMeta.id)}>Return to recording</button>}
+          </header>}
+          <main className="pane" ref={paneRef} tabIndex={-1} hidden={paneKind === "ask" || paneKind === "recording"}>
+            {pane}
+          </main>
+          <div className={dockAsk ? "ask-dock" : "ask-full"} hidden={!dockAsk && paneKind !== "ask"}>
+            <AskPane currentMeeting={meta} docked={dockAsk} expanded={askExpanded} onExpand={setAskExpanded}
+              onInsert={(id, answer) => {
+                if (paneKind !== "transcript" || meta?.id !== id || !annotations.get(id) || transcriptEdits.has(id)) {
+                  setToast("Wait for the meeting to finish loading or saving, then try again.");
+                  return false;
+                }
+                editAnnotations(id, data => setScratchpad(data, data.scratchpad ? data.scratchpad + "\n\n" + answer : answer));
+                setInsertedNote(previous => ({ id, sequence: (previous?.sequence ?? 0) + 1 }));
+                if (window.innerWidth <= 680) setAskExpanded(false);
+                return true;
+              }} onCitation={(citation) => {
               const meeting = meetings.find(({ id }) => id === citation.meeting_id);
               if (!meeting) {
                 setToast(S.askMissingMeeting);
                 return;
               }
               openMeeting(meeting.id, {
-                kind: meeting.status !== "ready" ? "scratchpad" : citation.segment_index === null ? "notes" : "transcript",
+                kind: meeting.status !== "ready" ? "scratchpad" : citation.segment_index === null && citation.timestamp_s === null ? "notes" : "transcript",
                 meeting_id: meeting.id,
                 segment_index: citation.segment_index,
                 timestamp_s: citation.timestamp_s,
@@ -723,7 +970,7 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
             }} />
           </div>
           {recording && recordingMeta && (
-            <div hidden={paneKind !== "recording"}>
+            <div className="pane capture-pane" hidden={paneKind !== "recording"}>
               <RecordingPane
                 key={recordingMeta.id}
                 meeting={recordingMeta}
@@ -749,27 +996,28 @@ function Main({ settings, provider, theme, onThemeToggle, onSettings, onSettings
                 onMiniHud={toggleMiniHud}
                 onStop={stopRecording}
                 stopping={stopping}
+                micSilent={micSilent}
+                onOpenMicSettings={() => api.openMicSettings().catch(fail)}
                 onOpenSystemSettings={() => api.openSystemAudioSettings().catch(fail)}
               />
             </div>
           )}
-          {pane}
-        </main>
+        </div>
       </div>
       {consent && (
         <Confirm
           title={S.consentTitle}
-          body={consentText(consent.info, settings?.notes_api_base_url)}
-          confirmLabel={S.consentConfirm}
+          body={consentText(consent.info, consent.destination)}
+          confirmLabel={consent.destination ? "Agree to notes transfer and record" : S.consentConfirm}
           focusCancel
           onConfirm={() => startRecording(consent)}
           onCancel={() => setConsent(null)}
         />
       )}
       {settings && needsRetentionNotice && (
-        <RetentionNotice retention={settings.retention} onAnswered={onSettingsChange} onError={fail} />
+        <RetentionNotice retention={settings.retention} onAnswered={onSettingsChange} />
       )}
-      {toast && <Toast message={toast} onClose={() => setToast(null)} />}
+      {toast && <Toast message={toast.message} revision={toast.revision} onClose={closeToast} />}
     </>
   );
 }
@@ -791,7 +1039,7 @@ function EmptyWorkspace({ mode, onRecord, onImport, recording }: {
         <p>{S.empty}</p>
         <div className="actions-row">
           {[mode, alternateMode].map((option) => (
-            <button key={option} className={option === mode ? "btn btn-danger" : "btn btn-secondary"}
+            <button key={option} className={option === mode ? "btn btn-primary" : "btn btn-secondary"}
               disabled={recording} onClick={() => onRecord(option)}>
               <Icon name={option === "online" ? "online" : "mic"} />{option === "online" ? S.recordOnline : S.recordInPerson}
             </button>
@@ -810,6 +1058,12 @@ function EmptyWorkspace({ mode, onRecord, onImport, recording }: {
       </ol>
     </div>
   );
+}
+
+function sameActions(before: MeetingAnnotations, after: MeetingAnnotations) {
+  const a = before.completedActions;
+  const b = after.completedActions;
+  return a === b || (a.length === b.length && a.every((key, index) => key === b[index]));
 }
 
 function upsert(list: Meta[], meta: Meta): Meta[] {

@@ -1,20 +1,22 @@
 use std::cell::Cell;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use annotator_core::asr::AsrEngine;
-use annotator_core::asr::openrouter::{FINAL_MODEL, OpenRouterEngine};
-use annotator_core::asr::whisper::WhisperEngine;
+use annotator_core::asr::openrouter::{OpenRouterEngine, default_final_model};
 use annotator_core::config;
 use annotator_core::diarize::SherpaDiarizer;
 use annotator_core::models::{ModelFile, ModelStore};
-use annotator_core::openrouter::{API_BASE_URL_ENV, ApiBaseUrl};
+use annotator_core::openrouter::{
+    API_BASE_URL_ENV, ASR_MODEL_ENV, ApiBaseUrl, OPENAI_API_KEY_ENV, OPENROUTER_API_KEY_ENV,
+    PROVIDER_ENV,
+};
 use annotator_core::vad::SileroVad;
 use anyhow::{Result, bail};
 use serde::Serialize;
 
+use crate::engine_cache::{EngineLease, Onnx};
 use crate::jobs::LoadedEngines;
-use crate::secrets::{ApiKeySource, SecretStore, key_with_fallback, stored_key};
-use crate::settings::Settings;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -23,94 +25,91 @@ pub enum Asr {
     Remote {
         base_url: ApiBaseUrl,
         api_key: String,
-        key_source: ApiKeySource,
     },
     Local,
     Unavailable(String),
 }
 
+fn env_value(read_env: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    read_env(name)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 impl Asr {
-    pub(crate) fn from_env(settings: &Settings, secrets: &dyn SecretStore) -> Self {
-        Self::from_config(
-            settings.api_base_url.as_deref(),
-            std::env::var(API_BASE_URL_ENV).ok().as_deref(),
-            secrets,
-            |name| std::env::var(name).ok(),
-        )
+    pub(crate) fn from_env() -> Self {
+        Self::from_reader(|name| std::env::var(name).ok())
     }
 
-    fn from_config(
-        saved_url: Option<&str>,
-        env_url: Option<&str>,
-        secrets: &dyn SecretStore,
-        read_env: impl FnOnce(&str) -> Option<String>,
-    ) -> Self {
-        let base_url = match endpoint(saved_url, env_url) {
-            Ok(url) => url,
-            Err(e) => return Self::Unavailable(e.to_string()),
-        };
-        let stored = stored_key(&base_url, secrets);
-        Self::for_endpoint(base_url, stored, read_env)
-    }
-
-    pub(crate) fn update_key(
-        settings: &Settings,
-        secrets: &dyn SecretStore,
-        key: Option<&str>,
-    ) -> Result<Self> {
-        let base_url = endpoint(
-            settings.api_base_url.as_deref(),
-            std::env::var(API_BASE_URL_ENV).ok().as_deref(),
-        )?;
-        Self::change_key(base_url, secrets, key, |name| std::env::var(name).ok())
-    }
-
-    fn change_key(
-        base_url: ApiBaseUrl,
-        secrets: &dyn SecretStore,
-        key: Option<&str>,
-        read_env: impl FnOnce(&str) -> Option<String>,
-    ) -> Result<Self> {
-        let account = (&base_url).into();
-        let stored = if let Some(key) = key {
-            let key = key.trim();
-            anyhow::ensure!(!key.is_empty(), "Enter an API key to save.");
-            secrets.set(account, key)?;
-            Some(key.to_owned())
-        } else {
-            secrets.delete(account)?;
-            None
-        };
-        Ok(Self::for_endpoint(base_url, stored, read_env))
-    }
-
-    fn for_endpoint(
-        base_url: ApiBaseUrl,
-        stored: Option<String>,
-        read_env: impl FnOnce(&str) -> Option<String>,
-    ) -> Self {
-        let (api_key, key_source) = key_with_fallback(&base_url, stored, read_env);
-        if base_url.is_openrouter() && key_source == ApiKeySource::None {
-            Self::Local
-        } else {
-            Self::Remote {
-                base_url,
-                api_key,
-                key_source,
-            }
+    pub(crate) fn from_reader(read_env: impl Fn(&str) -> Option<String>) -> Self {
+        if let Some(provider) = env_value(&read_env, PROVIDER_ENV) {
+            return match provider.to_ascii_lowercase().as_str() {
+                "local" => Self::Local,
+                "openai" => match env_value(&read_env, OPENAI_API_KEY_ENV) {
+                    Some(api_key) => Self::Remote {
+                        base_url: ApiBaseUrl::openai(),
+                        api_key,
+                    },
+                    None => {
+                        Self::Unavailable("OPENAI_API_KEY is not set (see .env.example)".into())
+                    }
+                },
+                "openrouter" => match env_value(&read_env, OPENROUTER_API_KEY_ENV) {
+                    Some(api_key) => Self::Remote {
+                        base_url: ApiBaseUrl::default(),
+                        api_key,
+                    },
+                    None => {
+                        Self::Unavailable("OPENROUTER_API_KEY is not set (see .env.example)".into())
+                    }
+                },
+                other => Self::Unavailable(format!(
+                    "Unknown {PROVIDER_ENV} '{other}' (use openai, openrouter, or local)."
+                )),
+            };
         }
+        if let Some(url) = env_value(&read_env, API_BASE_URL_ENV) {
+            let base_url = match ApiBaseUrl::parse(&url) {
+                Ok(url) => url,
+                Err(e) => return Self::Unavailable(e.to_string()),
+            };
+            let api_key = env_value(&read_env, base_url.key_env()).unwrap_or_default();
+            if (base_url.is_openai() || base_url.is_openrouter()) && api_key.is_empty() {
+                return Self::Unavailable(format!(
+                    "{} is not set (see .env.example)",
+                    base_url.key_env()
+                ));
+            }
+            return Self::Remote { base_url, api_key };
+        }
+        if let Some(api_key) = env_value(&read_env, OPENAI_API_KEY_ENV) {
+            return Self::Remote {
+                base_url: ApiBaseUrl::openai(),
+                api_key,
+            };
+        }
+        if let Some(api_key) = env_value(&read_env, OPENROUTER_API_KEY_ENV) {
+            return Self::Remote {
+                base_url: ApiBaseUrl::default(),
+                api_key,
+            };
+        }
+        Self::Local
     }
 }
 
-fn endpoint(saved_url: Option<&str>, env_url: Option<&str>) -> Result<ApiBaseUrl> {
-    let configured = [saved_url, env_url]
-        .into_iter()
-        .flatten()
-        .find(|url| !url.trim().is_empty());
-    Ok(configured
-        .map(ApiBaseUrl::parse)
-        .transpose()?
-        .unwrap_or_default())
+pub(crate) fn remote_asr_model(base_url: &ApiBaseUrl, live: bool) -> String {
+    if let Ok(model) = std::env::var(ASR_MODEL_ENV) {
+        let model = model.trim();
+        if !model.is_empty() {
+            return model.to_owned();
+        }
+    }
+    if live {
+        annotator_core::asr::openrouter::default_live_model(base_url).into()
+    } else {
+        default_final_model(base_url).into()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -193,44 +192,48 @@ pub fn download_missing(
     Ok(())
 }
 
-pub fn load_engines(store: &ModelStore, asr: &Asr) -> Result<LoadedEngines> {
+pub(crate) fn load_engines(
+    store: &ModelStore,
+    asr: &Asr,
+    lease: &EngineLease,
+) -> Result<LoadedEngines> {
     if !missing(store, asr).is_empty() {
         bail!("Speech models are missing. Download them in Settings.");
     }
-    let (engine, concurrency) = load_asr(store, asr)?;
+    let (engine, concurrency) = load_asr(store, asr, lease)?;
+    let onnx = lease.onnx(|| {
+        Ok(Onnx {
+            diarizer: Arc::new(SherpaDiarizer::from_store(store)?),
+            vad: Arc::new(SileroVad::new(&store.path(config::VAD_MODEL)?)?),
+        })
+    })?;
     Ok(LoadedEngines {
         asr: engine,
         concurrency,
-        diarizer: Box::new(SherpaDiarizer::from_store(store)?),
-        vad: Box::new(SileroVad::new(&store.path(config::VAD_MODEL)?)?),
+        diarizer: onnx.diarizer.clone(),
+        vad: onnx.vad.clone(),
     })
 }
 
-pub(crate) fn load_asr(store: &ModelStore, asr: &Asr) -> Result<(Box<dyn AsrEngine>, usize)> {
+pub(crate) fn load_asr(
+    store: &ModelStore,
+    asr: &Asr,
+    lease: &EngineLease,
+) -> Result<(Arc<dyn AsrEngine>, usize)> {
     Ok(match asr {
-        Asr::Remote {
-            base_url, api_key, ..
-        } => (
-            Box::new(OpenRouterEngine::for_endpoint(
-                FINAL_MODEL,
-                base_url,
-                api_key,
-            )?),
-            config::OPENROUTER_CONCURRENCY,
-        ),
+        Asr::Remote { base_url, api_key } => {
+            let model = remote_asr_model(base_url, false);
+            (
+                Arc::new(OpenRouterEngine::for_endpoint(&model, base_url, api_key)?),
+                config::OPENROUTER_CONCURRENCY,
+            )
+        }
         Asr::Local => {
             let key = config::default_final_model();
-            if !store.is_ready(ModelStore::find(key)?) {
+            let Some(path) = store.ready_path(key)? else {
                 bail!("Speech models are missing. Download them in Settings.");
-            }
-            (
-                Box::new(WhisperEngine::load(
-                    &store.path(key)?,
-                    key,
-                    config::default_threads(),
-                )?),
-                1,
-            )
+            };
+            (lease.whisper(key, &path)?, 1)
         }
         Asr::Unavailable(error) => bail!("{error}"),
     })
@@ -239,96 +242,85 @@ pub(crate) fn load_asr(store: &ModelStore, asr: &Asr) -> Result<(Box<dyn AsrEngi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secrets::tests::MemoryStore;
+
+    fn openai() -> Asr {
+        Asr::Remote {
+            base_url: ApiBaseUrl::openai(),
+            api_key: "sk-test".into(),
+        }
+    }
 
     fn openrouter() -> Asr {
         Asr::Remote {
             base_url: ApiBaseUrl::default(),
             api_key: "test-key".into(),
-            key_source: ApiKeySource::Env,
         }
     }
 
     #[test]
-    fn asr_uses_openrouter_only_with_a_non_empty_key() {
-        for key in [None, Some(""), Some("  ")] {
-            assert!(matches!(
-                Asr::from_config(None, None, &MemoryStore::default(), |_| key
-                    .map(str::to_owned)),
-                Asr::Local
-            ));
-        }
+    fn asr_defaults_to_openai_then_openrouter_then_local() {
+        assert!(matches!(Asr::from_reader(|_| None), Asr::Local));
         assert!(matches!(
-            Asr::from_config(None, None, &MemoryStore::default(), |name| {
-                assert_eq!(name, "OPENROUTER_API_KEY");
-                Some(" k ".into())
+            Asr::from_reader(|name| match name {
+                "OPENAI_API_KEY" => Some(" sk-live ".into()),
+                "OPENROUTER_API_KEY" => Some("or-key".into()),
+                _ => None,
             }),
-            Asr::Remote { base_url, api_key, .. } if base_url.is_openrouter() && api_key == "k"
+            Asr::Remote { base_url, api_key } if base_url.is_openai() && api_key == "sk-live"
+        ));
+        assert!(matches!(
+            Asr::from_reader(|name| match name {
+                "OPENROUTER_API_KEY" => Some(" or-key ".into()),
+                _ => None,
+            }),
+            Asr::Remote { base_url, api_key } if base_url.is_openrouter() && api_key == "or-key"
         ));
     }
 
     #[test]
-    fn a_saved_custom_endpoint_takes_precedence_and_can_run_without_an_api_key() {
-        let saved = "http://settings.internal/v1";
-        let env = "https://environment.internal/v1";
-        for (setting, expected) in [(Some(saved), saved), (None, env), (Some(" "), env)] {
-            let asr = Asr::from_config(setting, Some(env), &MemoryStore::default(), |name| {
-                assert_eq!(name, "ANNOTATOR_API_KEY");
-                None
-            });
-            assert!(matches!(asr, Asr::Remote { base_url, api_key, .. }
-                if base_url.as_str() == expected && api_key.is_empty()));
-        }
+    fn provider_env_selects_between_openai_openrouter_and_local() {
         assert!(matches!(
-            Asr::from_config(
-                Some("invalid"),
-                Some(env),
-                &MemoryStore::default(),
-                |_| unreachable!()
-            ),
-            Asr::Unavailable(_)
-        ));
-    }
-
-    #[test]
-    fn stored_credentials_take_precedence_and_are_isolated_by_provider() {
-        let secrets = MemoryStore::default();
-        let default = ApiBaseUrl::default();
-        let custom = ApiBaseUrl::parse("http://models.internal/v1").unwrap();
-        for (url, key) in [(&default, "router-key"), (&custom, "custom-key")] {
-            let changed = Asr::change_key(url.clone(), &secrets, Some(&format!(" {key} ")), |_| {
-                panic!("the environment is only a fallback")
-            })
-            .unwrap();
-            assert!(matches!(changed, Asr::Remote {
-                base_url, api_key, key_source: ApiKeySource::Keychain
-            } if &base_url == url && api_key == key));
-        }
-        for (url, key) in [(&default, "router-key"), (&custom, "custom-key")] {
-            assert!(matches!(
-                Asr::from_config(Some(url.as_str()), None, &secrets, |_| unreachable!()),
-                Asr::Remote { api_key, key_source: ApiKeySource::Keychain, .. } if api_key == key
-            ));
-        }
-        assert!(matches!(
-            Asr::change_key(default.clone(), &secrets, None, |var| {
-                assert_eq!(var, "OPENROUTER_API_KEY");
-                Some(" fallback ".into())
-            }).unwrap(),
-            Asr::Remote { api_key, key_source: ApiKeySource::Env, .. } if api_key == "fallback"
+            Asr::from_reader(|name| match name {
+                "ANNOTATOR_PROVIDER" => Some("openrouter".into()),
+                "OPENAI_API_KEY" => Some("sk-live".into()),
+                "OPENROUTER_API_KEY" => Some("or-key".into()),
+                _ => None,
+            }),
+            Asr::Remote { base_url, api_key } if base_url.is_openrouter() && api_key == "or-key"
         ));
         assert!(matches!(
-            Asr::change_key(default, &secrets, None, |_| None).unwrap(),
+            Asr::from_reader(|name| match name {
+                "ANNOTATOR_PROVIDER" => Some("local".into()),
+                "OPENAI_API_KEY" => Some("sk-live".into()),
+                _ => None,
+            }),
             Asr::Local
         ));
-        assert!(Asr::change_key(custom.clone(), &secrets, Some(" "), |_| None).is_err());
         assert!(matches!(
-            Asr::from_config(Some(custom.as_str()), None, &secrets, |_| unreachable!()),
-            Asr::Remote { api_key, key_source: ApiKeySource::Keychain, .. } if api_key == "custom-key"
+            Asr::from_reader(|name| match name {
+                "ANNOTATOR_PROVIDER" => Some("openai".into()),
+                _ => None,
+            }),
+            Asr::Unavailable(message) if message.contains("OPENAI_API_KEY")
+        ));
+    }
+
+    #[test]
+    fn custom_env_base_url_works_with_or_without_an_api_key() {
+        let env = "https://environment.internal/v1";
+        assert!(matches!(
+            Asr::from_reader(|name| match name {
+                "ANNOTATOR_API_BASE_URL" => Some(env.into()),
+                _ => None,
+            }),
+            Asr::Remote { base_url, api_key } if base_url.as_str() == env && api_key.is_empty()
         ));
         assert!(matches!(
-            Asr::change_key(custom, &secrets, None, |_| None).unwrap(),
-            Asr::Remote { api_key, key_source: ApiKeySource::None, .. } if api_key.is_empty()
+            Asr::from_reader(|name| match name {
+                "ANNOTATOR_API_BASE_URL" => Some("invalid".into()),
+                _ => None,
+            }),
+            Asr::Unavailable(_)
         ));
     }
 
@@ -381,11 +373,54 @@ mod tests {
     }
 
     #[test]
+    fn changing_api_endpoint_and_key_reuses_offline_models_until_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path()).unwrap();
+        for key in [
+            config::VAD_MODEL,
+            config::SEGMENTATION_MODEL,
+            config::EMBEDDING_MODEL,
+        ] {
+            let model = ModelStore::find(key).unwrap();
+            std::fs::write(dir.path().join(model.file), []).unwrap();
+            std::fs::write(
+                dir.path().join(format!("{}.verified", model.file)),
+                model.sha256,
+            )
+            .unwrap();
+        }
+        let cache = Arc::new(crate::engine_cache::EngineCache::new(
+            Duration::from_millis(30),
+        ));
+        let lease = cache.acquire();
+        let first = load_engines(&store, &openai(), &lease).unwrap();
+        let next = Asr::Remote {
+            base_url: ApiBaseUrl::default(),
+            api_key: "another-test-key".into(),
+        };
+        let second = load_engines(&store, &next, &lease).unwrap();
+        assert!(!Arc::ptr_eq(&first.asr, &second.asr));
+        assert!(Arc::ptr_eq(&first.vad, &second.vad));
+        assert!(Arc::ptr_eq(&first.diarizer, &second.diarizer));
+        let vad = Arc::downgrade(&first.vad);
+        let diarizer = Arc::downgrade(&first.diarizer);
+        drop((first, second, lease));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vad.strong_count() > 0 || diarizer.strong_count() > 0 {
+            assert!(Instant::now() < deadline, "idle timer did not evict ONNX");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn load_engines_errors_without_downloading_when_models_are_missing() {
         let dir = tempfile::tempdir().unwrap();
         let store = ModelStore::new(dir.path()).unwrap();
+        let cache = Arc::new(crate::engine_cache::EngineCache::new(Duration::ZERO));
+        let lease = cache.acquire();
         for asr in [Asr::Local, openrouter()] {
-            let err = match load_engines(&store, &asr) {
+            let err = match load_engines(&store, &asr, &lease) {
                 Err(e) => e,
                 Ok(_) => panic!("expected an error"),
             };

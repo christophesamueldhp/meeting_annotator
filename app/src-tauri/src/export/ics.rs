@@ -24,7 +24,10 @@ impl Date {
     }
 
     fn from_timestamp(seconds: u64) -> Option<Self> {
-        let days = days_before_year(1970) + seconds / SECONDS_PER_DAY;
+        Self::from_absolute_days(days_before_year(1970) + seconds / SECONDS_PER_DAY)
+    }
+
+    fn from_absolute_days(days: u64) -> Option<Self> {
         if days >= days_before_year(10_000) {
             return None;
         }
@@ -142,7 +145,16 @@ fn explicit_date(due: &str, reference: Date) -> Option<Date> {
         Some(month) => (month, second.trim_end_matches(',')),
         None => (month_number(second)?, *first),
     };
-    Date::new(year, month, day.parse().ok()?)
+    let day = day.parse().ok()?;
+    if words.len() == 3 {
+        return Date::new(year, month, day);
+    }
+    let year = if (month, day) < (reference.month, reference.day) {
+        year.checked_add(1)?
+    } else {
+        year
+    };
+    Date::new(year, month, day)
 }
 
 fn parse_due(due: &str, reference: Date) -> Option<Date> {
@@ -192,7 +204,12 @@ fn escape_text(value: &str) -> String {
                 text.push('\\');
                 text.push(ch);
             }
-            ch if !ch.is_ascii_control() || ch == '\t' => text.push(ch),
+            ch if !ch.is_control()
+                && !matches!(ch, '\u{061c}' | '\u{200b}'..='\u{200f}' |
+                    '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}') =>
+            {
+                text.push(ch)
+            }
             _ => {}
         }
     }
@@ -200,22 +217,126 @@ fn escape_text(value: &str) -> String {
 }
 
 fn uid(item: &InboxActionItem) -> String {
-    let mut uid = String::new();
-    for (prefix, part) in [("", &item.meeting_id), ("-", &item.action_key)] {
-        uid.push_str(prefix);
-        for byte in part.bytes() {
-            write!(uid, "{byte:02x}").unwrap();
+    let identity = format!(
+        "{}:{}{}",
+        item.meeting_id.len(),
+        item.meeting_id,
+        item.action_key
+    );
+    let hash = annotator_core::models::sha256_hex(identity.as_bytes());
+    format!("{hash}@meeting-annotator.local")
+}
+
+fn date_with_offset(timestamp: u64, utc_offset_secs: i64) -> Option<Date> {
+    let local_seconds = i128::from(timestamp) + i128::from(utc_offset_secs);
+    let days =
+        i128::from(days_before_year(1970)) + local_seconds.div_euclid(i128::from(SECONDS_PER_DAY));
+    Date::from_absolute_days(u64::try_from(days).ok()?)
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    any(target_os = "macos", target_os = "linux")
+))]
+fn local_utc_offset(timestamp: u64) -> i64 {
+    use std::ffi::{c_char, c_int, c_long};
+    use std::mem::MaybeUninit;
+
+    // Darwin, glibc and musl expose the UTC offset after the nine standard tm fields.
+    #[repr(C)]
+    struct Tm {
+        fields: [c_int; 9],
+        utc_offset: c_long,
+        zone: *const c_char,
+    }
+
+    unsafe extern "C" {
+        fn localtime_r(time: *const c_long, result: *mut Tm) -> *mut Tm;
+    }
+
+    let Ok(time) = c_long::try_from(timestamp) else {
+        return 0;
+    };
+    let mut result = MaybeUninit::<Tm>::uninit();
+    // A non-null return from localtime_r means the supplied tm was initialized.
+    unsafe {
+        if localtime_r(&time, result.as_mut_ptr()).is_null() {
+            0
+        } else {
+            result.assume_init().utc_offset
         }
     }
-    uid.push_str("@meeting-annotator.local");
-    uid
+}
+
+#[cfg(windows)]
+fn local_utc_offset(timestamp: u64) -> i64 {
+    use std::ffi::c_int;
+    use std::mem::MaybeUninit;
+
+    #[repr(C)]
+    struct Tm {
+        sec: c_int,
+        min: c_int,
+        hour: c_int,
+        day: c_int,
+        month: c_int,
+        year: c_int,
+        weekday: c_int,
+        yearday: c_int,
+        daylight: c_int,
+    }
+
+    unsafe extern "C" {
+        fn _localtime64_s(result: *mut Tm, time: *const i64) -> c_int;
+    }
+
+    let to_offset = || {
+        let time = i64::try_from(timestamp).ok()?;
+        let mut result = MaybeUninit::<Tm>::uninit();
+        // The UCRT fills the result only when _localtime64_s succeeds.
+        let tm = unsafe {
+            if _localtime64_s(result.as_mut_ptr(), &time) != 0 {
+                return None;
+            }
+            result.assume_init()
+        };
+        let year = u16::try_from(tm.year.checked_add(1900)?).ok()?;
+        let day = i64::try_from(days_before_year(year)).ok()? + i64::from(tm.yearday);
+        let days_since_epoch = day - i64::try_from(days_before_year(1970)).ok()?;
+        let local = days_since_epoch * SECONDS_PER_DAY as i64
+            + i64::from(tm.hour) * 3600
+            + i64::from(tm.min) * 60
+            + i64::from(tm.sec);
+        Some(local - time)
+    };
+    to_offset().unwrap_or(0)
+}
+
+#[cfg(not(any(
+    windows,
+    all(
+        target_pointer_width = "64",
+        any(target_os = "macos", target_os = "linux")
+    )
+)))]
+fn local_utc_offset(_: u64) -> i64 {
+    0
 }
 
 pub(super) fn calendar(items: &[InboxActionItem], now: u64) -> Result<String> {
-    let today = Date::from_timestamp(now).context("Calendar export date is out of range.")?;
+    calendar_with_offset(items, now, local_utc_offset)
+}
+
+fn calendar_with_offset(
+    items: &[InboxActionItem],
+    now: u64,
+    utc_offset: impl Fn(u64) -> i64,
+) -> Result<String> {
+    let utc_today = Date::from_timestamp(now).context("Calendar export date is out of range.")?;
+    let today = date_with_offset(now, utc_offset(now)).unwrap_or(utc_today);
     let seconds = now % SECONDS_PER_DAY;
     let stamp = format!(
-        "{today}T{:02}{:02}{:02}Z",
+        "{utc_today}T{:02}{:02}{:02}Z",
         seconds / 3600,
         seconds / 60 % 60,
         seconds % 60
@@ -224,7 +345,8 @@ pub(super) fn calendar(items: &[InboxActionItem], now: u64) -> Result<String> {
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Meeting Annotator//Action Items//EN\r\nCALSCALE:GREGORIAN\r\n",
     );
     for item in items {
-        let reference = Date::from_timestamp(item.created_at).unwrap_or(today);
+        let reference =
+            date_with_offset(item.created_at, utc_offset(item.created_at)).unwrap_or(today);
         let (start, end) = item
             .due
             .as_deref()
@@ -284,12 +406,14 @@ mod tests {
             ("2026-05-15", date(2026, 5, 15)),
             ("15/05/2026", date(2026, 5, 15)),
             ("15-05-2026", date(2026, 5, 15)),
+            ("December 31", date(2025, 12, 31)),
+            ("January 1", date(2026, 1, 1)),
             ("15 Mei 2026", date(2026, 5, 15)),
-            ("15 Mei", date(2025, 5, 15)),
+            ("15 Mei", date(2026, 5, 15)),
             ("May 15, 2026", date(2026, 5, 15)),
-            ("May 15", date(2025, 5, 15)),
+            ("May 15", date(2026, 5, 15)),
             ("  15  May 2026 ", date(2026, 5, 15)),
-            ("15 May", date(2025, 5, 15)),
+            ("15 May", date(2026, 5, 15)),
             ("29 Februari 2000", date(2000, 2, 29)),
             ("2000-02-29", date(2000, 2, 29)),
         ] {
@@ -379,6 +503,39 @@ mod tests {
     }
 
     #[test]
+    fn relative_due_dates_use_the_local_meeting_day_across_midnight() {
+        let now = 1_709_251_200u64;
+        for hours in [7, 8, 9] {
+            let offset = hours * 3600;
+            let one_am_local = (now + 3600).checked_add_signed(-offset).unwrap();
+            assert_eq!(date_with_offset(one_am_local, 0), Some(date(2024, 2, 29)));
+            assert_eq!(
+                date_with_offset(one_am_local, offset),
+                Some(date(2024, 3, 1))
+            );
+            for (due, expected) in [
+                ("hari ini", "20240301"),
+                ("besok", "20240302"),
+                ("Jumat", "20240301"),
+                ("next week", "20240304"),
+            ] {
+                let mut item = item();
+                item.created_at = one_am_local;
+                item.due = Some(due.into());
+                let output = calendar_with_offset(&[item], now, |_| offset).unwrap();
+                assert!(output.contains(&format!("DTSTART;VALUE=DATE:{expected}\r\n")));
+                assert!(output.contains("DTSTAMP:20240301T000000Z\r\n"));
+            }
+        }
+
+        assert_eq!(
+            date_with_offset(now + 3600, -5 * 3600),
+            Some(date(2024, 2, 29))
+        );
+        assert_eq!(date_with_offset(0, -5 * 3600), Some(date(1969, 12, 31)));
+    }
+
+    #[test]
     fn writes_utf8_folded_events_with_escaped_text_and_stable_unique_uids() {
         let mut items = [item(), item(), item()];
         items[1].meeting_id = "02".into();
@@ -390,7 +547,7 @@ mod tests {
         items[2].assignee = None;
         items[2].due = None;
         let now = 1_709_251_200 + 3723;
-        let output = calendar(&items, now).unwrap();
+        let output = calendar_with_offset(&items, now, |_| 0).unwrap();
         assert!(output.starts_with(
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Meeting Annotator//Action Items//EN\r\nCALSCALE:GREGORIAN\r\n"
         ));
@@ -437,7 +594,9 @@ mod tests {
             uids.iter()
                 .all(|line| line.ends_with("@meeting-annotator.local"))
         );
-        let later = calendar(&items, now + 86400).unwrap().replace("\r\n ", "");
+        let later = calendar_with_offset(&items, now + 86400, |_| 0)
+            .unwrap()
+            .replace("\r\n ", "");
         assert!(
             uids.iter()
                 .all(|line| later.lines().any(|candidate| candidate == *line))

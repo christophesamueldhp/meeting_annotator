@@ -18,6 +18,14 @@ pub(super) fn write(
 ) -> Result<()> {
     let title = escape(&meta.title);
     let segments = &transcript.segments;
+    let duration = if transcript.audio.duration_s > 0.0 {
+        transcript.audio.duration_s
+    } else {
+        segments
+            .iter()
+            .map(|segment| segment.end)
+            .fold(meta.duration_s, f64::max)
+    };
     let speakers = speakers(meta, transcript);
     let highlights = highlight_entries(transcript, annotations);
     let scratchpad = annotations.scratchpad.trim();
@@ -40,7 +48,7 @@ pub(super) fn write(
     <h1>{title}</h1>
     <div class="metadata"><time data-epoch="{}"></time><span>Duration {}</span>"#,
         meta.created_at,
-        format_timestamp(transcript.audio.duration_s),
+        format_timestamp(duration),
     )?;
     if let Some(notes) = notes {
         write!(

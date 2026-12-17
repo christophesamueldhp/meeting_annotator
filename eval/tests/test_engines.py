@@ -223,6 +223,38 @@ def test_openrouter_engine_raises_on_null_content(tmp_path):
         engine.request_text(b"wav", "id")
 
 
+@pytest.mark.parametrize("payload", [[], {}, {"choices": []}, {"choices": [{}]}, {"choices": [{"message": {}}]}])
+def test_openrouter_engine_raises_runtime_error_on_malformed_response(tmp_path, payload):
+    client = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, json=payload)))
+    engine = OpenRouterEngine("mistralai/voxtral-small-24b-2507", tmp_path / "vad.onnx", "key", client=client, backoff=0)
+    with pytest.raises(RuntimeError, match="malformed OpenRouter response"):
+        engine.request_text(b"wav", "id")
+
+
+def test_openrouter_engine_http_error_does_not_leak_raw_body_or_key(tmp_path):
+    secret = "sk-or-secret-token"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={"error": {"type": "authentication_error", "message": f"Rejected bearer {secret}"}},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    engine = OpenRouterEngine("mistralai/voxtral-small-24b-2507", tmp_path / "vad.onnx", secret, client=client, backoff=0)
+    with pytest.raises(RuntimeError) as exc:
+        engine.request_text(b"wav", "id")
+    assert "401" in str(exc.value)
+    assert "authentication_error" in str(exc.value)
+    assert secret not in str(exc.value)
+
+
+def test_openrouter_engine_closes_owned_client(tmp_path):
+    with OpenRouterEngine("mistralai/voxtral-small-24b-2507", tmp_path / "vad.onnx", "key") as engine:
+        assert not engine.client.is_closed
+    assert engine.client.is_closed
+
+
 def test_transcribe_many_sends_a_short_recording_as_one_whole_request(tmp_path):
     import numpy as np
 

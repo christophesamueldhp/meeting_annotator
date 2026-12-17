@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { saveExportFile, type InboxActionItem } from "../api";
 import { formatLongDate, formatTimestamp } from "../format";
 import { inboxAssignees, inboxGroups, type InboxStatus } from "../lib/inbox";
@@ -35,9 +35,10 @@ export function ActionInboxPane({
   const [assignee, setAssignee] = useState("all");
   const [query, setQuery] = useState("");
   const [exporting, setExporting] = useState(false);
-  const options = inboxAssignees(items);
+  const options = useMemo(() => inboxAssignees(items), [items]);
   const selectedAssignee = options.find(({ value }) => value === assignee)?.value ?? "all";
-  const groups = inboxGroups(items, { status, assignee: selectedAssignee, query });
+  const groups = useMemo(() => inboxGroups(items, { status, assignee: selectedAssignee, query }),
+    [items, status, selectedAssignee, query]);
   const visibleGroups = [
     { label: S.inboxOpen, items: groups.open },
     { label: S.inboxCompleted, items: groups.completed },

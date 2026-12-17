@@ -1,15 +1,16 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
 import type { Segment, Speaker } from "../api";
 import { formatTimestamp } from "../format";
 import type { AnnotationTime } from "../lib/annotations";
 import { PLAYBACK_RATES, SEEK_STEP_S, type PlaybackRate } from "../lib/playback";
 import { computeSpeakerAnalytics, detectSpeakerNameHints } from "../lib/speakerInsights";
-import { lanes, MARK_SPACING_PX, markerRows, meetingLength, speakerColor, ticks } from "../lib/timeline";
+import { lanes, MARK_SPACING_PX, markerRows, meetingLength, segmentAtTime, speakerColor, ticks, type Lane } from "../lib/timeline";
 import { S } from "../strings";
 import { Icon } from "./Icon";
 import { InlineInput } from "./InlineInput";
 
 interface Props {
+  markerControl: ReactNode;
   speakers: Speaker[];
   segments: Segment[];
   duration: number;
@@ -38,12 +39,14 @@ function markTitle(mark: AnnotationTime) {
 }
 
 export function SpeakerLanes({
-  speakers, segments, duration, current, playing, rate, speakerFilter, autoFollow, marks, markIndex,
+  markerControl, speakers, segments, duration, current, playing, rate, speakerFilter, autoFollow, marks, markIndex,
   onJump, onJumpToSegment, onToggle, onSeek, onRateChange, onSpeakerFilter, onFollowChange, onRename, renamePending, playback,
 }: Props) {
   const [editing, setEditing] = useState<string | null>(null);
-  const [hover, setHover] = useState<number | null>(null);
+  const compactTrack = useRef<HTMLInputElement>(null);
+  const scrubTrack = useRef<HTMLDivElement>(null);
   const [trackWidth, setTrackWidth] = useState(0);
+  const [timeline, setTimeline] = useState(false);
   const [showBreakdown, setShowBreakdown] = useState(false);
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set());
   const breakdownId = useId();
@@ -52,18 +55,17 @@ export function SpeakerLanes({
   const pointer = useRef<number | null>(null);
   const off = playback.kind !== "audio";
   const transcriptOnly = playback.kind === "transcript";
-  const total = meetingLength(segments, duration);
+  const total = useMemo(() => meetingLength(segments, duration), [segments, duration]);
   const rows = useMemo(() => lanes(segments, speakers.map((speaker) => speaker.label), total), [segments, speakers, total]);
   const analytics = useMemo(() => computeSpeakerAnalytics(speakers, segments), [speakers, segments]);
   const nameHints = useMemo(() => detectSpeakerNameHints(speakers, segments), [speakers, segments]);
   const visibleHints = nameHints.filter((hint) => !dismissed.has(hint.label));
   const clamp = (t: number) => Math.min(total, Math.max(0, t));
   const percent = (t: number) => total > 0 ? (100 * clamp(t)) / total : 0;
-  const markPositions = marks.map((mark) => percent(mark.time));
-  const { rows: markRows, count: markRowCount } = markerRows(markPositions.map((position) => position * trackWidth / 100));
+  const markPositions = useMemo(() => marks.map((mark) => positionPercent(mark.time, total)), [marks, total]);
+  const { rows: markRows, count: markRowCount } = useMemo(() =>
+    markerRows(markPositions.map((position) => position * trackWidth / 100)), [markPositions, trackWidth]);
   const markerHeight = total > 0 ? markRowCount * MARK_SPACING_PX : 0;
-  const preview = hover === null ? undefined : segments.find((segment) => segment.start <= hover && segment.end >= hover);
-  const hoveredSpeaker = preview && speakers.find((speaker) => speaker.label === preview.speaker);
   const ruler = total > 0 && total < 60 ? [0, total / 2, total] : ticks(total);
   const previousMark = markIndex >= 0
     ? marks[(markIndex - 1 + marks.length) % marks.length]
@@ -101,9 +103,12 @@ export function SpeakerLanes({
   }
 
   return (
-    <section className="player" aria-label={S.whoSpoke}>
+    <section className="player" data-timeline={timeline || undefined} aria-label={S.whoSpoke}>
       <div className="timeline-heading">
-        <h2 className="section-title"><Icon name="lanes" size={17} /> Speaker timeline</h2>
+        <button className="btn btn-quiet compact" aria-expanded={timeline} onClick={() => setTimeline(!timeline)}>
+          <Icon name="lanes" size={15} />Timeline<Icon name={timeline ? "up" : "down"} size={13} />
+        </button>
+        {markerControl}
         <div className="timeline-tools">
           {marks.length > 0 && (
             <div className="mark-nav" role="group" aria-label="Jump between annotations">
@@ -138,6 +143,12 @@ export function SpeakerLanes({
             </span>
           )}
         </div>
+        {!off && !timeline && <div className="compact-scrub">
+          <input ref={compactTrack} type="range" className="playback-position" aria-label="Playback position"
+          min={0} max={total} step={0.1} value={current} onChange={(event) => onSeek(event.currentTarget.valueAsNumber)}
+          aria-valuetext={S.timeOf(formatTimestamp(current), formatTimestamp(total))} />
+          <ScrubPreview track={compactTrack} current={current} total={total} speakers={speakers} segments={segments} />
+        </div>}
         {!off && (
           <div className="transport-settings">
             <div className="segmented speed-control" role="group" aria-label={S.playbackSpeed}>
@@ -167,7 +178,7 @@ export function SpeakerLanes({
                 </button>
               )}
               <span className="share mono">{rows[i].share}%</span>
-              <button className="icon-btn small lane-edit" aria-label={S.renameSpeaker} title={S.renameSpeaker} onClick={() => setEditing(speaker.label)}>
+              <button className="icon-btn small lane-edit" disabled={renamePending} aria-label={S.renameSpeaker} title={S.renameSpeaker} onClick={() => setEditing(speaker.label)}>
                 <Icon name="edit" size={13} />
               </button>
             </div>
@@ -190,6 +201,7 @@ export function SpeakerLanes({
           <div className="track-lanes-wrap">
             <div
               className="lane-tracks"
+              ref={scrubTrack}
               role={transcriptOnly ? undefined : "slider"}
               tabIndex={transcriptOnly ? undefined : off ? -1 : 0}
               aria-disabled={transcriptOnly ? undefined : off}
@@ -207,26 +219,16 @@ export function SpeakerLanes({
                 onSeek(pointerTime(e));
               }}
               onPointerMove={(e) => {
-                const time = pointerTime(e);
-                setHover(time);
-                if (pointer.current === e.pointerId) onSeek(time);
+                if (pointer.current === e.pointerId) onSeek(pointerTime(e));
               }}
               onPointerUp={(e) => {
                 if (pointer.current !== e.pointerId) return;
                 onSeek(pointerTime(e));
-                if (e.pointerType !== "mouse") setHover(null);
               }}
               onLostPointerCapture={() => { pointer.current = null; }}
-              onPointerLeave={() => setHover(null)}
               onKeyDown={seekByKey}
             >
-              {rows.map((lane) => (
-                <div key={lane.label} className="lane-track" data-dimmed={speakerFilter !== null && speakerFilter !== lane.label || undefined}>
-                  {lane.spans.map((span, i) => (
-                    <span key={i} style={{ left: `${span.left}%`, width: `${span.width}%`, background: speakerColor(lane.index) }} />
-                  ))}
-                </div>
-              ))}
+              <LaneSpans rows={rows} speakerFilter={speakerFilter} />
             </div>
             {total > 0 && marks.length > 0 && (
               <div className="timeline-guides" aria-hidden="true">
@@ -240,14 +242,7 @@ export function SpeakerLanes({
               </div>
             )}
             {!off && total > 0 && <span className="playhead" style={{ left: `${percent(current)}%` }} aria-hidden="true" />}
-            {hover !== null && total > 0 && (
-              <div className="hover-guide" style={{ left: `${percent(hover)}%` }} aria-hidden="true">
-                <div className="scrub-preview" data-end={percent(hover) > 68 || undefined} data-start={percent(hover) < 25 || undefined}>
-                  <strong><span className="mono">{formatTimestamp(hover)}</span>{hoveredSpeaker && ` · ${hoveredSpeaker.name}`}</strong>
-                  {preview && <span className="scrub-snippet">{preview.text}</span>}
-                </div>
-              </div>
-            )}
+            <ScrubPreview track={scrubTrack} current={current} total={total} speakers={speakers} segments={segments} />
           </div>
         </div>
         <div className="ticks mono" aria-hidden="true">
@@ -331,3 +326,87 @@ export function SpeakerLanes({
     </section>
   );
 }
+
+function positionPercent(time: number, total: number) {
+  return total > 0 ? Math.min(100, Math.max(0, 100 * time / total)) : 0;
+}
+
+const LaneSpans = memo(function LaneSpans({ rows, speakerFilter }: { rows: Lane[]; speakerFilter: string | null }) {
+  return rows.map((lane) => (
+    <div key={lane.label} className="lane-track" data-dimmed={speakerFilter !== null && speakerFilter !== lane.label || undefined}>
+      {lane.spans.map((span, i) => (
+        <span key={i} style={{ left: `${span.left}%`, width: `${span.width}%`, background: speakerColor(lane.index) }} />
+      ))}
+    </div>
+  ));
+});
+
+const ScrubPreview = memo(function ScrubPreview({ track, current, total, speakers, segments }: {
+  track: RefObject<HTMLElement | null>;
+  current: number;
+  total: number;
+  speakers: Speaker[];
+  segments: Segment[];
+}) {
+  const [focused, setFocused] = useState(false);
+  const [hover, setHover] = useState<number | null>(null);
+  const lookup = useMemo(() => segmentAtTime(segments), [segments]);
+  const names = useMemo(() => new Map(speakers.map(({ label, name }) => [label, name])), [speakers]);
+
+  useEffect(() => {
+    const element = track.current;
+    if (!element) return;
+    let frame = 0;
+    let x = 0;
+    function move(event: globalThis.PointerEvent) {
+      x = event.clientX;
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const box = element?.getBoundingClientRect();
+        if (box?.width) setHover(Math.min(1, Math.max(0, (x - box.left) / box.width)));
+      });
+    }
+    function clear() {
+      cancelAnimationFrame(frame);
+      frame = 0;
+      setHover(null);
+    }
+    function release(event: globalThis.PointerEvent) {
+      if (event.pointerType !== "mouse") clear();
+    }
+    const focus = () => setFocused(true);
+    const blur = () => setFocused(false);
+    element.addEventListener("focus", focus);
+    element.addEventListener("blur", blur);
+    element.addEventListener("pointerenter", move);
+    element.addEventListener("pointermove", move);
+    element.addEventListener("pointerleave", clear);
+    element.addEventListener("pointerup", release);
+    element.addEventListener("pointercancel", clear);
+    return () => {
+      cancelAnimationFrame(frame);
+      element.removeEventListener("focus", focus);
+      element.removeEventListener("blur", blur);
+      element.removeEventListener("pointerenter", move);
+      element.removeEventListener("pointermove", move);
+      element.removeEventListener("pointerleave", clear);
+      element.removeEventListener("pointerup", release);
+      element.removeEventListener("pointercancel", clear);
+    };
+  }, [track]);
+
+  if ((!focused && hover === null) || total <= 0) return null;
+  const time = hover === null ? current : hover * total;
+  const position = positionPercent(time, total);
+  const preview = lookup(time);
+  const name = preview && names.get(preview.speaker);
+  return (
+    <div className="hover-guide" style={{ left: `${position}%` }} aria-hidden="true">
+      <div className="scrub-preview" data-end={position > 68 || undefined} data-start={position < 25 || undefined}>
+        <strong><span className="mono">{formatTimestamp(time)}</span>{name && ` · ${name}`}</strong>
+        {preview && <span className="scrub-snippet">{preview.text}</span>}
+      </div>
+    </div>
+  );
+});

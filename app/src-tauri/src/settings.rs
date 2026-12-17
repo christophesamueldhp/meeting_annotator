@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use annotator_core::asr::{AsrOptions, Lang};
-use annotator_core::openrouter::ApiBaseUrl;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -39,18 +38,15 @@ pub struct Settings {
     /// The first-launch retention notice was answered; no audio is deleted automatically before.
     pub retention_notice_answered: bool,
     pub asr_lang: String,
-    pub glossary: Vec<String>,
     pub mic_device: Option<String>,
     pub system_device: Option<String>,
-    pub api_base_url: Option<String>,
-    pub notes_api_base_url: Option<String>,
-    pub notes_model: Option<String>,
     #[serde(default)]
     pub redact_pii_for_cloud: bool,
     #[serde(default)]
     pub redaction_terms: Vec<String>,
     #[serde(default)]
     pub local_live_draft: bool,
+    pub automatic_notes: bool,
 }
 
 impl Default for Settings {
@@ -59,15 +55,12 @@ impl Default for Settings {
             retention: Retention::default(),
             retention_notice_answered: false,
             asr_lang: AsrOptions::default().lang.code().into(),
-            glossary: Vec::new(),
             mic_device: None,
             system_device: None,
-            api_base_url: None,
-            notes_api_base_url: None,
-            notes_model: None,
             redact_pii_for_cloud: false,
             redaction_terms: Vec::new(),
             local_live_draft: false,
+            automatic_notes: true,
         }
     }
 }
@@ -91,8 +84,9 @@ impl Settings {
 
     pub fn asr_options(&self) -> AsrOptions {
         AsrOptions {
+            greedy: false,
             lang: Lang::parse(&self.asr_lang).unwrap_or(AsrOptions::default().lang),
-            glossary: self.glossary.clone(),
+            glossary: Vec::new(),
         }
     }
 
@@ -104,7 +98,6 @@ impl Settings {
                 .map(str::trim)
                 .filter(|term| !term.is_empty())
         }
-        self.glossary = lines(&self.glossary).map(str::to_owned).collect();
         let mut seen = HashSet::new();
         self.redaction_terms = lines(&self.redaction_terms)
             .filter(|term| seen.insert(term.to_lowercase()))
@@ -118,9 +111,6 @@ impl Settings {
             "Transcription language must be id, en, or auto."
         );
         self.clean_terms();
-        self.api_base_url = normalize_api_base_url(self.api_base_url.as_deref())?;
-        self.notes_api_base_url = normalize_api_base_url(self.notes_api_base_url.as_deref())?;
-        self.notes_model = nonblank(self.notes_model.as_deref()).map(str::to_owned);
         Self::update(path, |current| {
             self.retention_notice_answered = current.retention_notice_answered;
             *current = self;
@@ -144,17 +134,6 @@ impl Settings {
     }
 }
 
-pub(crate) fn nonblank(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|value| !value.is_empty())
-}
-
-fn normalize_api_base_url(value: Option<&str>) -> Result<Option<String>> {
-    Ok(nonblank(value)
-        .map(ApiBaseUrl::parse)
-        .transpose()?
-        .map(|url| url.as_str().to_owned()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,15 +146,12 @@ mod tests {
             retention: Retention::Days30,
             retention_notice_answered: false,
             asr_lang: "id".into(),
-            glossary: vec![],
             mic_device: None,
             system_device: None,
-            api_base_url: None,
-            notes_api_base_url: None,
-            notes_model: None,
             redact_pii_for_cloud: false,
             redaction_terms: Vec::new(),
             local_live_draft: false,
+            automatic_notes: true,
         };
         assert_eq!(Settings::load(&path), defaults);
         for broken in [
@@ -191,61 +167,21 @@ mod tests {
     fn a_file_without_the_notice_flag_counts_as_not_answered() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        std::fs::write(&path, r#"{"retention":"days7"}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"retention":"days7","glossary":["Budi"],"api_base_url":"http://legacy/v1"}"#,
+        )
+        .unwrap();
         let loaded = Settings::load(&path);
         assert_eq!(loaded.retention, Retention::Days7);
         assert!(!loaded.retention_notice_answered);
         assert_eq!(loaded.asr_lang, "id");
-        assert!(loaded.glossary.is_empty());
         assert_eq!(loaded.mic_device, None);
         assert_eq!(loaded.system_device, None);
-        assert_eq!(loaded.api_base_url, None);
-        assert_eq!(loaded.notes_api_base_url, None);
-        assert_eq!(loaded.notes_model, None);
+        assert!(loaded.automatic_notes);
         assert!(!loaded.redact_pii_for_cloud);
         assert!(loaded.redaction_terms.is_empty());
         assert!(!loaded.local_live_draft);
-    }
-
-    #[test]
-    fn notes_preferences_are_independent_normalized_and_persisted() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let saved = Settings {
-            notes_api_base_url: Some("  http://localhost:11434/v1/ ".into()),
-            notes_model: Some(" gemma3:27b ".into()),
-            ..Settings::default()
-        }
-        .save_preferences(&path)
-        .unwrap();
-        assert_eq!(saved.api_base_url, None);
-        assert_eq!(
-            saved.notes_api_base_url.as_deref(),
-            Some("http://localhost:11434/v1")
-        );
-        assert_eq!(saved.notes_model.as_deref(), Some("gemma3:27b"));
-        assert_eq!(Settings::load(&path), saved);
-        for url in [
-            "file:///tmp/models",
-            "http://user:secret@localhost/v1",
-            "http://localhost/v1?x=1",
-        ] {
-            let invalid = Settings {
-                notes_api_base_url: Some(url.into()),
-                ..saved.clone()
-            };
-            assert!(invalid.save_preferences(&path).is_err());
-            assert_eq!(Settings::load(&path), saved);
-        }
-        let cleared = Settings {
-            notes_api_base_url: Some(" \t ".into()),
-            notes_model: Some(" \n ".into()),
-            ..saved
-        }
-        .save_preferences(&path)
-        .unwrap();
-        assert_eq!(cleared, Settings::default());
-        assert_eq!(Settings::load(&path), cleared);
     }
 
     #[test]
@@ -269,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn preferences_validate_language_clean_glossary_and_preserve_the_notice() {
+    fn preferences_validate_language_clean_redaction_terms_and_preserve_the_notice() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         Settings::update(&path, |s| s.retention_notice_answered = true).unwrap();
@@ -277,7 +213,7 @@ mod tests {
             let preferences = Settings {
                 retention: Retention::Days90,
                 asr_lang: code.into(),
-                glossary: vec!["  Budi  ".into(), "  \nCeiba\r\nHelix ".into()],
+                automatic_notes: false,
                 redact_pii_for_cloud: true,
                 redaction_terms: vec!["  Pilot A \r\n \nClient ".into(), "pilot a".into()],
                 mic_device: Some("Microphone".into()),
@@ -287,7 +223,8 @@ mod tests {
             let saved = preferences.save_preferences(&path).unwrap();
             assert!(saved.retention_notice_answered);
             assert_eq!(saved.asr_options().lang, lang);
-            assert_eq!(saved.asr_options().glossary, ["Budi", "Ceiba", "Helix"]);
+            assert!(saved.asr_options().glossary.is_empty());
+            assert!(!saved.automatic_notes);
             assert!(saved.redact_pii_for_cloud);
             assert_eq!(saved.redaction_terms, ["Pilot A", "Client"]);
             assert_eq!(Settings::load(&path), saved);
@@ -325,40 +262,24 @@ mod tests {
     }
 
     #[test]
-    fn persists_the_custom_base_url_and_local_live_draft_preference() {
+    fn persists_the_local_live_draft_preference() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let saved = Settings {
-            api_base_url: Some("  http://models.internal:8000/v1/  ".into()),
             local_live_draft: true,
             ..Settings::default()
         }
         .save_preferences(&path)
         .unwrap();
-        assert_eq!(
-            saved.api_base_url.as_deref(),
-            Some("http://models.internal:8000/v1")
-        );
         assert!(saved.local_live_draft);
         assert_eq!(Settings::load(&path), saved);
 
-        for rejected in ["file:///tmp/models", "https://key@host/v1", "missing host"] {
-            let invalid = Settings {
-                api_base_url: Some(rejected.into()),
-                ..saved.clone()
-            };
-            assert!(invalid.save_preferences(&path).is_err());
-            assert_eq!(Settings::load(&path), saved);
-        }
-
         let cleared = Settings {
-            api_base_url: Some("   ".into()),
             local_live_draft: false,
             ..saved
         }
         .save_preferences(&path)
         .unwrap();
-        assert_eq!(cleared.api_base_url, None);
         assert!(!cleared.local_live_draft);
         assert_eq!(Settings::load(&path), cleared);
     }

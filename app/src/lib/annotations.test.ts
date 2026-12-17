@@ -227,3 +227,105 @@ test("a failed inbox toggle rolls back and a successful one seeds the unopened m
   await toggle(async () => toggleActionCompleted(disk, key));
   assert.deepEqual(store.get("pilot"), { ...disk, completedActions: [key] });
 });
+
+test("scratchpad and margin-note edits share a trailing save", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const written: string[][] = [];
+  const store = createAnnotationStore(async (_id, data) => {
+    written.push([data.scratchpad, data.bookmarks[0].note]);
+    return data;
+  }, memoryStorage());
+  store.open("meeting", toggleSegmentBookmark(EMPTY_ANNOTATIONS, 0, 0));
+
+  const first = store.edit("meeting", (data) => setScratchpad(data, "Draft"));
+  t.mock.timers.tick(250);
+  const second = store.edit("meeting", (data) => setSegmentBookmarkNote(data, 0, "Remember this"));
+  t.mock.timers.tick(299);
+  await Promise.resolve();
+  assert.deepEqual(written, []);
+  assert.equal(store.get("meeting")?.bookmarks[0].note, "Remember this");
+
+  t.mock.timers.tick(1);
+  await Promise.all([first, second]);
+  assert.deepEqual(written, [["Draft", "Remember this"]]);
+});
+
+test("flush writes a pending draft immediately and reports a disk failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const written: string[] = [];
+  let available = false;
+  const store = createAnnotationStore(async (_id, data) => {
+    if (!available) throw new Error("disk full");
+    written.push(data.scratchpad);
+    return data;
+  }, memoryStorage());
+  store.open("meeting", EMPTY_ANNOTATIONS);
+  const pending = store.edit("meeting", (data) => setScratchpad(data, "Carry forward"));
+  assert.ok(pending);
+  await Promise.all([assert.rejects(pending, /disk full/), assert.rejects(store.flush("meeting"), /disk full/)]);
+  assert.deepEqual(written, []);
+  assert.equal(store.get("meeting")?.scratchpad, "Carry forward");
+
+  available = true;
+  await store.flush("meeting");
+  t.mock.timers.tick(300);
+  assert.deepEqual(written, ["Carry forward"]);
+});
+
+test("live marker label edits debounce while marker tag changes save immediately", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const written: { tag: string; label: string }[] = [];
+  const store = createAnnotationStore(async (_id, data) => {
+    const marker = data.liveMarkers[0];
+    written.push({ tag: marker.tag, label: marker.label });
+    return data;
+  }, memoryStorage());
+  const seeded = addLiveMarker(EMPTY_ANNOTATIONS, 42, "key", "");
+  const markerId = seeded.liveMarkers[0].id;
+  store.open("meeting", seeded);
+
+  const edit1 = store.edit("meeting", (data) => ({
+    ...data,
+    liveMarkers: data.liveMarkers.map((m) => m.id === markerId ? { ...m, label: "L" } : m),
+  }));
+  t.mock.timers.tick(200);
+  const edit2 = store.edit("meeting", (data) => ({
+    ...data,
+    liveMarkers: data.liveMarkers.map((m) => m.id === markerId ? { ...m, label: "Lock API" } : m),
+  }));
+  t.mock.timers.tick(299);
+  await Promise.resolve();
+  assert.deepEqual(written, []);
+
+  t.mock.timers.tick(1);
+  await Promise.all([edit1, edit2]);
+  assert.deepEqual(written, [{ tag: "key", label: "Lock API" }]);
+
+  await store.edit("meeting", (data) => ({
+    ...data,
+    liveMarkers: data.liveMarkers.map((m) => m.id === markerId ? { ...m, tag: "decision" } : m),
+  }));
+  assert.deepEqual(written, [
+    { tag: "key", label: "Lock API" },
+    { tag: "decision", label: "Lock API" },
+  ]);
+});
+
+test("flushAll persists pending debounced edits across all meetings immediately", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const written: [string, string][] = [];
+  const store = createAnnotationStore(async (id, data) => {
+    written.push([id, data.scratchpad]);
+    return data;
+  }, memoryStorage());
+  store.open("first", EMPTY_ANNOTATIONS);
+  store.open("second", EMPTY_ANNOTATIONS);
+
+  const p1 = store.edit("first", (data) => setScratchpad(data, "Alpha"));
+  const p2 = store.edit("second", (data) => setScratchpad(data, "Beta"));
+  assert.deepEqual(written, []);
+
+  await store.flushAll();
+  await Promise.all([p1, p2]);
+  assert.deepEqual(written, [["first", "Alpha"], ["second", "Beta"]]);
+});

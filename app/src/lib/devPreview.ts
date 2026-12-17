@@ -1,7 +1,6 @@
-import type { OpenDialogOptions } from "@tauri-apps/plugin-dialog";
 import type {
   DraftLine, DownloadProgress, InboxActionItem, JobProgress, Level, MeetingDetail, Meta, Notes, NoteTemplate,
-  PreviewAPI, PreviewEvents, QaAnswer, QaCitation, RecordingError, RecordingPause, SearchHit, SearchKind, Segment, Settings, Speaker, StoredNotes,
+  OpenFileOptions, PreviewAPI, PreviewEvents, QaAnswer, QaCitation, RecordingError, RecordingPause, SearchHit, SearchKind, Segment, Settings, Speaker, StoredNotes,
 } from "../api";
 import { S } from "../strings.ts";
 import {
@@ -11,7 +10,7 @@ import {
 import { keyedActions } from "./noteItems.ts";
 import { activeElapsed, recordingClock, type RecordingClock } from "./recordingClock.ts";
 import { parseMeetingQuery } from "./search.ts";
-import { cleanNotesPreferences, cleanRedactionTerms } from "./settings.ts";
+import { cleanRedactionTerms } from "./settings.ts";
 import { foldSearchText, matchesMeetingTags, normalizeTags } from "./tags.ts";
 import { FAILED_CLIP_TEXT } from "./transcriptEdits.ts";
 
@@ -178,32 +177,26 @@ const meetings = new Map<string, MeetingDetail>();
 const audioUrls = new Map<number, string>();
 let missing = view === "setup";
 let setupTimer: ReturnType<typeof setInterval> | undefined;
-let keyStored = false;
 
-const NOTES_URL_KEY = "preview:notes-api-base-url";
-const NOTES_MODEL_KEY = "preview:notes-model";
 const REDACT_PII_KEY = "preview:redact-pii-for-cloud";
 const REDACTION_TERMS_KEY = "preview:redaction-terms";
-const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 
-function savedNotesPreferences() {
+function savedPrivacyPreferences() {
   try {
     return {
-      notes_api_base_url: globalThis.sessionStorage?.getItem(NOTES_URL_KEY) || null,
-      notes_model: globalThis.sessionStorage?.getItem(NOTES_MODEL_KEY) || null,
       redact_pii_for_cloud: globalThis.sessionStorage?.getItem(REDACT_PII_KEY) === "true",
       redaction_terms: cleanRedactionTerms([globalThis.sessionStorage?.getItem(REDACTION_TERMS_KEY) ?? ""]),
     };
   } catch {
-    return { notes_api_base_url: null, notes_model: null, redact_pii_for_cloud: false, redaction_terms: [] };
+    return { redact_pii_for_cloud: false, redaction_terms: [] };
   }
 }
 
 function settingsDefaults(): Settings {
   return {
     retention: "days30", retention_notice_answered: view !== "retention", asr_lang: "en",
-    glossary: ["UU PDP", "OpenRouter", "Onboarding"], mic_device: null, system_device: null, api_base_url: null, local_live_draft: true,
-    ...savedNotesPreferences(),
+    mic_device: null, system_device: null, local_live_draft: true, automatic_notes: true,
+    ...savedPrivacyPreferences(),
   };
 }
 
@@ -628,8 +621,7 @@ function searchPreview(query: string, limit = 50): SearchHit[] {
 }
 
 function previewRedactedItems(focus: string | null = null) {
-  const endpoint = URL.parse(settings.notes_api_base_url ?? settings.api_base_url ?? "https://openrouter.ai");
-  if (!settings.redact_pii_for_cloud || !endpoint || LOOPBACK_HOSTS.includes(endpoint.hostname)) return 0;
+  if (!settings.redact_pii_for_cloud) return 0;
   const text = focus?.toLowerCase() ?? "";
   const values = new Set(text.match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}|\+?\d(?:[ .()-]*\d){7,}/g));
   for (const term of settings.redaction_terms) {
@@ -708,7 +700,7 @@ function previewAnswer(question: string, meetingId: string | null): QaAnswer {
   return {
     answer: citations.length > 1 ? citations.map(({ quote }) => `• ${quote}`).join("\n") : citations[0]?.quote ?? insufficient,
     citations,
-    model: settings.notes_model ?? "Preview",
+    model: "Preview",
     searched_meetings: new Set(evidence.map(({ citation }) => citation.meeting_id)).size,
     redacted_items: previewRedactedItems(),
   };
@@ -734,30 +726,36 @@ export const demoApi: PreviewAPI = {
     clearInterval(setupTimer);
     setupCancelled.emit(null);
   },
-  askMeetings: async (question, meetingId) => {
+  askMeetings: async (question, meetingId, onDraft) => {
     if (!question.trim()) throw new Error("Enter a question about your meetings.");
     if (stopAsk) throw new Error("A question is already in progress.");
     const answer = previewAnswer(question, meetingId);
+    const text = answer.answer;
+    const cuts = [Math.floor(text.length / 3), Math.floor((text.length * 2) / 3)]
+      .map((at) => text.indexOf(" ", at))
+      .filter((at, index, all) => at > 0 && at < text.length - 1 && all.indexOf(at) === index);
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timers: ReturnType<typeof setTimeout>[] = [];
+      const steps = cuts.length + 1;
+      cuts.forEach((cut, index) => {
+        timers.push(setTimeout(() => {
+          onDraft?.(text.slice(0, cut));
+        }, Math.round((350 * (index + 1)) / steps)));
+      });
+      timers.push(setTimeout(() => {
         stopAsk = null;
         resolve(answer);
-      }, 350);
+      }, 350));
       stopAsk = () => {
-        clearTimeout(timer);
+        for (const timer of timers) clearTimeout(timer);
         stopAsk = null;
         reject(new Error("cancelled"));
       };
     });
   },
   cancelAsk: async () => stopAsk?.(),
-  processingInfo: async () => {
-    const credentials = { api_key_stored: keyStored, api_key_source: keyStored ? "keychain" : "none" } satisfies Pick<Awaited<ReturnType<PreviewAPI["processingInfo"]>>, "api_key_stored" | "api_key_source">;
-    if (!settings.api_base_url) return { provider: "Local", ...credentials };
-    const host = new URL(settings.api_base_url).host;
-    if (host === "openrouter.ai") return { provider: "OpenRouter", ...credentials };
-    return { provider: "Self-hosted", host, ...credentials };
-  },
+  notesDestination: async () => "OpenAI",
+  processingInfo: async () => ({ provider: "OpenAI" }),
   listMeetings: async () => ({
     meetings: Array.from(meetings.values(), ({ meta }) => structuredClone(meta)),
     annotation_counts: Object.fromEntries(Array.from(meetings.values()).filter(({ annotations }) => hasAnnotations(annotations)).map(({ meta, annotations }) =>
@@ -808,6 +806,8 @@ export const demoApi: PreviewAPI = {
   transcribe: async (id, numSpeakers) => {
     const meeting = get(id);
     if (!meeting.meta.audio_file) throw new Error(S.noImportedAudio);
+    if (meeting.meta.audio_deleted_at !== null) throw new Error("The meeting audio was deleted.");
+    if (!meeting.meta.can_transcribe) throw new Error("This meeting cannot be transcribed right now.");
     return queueTranscription({ ...meeting, meta: { ...meeting.meta, num_speakers: numSpeakers } });
   },
   cancelJob: async (id) => {
@@ -836,8 +836,9 @@ export const demoApi: PreviewAPI = {
     segment.speaker = label ?? `SPEAKER_${count}`;
     if (!label) meeting.meta.speaker_names[segment.speaker] = `Speaker ${count + 1}`;
   }),
-  editSegmentText: async (id, index, text, restoreFailed = false) => updateTranscript(id, (segments) => {
+  editSegmentText: async (id, index, text, restoreFailed = false) => updateTranscript(id, (segments, meeting) => {
     segments[index] = { ...requiredSegment(segments, index), text: text.trim(), failed: restoreFailed };
+    if (meeting.notes) meeting.notes.outdated = true;
   }),
   splitSegment: async (id, index, splitAt) => updateTranscript(id, (segments, meeting) => {
     const segment = requiredSegment(segments, index);
@@ -898,28 +899,14 @@ export const demoApi: PreviewAPI = {
   getSettings: async () => structuredClone(settings),
   setRetention: async (retention) => { settings = { ...settings, retention }; return structuredClone(settings); },
   saveSettings: async (next) => {
-    const notes = cleanNotesPreferences(next);
-    settings = { ...structuredClone(next), ...notes, redaction_terms: cleanRedactionTerms(next.redaction_terms) };
+    settings = { ...structuredClone(next), redaction_terms: cleanRedactionTerms(next.redaction_terms) };
     try {
-      globalThis.sessionStorage?.setItem(NOTES_URL_KEY, notes.notes_api_base_url ?? "");
-      globalThis.sessionStorage?.setItem(NOTES_MODEL_KEY, notes.notes_model ?? "");
       globalThis.sessionStorage?.setItem(REDACT_PII_KEY, String(settings.redact_pii_for_cloud));
       globalThis.sessionStorage?.setItem(REDACTION_TERMS_KEY, settings.redaction_terms.join("\n"));
     } catch {
     }
     return structuredClone(settings);
   },
-  listNotesModels: async (baseUrl) => {
-    const url = new URL(baseUrl);
-    if (LOOPBACK_HOSTS.includes(url.hostname) && ["http:", "https:"].includes(url.protocol)) {
-      if (url.port === "11434") return ["deepseek-r1:14b", "gemma3:27b", "qwen2.5:14b"];
-      if (url.port === "1234") return ["google/gemma-3-12b", "qwen/qwen2.5-14b-instruct"];
-    }
-    if (url.origin === "https://openrouter.ai") return ["deepseek/deepseek-v3.2", "google/gemma-4-31b-it"];
-    throw new Error("Could not reach the notes server.");
-  },
-  setApiKey: async () => { keyStored = true; },
-  clearApiKey: async () => { keyStored = false; },
   listAudioDevices: async () => ({
     inputs: [{ name: "Built-in Microphone", is_default: true, supports_input: true }, { name: "USB Microphone", is_default: false, supports_input: true }],
     outputs: [{ name: "System audio", is_default: true, supports_input: false }, { name: "Headphones", is_default: false, supports_input: false }],
@@ -955,8 +942,11 @@ export const demoApi: PreviewAPI = {
     if (count === 0) throw new Error(S.noOpenActionsToExport);
     return count;
   },
-  generateNotes: (id, lang, template, focus) => {
+  generateNotes: (id, lang, template, focus, generation, consent) => {
     const meeting = get(id);
+    if (consent !== "OpenAI" || meeting.notes_busy || (generation !== "replace" && meeting.notes)) {
+      return Promise.reject(new Error("Cannot start notes generation."));
+    }
     const content = template === "general" ? sampleNotes : previewTemplates[template];
     const normalizedFocus = Array.from(focus?.split(/[\r\n]/).map((line) => line.trim()).filter(Boolean).join(" ") ?? "")
       .slice(0, 400).join("").trimEnd() || null;
@@ -998,13 +988,15 @@ export const demoApi: PreviewAPI = {
   openMicSettings: async () => {},
   openSystemAudioSettings: async () => {},
   openLogsFolder: async () => {},
+  pickOpenFile: (options) => openDemoAudioFile(options),
+  pickSaveFile: async (options) => options?.defaultPath ?? null,
 };
 
-export function openDemoAudioFile(options: OpenDialogOptions): Promise<string | null> {
+export function openDemoAudioFile(options?: OpenFileOptions): Promise<string | null> {
   return new Promise((resolve) => {
     const input = document.createElement("input");
     input.type = "file";
-    input.accept = options.filters?.flatMap(({ extensions }) => extensions.map((extension) => `.${extension}`)).join(",") ?? "audio/*";
+    input.accept = options?.filters?.flatMap(({ extensions }) => extensions.map((extension) => `.${extension}`)).join(",") ?? "audio/*";
     input.addEventListener("change", () => resolve(input.files?.item(0)?.name ?? null), { once: true });
     input.addEventListener("cancel", () => resolve(null), { once: true });
     input.click();

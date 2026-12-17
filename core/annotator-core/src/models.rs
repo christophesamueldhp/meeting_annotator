@@ -7,6 +7,7 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 
+use crate::http;
 use crate::pipeline::{CANCEL_POLL, CancelToken};
 use crate::{Error, Result};
 
@@ -68,13 +69,15 @@ pub type Progress<'a> = &'a dyn Fn(u64, Option<u64>);
 
 pub struct ModelStore {
     dir: PathBuf,
-    client: reqwest::blocking::Client,
+    client: reqwest::Client,
     attempts: u32,
     backoff: Duration,
+    max_download_bytes: u64,
 }
 
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(16);
+const MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 impl ModelStore {
     pub fn new(dir: impl Into<PathBuf>) -> Result<Self> {
@@ -82,18 +85,27 @@ impl ModelStore {
     }
 
     fn new_with_read_timeout(dir: impl Into<PathBuf>, read_timeout: Duration) -> Result<Self> {
-        let client = reqwest::blocking::Client::builder()
+        let builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
-            // Reqwest's blocking builder uses this timeout for headers and each body read.
-            .timeout(read_timeout)
+            .read_timeout(read_timeout);
+        #[cfg(not(test))]
+        let builder = builder.https_only(true);
+        let client = builder
             .build()
-            .map_err(|e| Error::Model(e.to_string()))?;
+            .map_err(|e| Error::Model(e.without_url().to_string()))?;
         Ok(Self {
             dir: dir.into(),
             client,
             attempts: 5,
             backoff: Duration::from_secs(1),
+            max_download_bytes: MAX_DOWNLOAD_BYTES,
         })
+    }
+
+    #[cfg(test)]
+    fn with_max_download_bytes(mut self, limit: u64) -> Self {
+        self.max_download_bytes = limit;
+        self
     }
 
     pub fn with_attempts(mut self, attempts: u32) -> Self {
@@ -108,15 +120,41 @@ impl ModelStore {
 
     /// `ANNOTATOR_MODELS_DIR`, else `<user data dir>/meeting-annotator/models`.
     pub fn default_dir() -> PathBuf {
-        std::env::var_os("ANNOTATOR_MODELS_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                dirs::data_dir()
-                    .unwrap_or_else(std::env::temp_dir)
-                    .join("meeting-annotator")
-                    .join("models")
-            })
+        Self::default_dir_from(
+            |name| std::env::var_os(name),
+            dirs::data_dir(),
+            dirs::home_dir(),
+        )
+    }
+
+    fn default_dir_from(
+        read_env: impl Fn(&str) -> Option<std::ffi::OsString>,
+        data_dir: Option<PathBuf>,
+        home_dir: Option<PathBuf>,
+    ) -> PathBuf {
+        if let Some(value) = read_env("ANNOTATOR_MODELS_DIR") {
+            match value.to_str() {
+                Some(s) => {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return PathBuf::from(trimmed);
+                    }
+                }
+                None if !value.is_empty() => return PathBuf::from(value),
+                None => {}
+            }
+        }
+        if let Some(dir) = data_dir {
+            return dir.join("meeting-annotator").join("models");
+        }
+        if let Some(home) = home_dir {
+            return home
+                .join(".local")
+                .join("share")
+                .join("meeting-annotator")
+                .join("models");
+        }
+        private_temp_models_dir()
     }
 
     pub fn find(key: &str) -> Result<&'static ModelFile> {
@@ -161,6 +199,11 @@ impl ModelStore {
         progress: Progress,
     ) -> Result<PathBuf> {
         static ENSURE_LOCK: Mutex<()> = Mutex::new(());
+        cancel.check()?;
+        let dest = self.dir.join(m.file);
+        if self.is_ready(m) {
+            return Ok(dest);
+        }
         let _guard = loop {
             cancel.check()?;
             match ENSURE_LOCK.try_lock() {
@@ -169,50 +212,55 @@ impl ModelStore {
                 Err(TryLockError::WouldBlock) => cancel.sleep(CANCEL_POLL)?,
             }
         };
-
-        let dest = self.dir.join(m.file);
         if self.is_ready(m) {
             return Ok(dest);
         }
         fs::create_dir_all(&self.dir)?;
-        if !dest.exists() {
+        if dest.exists() {
+            let digest = sha256_file_cancel(&dest, cancel)?;
+            if digest != m.sha256 {
+                fs::remove_file(&dest)?;
+                return Err(Error::Model(format!(
+                    "{}: sha256 {digest} does not match pinned {}",
+                    m.file, m.sha256
+                )));
+            }
+        } else {
+            let part = part_path(&dest);
             eprintln!("downloading {} ...", m.file);
-            self.download(m.url, &dest, cancel, progress)?;
+            self.download(m.url, &part, cancel, progress)?;
+            let digest = sha256_file_cancel(&part, cancel)?;
+            if digest != m.sha256 {
+                let _ = fs::remove_file(&part);
+                return Err(Error::Model(format!(
+                    "{}: sha256 {digest} does not match pinned {}",
+                    m.file, m.sha256
+                )));
+            }
+            fs::rename(&part, &dest)?;
         }
-        let digest = sha256_file_cancel(&dest, cancel)?;
-        if digest != m.sha256 {
-            fs::remove_file(&dest)?;
-            return Err(Error::Model(format!(
-                "{}: sha256 {digest} does not match pinned {}",
-                m.file, m.sha256
-            )));
-        }
-        fs::write(self.dir.join(format!("{}.verified", m.file)), m.sha256)?;
+        write_verified_atomic(&self.dir, m.file, m.sha256)?;
         Ok(dest)
     }
 
     fn download(
         &self,
         url: &str,
-        dest: &Path,
+        part: &Path,
         cancel: &CancelToken,
         progress: Progress,
     ) -> Result<()> {
-        let part = dest.with_file_name(format!(
-            "{}.part",
-            dest.file_name().and_then(|n| n.to_str()).unwrap_or("model")
-        ));
         let mut last = String::new();
         let mut backoff = self.backoff;
         for attempt in 1..=self.attempts {
             cancel.check()?;
-            let result = self.download_once(url, &part, cancel, progress);
+            let result = http::run(http::cancellable(
+                cancel,
+                self.download_once(url, part, cancel, progress),
+            ));
             cancel.check()?;
             match result {
-                Ok(()) => {
-                    fs::rename(&part, dest)?;
-                    return Ok(());
-                }
+                Ok(()) => return Ok(()),
                 Err(e) => {
                     last = e.to_string();
                     eprintln!(
@@ -227,55 +275,134 @@ impl ModelStore {
             }
         }
         Err(Error::Model(format!(
-            "download failed after {} attempts: {url}: {last}",
+            "download failed after {} attempts: {last}",
             self.attempts
         )))
     }
 
-    fn download_once(
+    async fn download_once(
         &self,
         url: &str,
         part: &Path,
         cancel: &CancelToken,
-        progress: Progress,
+        progress: Progress<'_>,
     ) -> Result<()> {
-        let have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
-        let mut request = self.client.get(url);
-        if have > 0 {
-            request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
+        let mut have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+        if have > self.max_download_bytes {
+            let _ = fs::remove_file(part);
+            have = 0;
         }
-        let mut response = request.send().map_err(|e| Error::Model(e.to_string()))?;
-        cancel.check()?;
+        let mut response = loop {
+            let mut request = self.client.get(url);
+            if have > 0 {
+                request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|e| Error::Model(e.without_url().to_string()))?;
+            cancel.check()?;
+            if response.status() != StatusCode::RANGE_NOT_SATISFIABLE || have == 0 {
+                break response;
+            }
+            let total = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("bytes */"))
+                .and_then(|value| value.parse::<u64>().ok());
+            if total == Some(have) {
+                return Ok(());
+            }
+            have = 0;
+            fs::remove_file(part)?;
+        };
         let status = response.status();
-        if status == StatusCode::RANGE_NOT_SATISFIABLE {
-            return Ok(());
-        }
         if !status.is_success() {
             return Err(Error::Model(format!("HTTP {status}")));
         }
-        let resumed = status == StatusCode::PARTIAL_CONTENT;
+        let resumed = if status == StatusCode::PARTIAL_CONTENT {
+            let expected_prefix = format!("bytes {have}-");
+            let valid_range = have > 0
+                && response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.starts_with(&expected_prefix));
+            if !valid_range {
+                if have > 0 {
+                    let _ = fs::remove_file(part);
+                }
+                return Err(Error::Model(format!(
+                    "unexpected 206 Partial Content response (expected Content-Range starting with '{expected_prefix}')"
+                )));
+            }
+            true
+        } else {
+            false
+        };
+        let mut done = if resumed { have } else { 0 };
+        let total = response.content_length().map(|n| n.saturating_add(done));
+        if total.is_some_and(|n| n > self.max_download_bytes) {
+            return Err(Error::Model("download exceeds maximum allowed size".into()));
+        }
         let mut file = if resumed {
             OpenOptions::new().append(true).open(part)?
         } else {
             File::create(part)?
         };
-        let mut done = if resumed { have } else { 0 };
-        let total = response.content_length().map(|n| n + done);
         progress(done, total);
-        let mut buf = vec![0u8; 1 << 16];
         loop {
             cancel.check()?;
-            let n = response.read(&mut buf)?;
-            if n == 0 {
+            let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| Error::Model(format!("download read failed: {}", e.without_url())))?
+            else {
                 break;
+            };
+            let next_done = done.saturating_add(chunk.len() as u64);
+            if next_done > self.max_download_bytes {
+                drop(file);
+                let _ = fs::remove_file(part);
+                return Err(Error::Model("download exceeds maximum allowed size".into()));
             }
-            file.write_all(&buf[..n])?;
-            done += n as u64;
+            file.write_all(&chunk)?;
+            done = next_done;
             progress(done, total);
         }
         file.flush()?;
         Ok(())
     }
+}
+
+fn part_path(dest: &Path) -> PathBuf {
+    dest.with_file_name(format!(
+        "{}.part",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("model")
+    ))
+}
+
+fn write_verified_atomic(dir: &Path, file: &str, sha256: &str) -> Result<()> {
+    let marker = dir.join(format!("{file}.verified"));
+    let tmp = dir.join(format!("{file}.verified.tmp"));
+    fs::write(&tmp, sha256)?;
+    fs::rename(&tmp, &marker)?;
+    Ok(())
+}
+
+fn private_temp_models_dir() -> PathBuf {
+    let root = std::env::temp_dir().join(format!("meeting-annotator-{}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = fs::DirBuilder::new().mode(0o700).create(&root);
+    }
+    root.join("models")
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
@@ -303,6 +430,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::http::tests::{accept_request, assert_disconnected};
     use httpmock::prelude::*;
 
     fn leak(s: String) -> &'static str {
@@ -339,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn checksum_mismatch_fails_and_removes_file() {
+    fn checksum_mismatch_fails_before_rename_and_cleans_partial() {
         let server = MockServer::start();
         server.mock(|when, then| {
             when.method(GET).path("/m.bin");
@@ -353,6 +481,8 @@ mod tests {
             "{err}"
         );
         assert!(!dir.path().join("m.bin").exists());
+        assert!(!dir.path().join("m.bin.part").exists());
+        assert!(!dir.path().join("m.bin.verified").exists());
     }
 
     #[test]
@@ -360,7 +490,9 @@ mod tests {
         let server = MockServer::start();
         let m = server.mock(|when, then| {
             when.method(GET).path("/m.bin").header("range", "bytes=3-");
-            then.status(206).body("lo world");
+            then.status(206)
+                .header("content-range", "bytes 3-10/11")
+                .body("lo world");
         });
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("m.bin.part"), b"hel").unwrap();
@@ -368,6 +500,26 @@ mod tests {
         let p = store.ensure(&file(&server, sha(b"hello world"))).unwrap();
         assert_eq!(std::fs::read(p).unwrap(), b"hello world");
         m.assert();
+    }
+
+    #[test]
+    fn a_rejected_range_restarts_from_zero_when_the_partial_length_is_wrong() {
+        let server = MockServer::start();
+        let rejected = server.mock(|when, then| {
+            when.method(GET).path("/m.bin").header("range", "bytes=8-");
+            then.status(416).header("content-range", "bytes */5");
+        });
+        let full = server.mock(|when, then| {
+            when.method(GET).path("/m.bin").header_missing("range");
+            then.status(200).body("model");
+        });
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("m.bin.part"), b"too long").unwrap();
+        let model = file(&server, sha(b"model"));
+        let store = ModelStore::new(dir.path()).unwrap().with_attempts(1);
+        assert_eq!(fs::read(store.ensure(&model).unwrap()).unwrap(), b"model");
+        rejected.assert_calls(1);
+        full.assert_calls(1);
     }
 
     #[test]
@@ -399,7 +551,9 @@ mod tests {
         let server = MockServer::start();
         server.mock(|when, then| {
             when.method(GET).path("/m.bin").header("range", "bytes=3-");
-            then.status(206).body("lo world");
+            then.status(206)
+                .header("content-range", "bytes 3-10/11")
+                .body("lo world");
         });
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("m.bin.part"), b"hel").unwrap();
@@ -427,13 +581,7 @@ mod tests {
             sha256: leak(sha(b"abcd")),
         };
         let server = std::thread::spawn(move || {
-            let (mut connection, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                connection.read_exact(&mut byte).unwrap();
-                request.push(byte[0]);
-            }
+            let mut connection = accept_request(listener);
             connection
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na")
                 .unwrap();
@@ -449,6 +597,45 @@ mod tests {
         let path = store.ensure(&model).unwrap();
         assert_eq!(fs::read(path).unwrap(), b"abcd");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_stalled_body_disconnects_on_cancel_and_keeps_received_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/m.bin", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path()).unwrap().with_attempts(1);
+        let cancel = CancelToken::default();
+        let dest = dir.path().join("m.bin");
+        let (received, written) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                let mut connection = accept_request(listener);
+                connection
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na")
+                    .unwrap();
+                assert_disconnected(connection);
+            });
+            let cancel_request = &cancel;
+            let canceller = scope.spawn(move || {
+                written.recv_timeout(Duration::from_secs(2)).unwrap();
+                let start = Instant::now();
+                cancel_request.cancel();
+                start
+            });
+            let part = part_path(&dest);
+            let result = store.download(&url, &part, &cancel, &|done, _| {
+                if done > 0 {
+                    received.send(()).unwrap();
+                }
+            });
+            let returned = Instant::now();
+            assert!(matches!(result, Err(Error::Cancelled)));
+            assert!(returned.duration_since(canceller.join().unwrap()) < Duration::from_secs(1));
+            server.join().unwrap();
+        });
+        assert!(!dest.exists());
+        assert_eq!(fs::read(dest.with_extension("bin.part")).unwrap(), b"a");
     }
 
     #[test]
@@ -520,5 +707,95 @@ mod tests {
             assert!(cancelled_at.elapsed() < Duration::from_secs(3));
         });
         request.assert_calls(1);
+    }
+
+    #[test]
+    fn rejects_invalid_or_unsolicited_206_content_range_and_restarts_cleanly() {
+        let server = MockServer::start();
+        let bad_206 = server.mock(|when, then| {
+            when.method(GET).path("/m.bin").header("range", "bytes=3-");
+            then.status(206)
+                .header("content-range", "bytes 0-10/11")
+                .body("hello world");
+        });
+        let full = server.mock(|when, then| {
+            when.method(GET).path("/m.bin").header_missing("range");
+            then.status(200).body("hello world");
+        });
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("m.bin.part"), b"hel").unwrap();
+        let store = ModelStore::new(dir.path())
+            .unwrap()
+            .with_attempts(2)
+            .with_backoff(Duration::ZERO);
+        let p = store.ensure(&file(&server, sha(b"hello world"))).unwrap();
+        assert_eq!(fs::read(p).unwrap(), b"hello world");
+        bad_206.assert_calls(1);
+        full.assert_calls(1);
+
+        let unsolicited_server = MockServer::start();
+        unsolicited_server.mock(|when, then| {
+            when.method(GET).path("/m.bin");
+            then.status(206)
+                .header("content-range", "bytes 0-4/5")
+                .body("hello");
+        });
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = ModelStore::new(dir2.path()).unwrap().with_attempts(1);
+        let err = store2
+            .ensure(&file(&unsolicited_server, sha(b"hello")))
+            .unwrap_err();
+        assert!(err.to_string().contains("206"), "{err}");
+    }
+
+    #[test]
+    fn download_size_limit_rejects_oversize_payloads() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/m.bin");
+            then.status(200).body("0123456789abcdef");
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path())
+            .unwrap()
+            .with_attempts(1)
+            .with_max_download_bytes(8);
+        let err = store
+            .ensure(&file(&server, sha(b"0123456789abcdef")))
+            .unwrap_err();
+        assert!(err.to_string().contains("maximum allowed size"), "{err}");
+        assert!(!dir.path().join("m.bin").exists());
+    }
+
+    #[test]
+    fn default_dir_trims_env_and_avoids_shared_tmp_fallback() {
+        let from_env = ModelStore::default_dir_from(
+            |_| Some("  /custom/models  ".into()),
+            Some(PathBuf::from("/data")),
+            Some(PathBuf::from("/home/u")),
+        );
+        assert_eq!(from_env, PathBuf::from("/custom/models"));
+
+        let blank_env = ModelStore::default_dir_from(
+            |_| Some("   ".into()),
+            Some(PathBuf::from("/data")),
+            Some(PathBuf::from("/home/u")),
+        );
+        assert_eq!(blank_env, PathBuf::from("/data/meeting-annotator/models"));
+
+        let home_fallback =
+            ModelStore::default_dir_from(|_| None, None, Some(PathBuf::from("/home/u")));
+        assert_eq!(
+            home_fallback,
+            PathBuf::from("/home/u/.local/share/meeting-annotator/models")
+        );
+
+        let temp_fallback = ModelStore::default_dir_from(|_| None, None, None);
+        assert_ne!(
+            temp_fallback,
+            std::env::temp_dir()
+                .join("meeting-annotator")
+                .join("models")
+        );
     }
 }

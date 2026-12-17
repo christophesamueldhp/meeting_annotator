@@ -1,4 +1,4 @@
-import { memo, useEffect, useEffectEvent, useRef, useState } from "react";
+import { memo, useEffect, useEffectEvent, useRef, useState, type RefObject } from "react";
 import { events, type AnnotationTag, type DraftLine, type MeetingAnnotations, type Meta, type Track } from "../api";
 import { formatClock, formatTimestamp } from "../format";
 import { activitySpans, addSample, litBars } from "../lib/activity";
@@ -10,7 +10,8 @@ import { speakerColor } from "../lib/timeline";
 import { S } from "../strings";
 import { useEvent } from "../useEvent";
 import { Icon } from "./Icon";
-import { MarkerList, TagPicker } from "./AnnotationControls";
+import { BrandMark } from "./BrandMark";
+import { parseRecordingCommand } from "../lib/recordingCommand";
 import { PaneHeader } from "./PaneHeader";
 import { Scratchpad } from "./Scratchpad";
 import { SpeakersSelect } from "./SpeakersSelect";
@@ -37,11 +38,14 @@ interface Props {
   onMiniHud: (enabled: boolean) => void;
   onStop: (numSpeakers: number | null) => void;
   stopping: boolean;
+  micSilent: boolean;
+  onOpenMicSettings: () => void;
   onOpenSystemSettings: () => void;
 }
 
 /** A silent system track can't be told apart from a denied one, so only hint after a while. */
 const NO_SYSTEM_AUDIO_HINT_S = 5;
+const MAX_DRAFT_LINES = 500;
 const BAR_HEIGHTS = [6, 9, 12, 15, 18];
 const TRACK_COLOR: Record<Track, number> = { mic: 0, system: 1 };
 
@@ -61,40 +65,147 @@ const ActivityLane = memo(function ActivityLane({
   color,
   buckets,
   elapsed,
-  lit,
+  track,
+  clock,
+  visible,
 }: {
   name: string;
   device: string;
   color: string;
   buckets: number[];
   elapsed: number;
-  lit: number;
+  track: Track;
+  clock: RecordingClock;
+  visible: boolean;
 }) {
   return (
     <div className="activity-lane">
       <span className="activity-label">
         <strong>{name}</strong>
-        <span>{device}</span>
+        <span title={device}>{device}</span>
       </span>
       <div className="activity-track" aria-hidden="true">
-        {activitySpans(buckets, elapsed).map((s, i) => (
-          <span key={i} style={{ left: `${s.left}%`, width: `${s.width}%`, background: color }} />
-        ))}
+        <ActivitySpans buckets={buckets} elapsed={elapsed} color={color} />
       </div>
-      <LevelBars color={color} lit={lit} />
+      <LiveMeter track={track} clock={clock} visible={visible} />
     </div>
   );
 });
 
-const DraftLines = memo(function DraftLines({ lines, online, visible }: { lines: DraftLine[]; online: boolean; visible: boolean }) {
+const ActivitySpans = memo(function ActivitySpans({ buckets, elapsed, color }: {
+  buckets: number[];
+  elapsed: number;
+  color: string;
+}) {
+  return activitySpans(buckets, elapsed).map((span, i) => (
+    <span key={i} style={{ left: `${span.left}%`, width: `${span.width}%`, background: color }} />
+  ));
+});
+
+function useElapsed(clock: RecordingClock, visible: boolean) {
+  const [elapsed, setElapsed] = useState(() => Math.floor(activeElapsed(clock)));
+  useEffect(() => {
+    if (!visible) return;
+    const sample = () => setElapsed(Math.floor(activeElapsed(clock)));
+    sample();
+    if (clock.kind === "running") {
+      const timer = setInterval(sample, 250);
+      return () => clearInterval(timer);
+    }
+  }, [clock, visible]);
+  return clock.kind === "paused" ? activeElapsed(clock) : elapsed;
+}
+
+function ElapsedClock({ clock, visible, hud }: { clock: RecordingClock; visible: boolean; hud?: boolean }) {
+  const elapsed = useElapsed(clock, visible);
+  return <p className={hud ? "hud-clock mono" : "timer mono"} aria-label={S.elapsedTime}>{formatClock(elapsed)}</p>;
+}
+
+const LiveMeter = memo(function LiveMeter({ track, clock, visible }: { track: Track; clock: RecordingClock; visible: boolean }) {
+  const latest = useRef<{ clock: RecordingClock; lit: number } | null>(null);
+  const [level, setLevel] = useState<typeof latest.current>(null);
+  useEvent(events.recordingLevel, (sample) => {
+    if (!visible || clock.kind === "paused" || sample.track !== track) return;
+    const lit = litBars(sample.rms);
+    if (latest.current?.clock === clock && latest.current.lit === lit) return;
+    latest.current = { clock, lit };
+    setLevel(latest.current);
+  });
+  return <LevelBars color={speakerColor(TRACK_COLOR[track])}
+    lit={clock.kind === "running" && level?.clock === clock ? level.lit : 0} />;
+});
+
+interface ActivitySamples {
+  buckets: Record<Track, number[]>;
+  micHeard: boolean;
+  systemHeard: boolean;
+}
+
+interface RecordingTrack {
+  track: Track;
+  name: string;
+  device: string;
+}
+
+function RecordingActivity({ samples, clock, visible, tracks, micSilent, onOpenMicSettings, onOpenSystemSettings }: {
+  samples: RefObject<ActivitySamples>;
+  clock: RecordingClock;
+  visible: boolean;
+  tracks: RecordingTrack[];
+  micSilent: boolean;
+  onOpenMicSettings: () => void;
+  onOpenSystemSettings: () => void;
+}) {
+  const [activity, setActivity] = useState(() => ({ ...samples.current, elapsed: activeElapsed(clock) }));
+  const elapsed = clock.kind === "paused" ? activeElapsed(clock) : activity.elapsed;
+  useEffect(() => {
+    if (!visible) return;
+    const sample = () => setActivity({ ...samples.current, elapsed: activeElapsed(clock) });
+    sample();
+    if (clock.kind === "running") {
+      const timer = setInterval(sample, 1000);
+      return () => clearInterval(timer);
+    }
+  }, [clock, samples, visible]);
+
+  return (
+    <>
+      <section className="activity" aria-label={S.whoIsTalking}>
+        {tracks.map(({ track, name, device }) => (
+          <ActivityLane key={track} track={track} name={name} device={device} color={speakerColor(TRACK_COLOR[track])}
+            buckets={activity.buckets[track]} elapsed={elapsed} clock={clock} visible={visible} />
+        ))}
+      </section>
+      {micSilent && !activity.micHeard && (
+        <p className="notice" role="status">
+          {S.noMicAudioYet}{" "}
+          <button className="link" onClick={onOpenMicSettings}>{S.openSettings}</button>
+        </p>
+      )}
+      {tracks.length > 1 && !activity.systemHeard && elapsed > NO_SYSTEM_AUDIO_HINT_S && (
+        <p className="notice">
+          {S.noSystemAudioYet}{" "}
+          <button className="link" onClick={onOpenSystemSettings}>{S.openSettings}</button>
+        </p>
+      )}
+    </>
+  );
+}
+
+interface NumberedDraftLine {
+  id: number;
+  line: DraftLine;
+}
+
+const DraftLines = memo(function DraftLines({ lines, online, visible }: { lines: NumberedDraftLine[]; online: boolean; visible: boolean }) {
   const list = useRef<HTMLUListElement>(null);
   useEffect(() => {
     if (list.current && visible) list.current.scrollTop = list.current.scrollHeight;
   }, [lines, visible]);
   return (
     <ul ref={list} className="draft-lines" aria-live="polite">
-      {lines.map((line, i) => (
-        <li key={i} className="draft-line">
+      {lines.map(({ id, line }) => (
+        <li key={id} className="draft-line">
           {online && (
             <span className="speaker-line">
               <span className="dot" style={{ background: speakerColor(TRACK_COLOR[line.track]) }} aria-hidden="true" />
@@ -130,17 +241,18 @@ export function RecordingPane({
   onMiniHud,
   onStop,
   stopping,
+  micSilent,
+  onOpenMicSettings,
   onOpenSystemSettings,
 }: Props) {
   const { id: meetingId, title } = meeting;
   const online = systemDevice !== null;
   const paused = clock.kind === "paused";
-  const [now, setNow] = useState(() => performance.now());
-  const [levels, setLevels] = useState<Partial<Record<Track, { clock: RecordingClock; rms: number }>>>({});
-  const [buckets, setBuckets] = useState<Record<Track, number[]>>({ mic: [], system: [] });
-  const [lines, setLines] = useState<DraftLine[]>([]);
-  const [draftFailing, setDraftFailing] = useState(false);
-  const [systemHeard, setSystemHeard] = useState(false);
+  const samples = useRef<ActivitySamples>({ buckets: { mic: [], system: [] }, micHeard: false, systemHeard: false });
+  const nextLineId = useRef(0);
+  const [lines, setLines] = useState<NumberedDraftLine[]>([]);
+  const [showDraft, setShowDraft] = useState(false);
+  const [draftError, setDraftError] = useState<string | null>(null);
   const [tag, setTag] = useState<AnnotationTag>("key");
   const [label, setLabel] = useState("");
   const scratchpadInput = useRef<HTMLTextAreaElement>(null);
@@ -149,11 +261,33 @@ export function RecordingPane({
   const canAnnotate = annotations !== undefined && !stopping;
   const canTimestamp = canAnnotate && !togglingPause;
 
-  function markMoment(markTag = tag) {
+  function markMoment(markTag = miniHud ? tag : "key", text = miniHud ? label : "") {
     if (!canTimestamp) return;
     const time = activeElapsed(clock);
-    onAnnotationsChange(meetingId, (data) => addLiveMarker(data, time, markTag, label));
-    setLabel("");
+    onAnnotationsChange(meetingId, (data) => addLiveMarker(data, time, markTag, text));
+    if (miniHud) setLabel("");
+  }
+
+  function commitCommand(input: HTMLTextAreaElement) {
+    if (!canTimestamp || input.selectionStart !== input.selectionEnd) return false;
+    const { value, selectionStart: end } = input;
+    if (end < value.length && value[end] !== "\n") return false;
+    const start = value.slice(0, end).lastIndexOf("\n") + 1;
+    const command = parseRecordingCommand(value.slice(start, end));
+    if (!command) return false;
+    const time = activeElapsed(clock);
+    const notes = value.slice(0, start) + value.slice(end);
+    onAnnotationsChange(meetingId, (data) =>
+      addLiveMarker(setScratchpad(data, notes), time, command.tag, command.label));
+    requestAnimationFrame(() => input.setSelectionRange(start, start));
+    return true;
+  }
+
+  function editMarker(id: string, change: { tag: AnnotationTag } | { label: string }) {
+    onAnnotationsChange(meetingId, (data) => ({
+      ...data,
+      liveMarkers: data.liveMarkers.map((marker) => marker.id === id ? { ...marker, ...change } : marker),
+    }));
   }
 
   function stampScratchpad() {
@@ -172,7 +306,7 @@ export function RecordingPane({
   const handleRecordingKey = useEffectEvent((event: KeyboardEvent) => {
     if (!visible || event.repeat || event.defaultPrevented || event.isComposing ||
       event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || isEditingTarget(event.target) ||
-      document.querySelector("dialog[open]")) return;
+      document.querySelector("dialog[open], .app[inert]")) return;
     if (event.key === "Escape" && miniHud) {
       event.preventDefault();
       onMiniHud(false);
@@ -191,51 +325,57 @@ export function RecordingPane({
     if (miniHud || usedHud.current) hudToggle.current?.focus();
     usedHud.current = miniHud;
   }, [miniHud]);
-  useEffect(() => {
-    if (paused) return;
-    const timer = setInterval(() => setNow(performance.now()), 250);
-    return () => clearInterval(timer);
-  }, [paused]);
   useEvent(events.recordingLevel, ({ track, rms }) => {
     if (paused) return;
-    if (track === "system" && rms > 0) setSystemHeard(true);
-    setLevels((l) => ({ ...l, [track]: { clock, rms } }));
-    const elapsed = activeElapsed(clock);
-    setBuckets((b) => ({ ...b, [track]: addSample(b[track], elapsed, rms) }));
+    const previous = samples.current;
+    const buckets = addSample(previous.buckets[track], activeElapsed(clock), rms);
+    const micHeard = previous.micHeard || (track === "mic" && rms > 0);
+    const systemHeard = previous.systemHeard || (track === "system" && rms > 0);
+    if (buckets !== previous.buckets[track] || micHeard !== previous.micHeard || systemHeard !== previous.systemHeard) {
+      samples.current = {
+        buckets: buckets === previous.buckets[track] ? previous.buckets : { ...previous.buckets, [track]: buckets },
+        micHeard,
+        systemHeard,
+      };
+    }
   });
   useEvent(events.liveDraft, (line) => {
-    setDraftFailing(false);
-    setLines((all) => [...all, line]);
+    setDraftError(null);
+    const entry = { id: nextLineId.current++, line };
+    setLines((all) => all.length >= MAX_DRAFT_LINES ? [...all.slice(all.length - MAX_DRAFT_LINES + 1), entry] : [...all, entry]);
   });
-  useEvent(events.liveDraftError, () => setDraftFailing(true));
+  useEvent(events.liveDraftError, (error) => {
+    const reason = error.trim().replace(/\s+/g, " ");
+    setDraftError(reason.length > 160 ? reason.slice(0, 159) + "…" : reason);
+  });
 
-  const elapsed = activeElapsed(clock, now);
   const pauseLabel = paused ? S.resume : S.pause;
-  const tracks: { track: Track; name: string; device: string }[] = online
+  const tracks: RecordingTrack[] = online
     ? [
         { track: "mic", name: S.owner, device },
         { track: "system", name: S.others, device: systemDevice },
       ]
     : [{ track: "mic", name: S.mic, device }];
 
-  const status = paused ? S.paused : S.pills.recording;
+  const status = stopping ? S.stopping : paused ? S.paused : S.recording;
+  const draftAlert = draftError !== null && (
+    <p role="alert" className="draft-caption error-text">
+      {S.draftUnavailable}{draftError && ` ${draftError}`}
+    </p>
+  );
   const markCount = S.markCount(annotations?.liveMarkers.length ?? 0);
-  function trackBars(track: Track) {
-    const level = levels[track];
-    return litBars(!paused && level?.clock === clock ? level.rms : 0);
-  }
 
   const pauseButton = (
-    <button type="button" className={miniHud ? "btn btn-secondary compact" : "btn btn-secondary btn-large"}
+    <button type="button" className="btn btn-secondary compact"
       disabled={stopping || togglingPause} aria-label={paused ? S.resumeRecording : S.pauseRecording}
-      onClick={onTogglePause}>
+      aria-busy={togglingPause} onClick={onTogglePause}>
       <Icon name={paused ? "play" : "pause"} size={14} />{pauseLabel}
     </button>
   );
   const stopButton = (
-    <button type="button" className={miniHud ? "btn btn-danger compact" : "btn btn-danger btn-large"}
+    <button type="button" className="btn btn-danger compact"
       disabled={stopping} onClick={() => onStop(speakers)}>
-      <span className="stop-mark"><Icon name="stop" size={14} /></span>
+      <span className="stop-mark" data-stopping={stopping || undefined}><Icon name="stop" size={14} /></span>
       {stopping ? S.stopping : S.stop}
     </button>
   );
@@ -247,14 +387,14 @@ export function RecordingPane({
           <span className="hud-status live-pill" data-paused={paused || undefined} role="status" aria-label={status} title={status}>
             <span className="rec-dot" aria-hidden="true" />
           </span>
-          <p className="hud-clock mono" aria-label={S.elapsedTime}>{formatClock(elapsed)}</p>
+          <ElapsedClock clock={clock} visible={visible} hud />
           <div className="hud-meters">
             {tracks.map(({ track }) => {
               const name = track === "mic" ? S.microphoneLevel : S.systemAudioLevel;
               return (
                 <span key={track} className="hud-meter" role="img" aria-label={name} title={name}>
                   <Icon name={track === "mic" ? "mic" : "audio"} size={12} />
-                  <LevelBars color={speakerColor(TRACK_COLOR[track])} lit={trackBars(track)} />
+                  <LiveMeter track={track} clock={clock} visible={visible} />
                 </span>
               );
             })}
@@ -277,7 +417,7 @@ export function RecordingPane({
                 </button>
               ))}
             </div>
-            <span className="mark-total mono" role="status">{markCount}</span>
+            <span key={markCount} className="mark-total mono" role="status">{markCount}</span>
           </div>
           <div className="hud-marker-entry">
             <input aria-label={S.markerLabel} placeholder={S.markerLabel} value={label}
@@ -297,94 +437,92 @@ export function RecordingPane({
       <div className="recording-inner">
         <header className="pane-header recording-header">
           <h1>{title}</h1>
-          <span className="live-pill" data-paused={paused || undefined} role="status">
-            <span className="rec-dot" aria-hidden="true" />{status}
-          </span>
+          {live && <button className="btn btn-secondary compact" aria-expanded={showDraft} onClick={() => setShowDraft(!showDraft)}>
+            {showDraft ? S.hideLiveTranscript : S.liveTranscript}
+            {!showDraft && lines.length > 0 && <span className="draft-count">{lines.length}</span>}
+          </button>}
         </header>
         <TagEditor tags={meeting.tags} suggestions={tagSuggestions} onSave={onTagsChange} />
         <div className="recording-console">
           <div className="recording-head">
-            <div>
-              <span className="muted">{S.elapsedTime}</span>
-              <p className="timer mono" aria-label={S.elapsedTime}>{formatClock(elapsed)}</p>
+            <div className="recording-state">
+              <BrandMark size={26} recording={!visible || paused || stopping ? "idle" : "listening"} />
+              <span className="live-pill" data-paused={paused || stopping || undefined} role="status">{status}</span>
+              <ElapsedClock clock={clock} visible={visible} />
             </div>
-            <div className="recording-controls">
-              <SpeakersSelect value={speakers} onChange={onSpeakersChange} online={online} stacked />
-              <div className="recording-actions">
-                <button ref={hudToggle} type="button" className="btn btn-secondary btn-large" disabled={stopping || changingHud}
-                  onClick={() => onMiniHud(true)}>
-                  <Icon name="miniHud" size={15} />{S.miniHud}
-                </button>
-                {pauseButton}
-                {stopButton}
-              </div>
-            </div>
-          </div>
-
-          <section className="activity" aria-label={S.whoIsTalking}>
-            {tracks.map((t) => {
-              return <ActivityLane
-                key={t.track}
-                name={t.name}
-                device={t.device}
-                color={speakerColor(TRACK_COLOR[t.track])}
-                buckets={buckets[t.track]}
-                elapsed={elapsed}
-                lit={trackBars(t.track)}
-              />;
-            })}
-          </section>
-
-          {online && !systemHeard && elapsed > NO_SYSTEM_AUDIO_HINT_S && (
-            <p className="notice">
-              {S.noSystemAudioYet}{" "}
-              <button className="link" onClick={onOpenSystemSettings}>
-                {S.openSettings}
+            <div className="recording-actions">
+              <button ref={hudToggle} type="button" className="btn btn-secondary compact" disabled={stopping || changingHud}
+                onClick={() => onMiniHud(true)}>
+                <Icon name="miniHud" size={15} />{S.miniHud}
               </button>
-            </p>
-          )}
-          <p className="notice">{S.notice}</p>
-        </div>
-
-        <div className="recording-workbench" data-live={live || undefined}>
-          <div className="capture-notes">
-            <section className="moment-studio" aria-label={S.liveMarkers}>
-              <div className="section-head">
-                <h2 className="section-title"><Icon name="flag" size={17} />{S.liveMarkers}</h2>
-                <span className="mark-total mono" role="status">{markCount}</span>
-              </div>
-              <form className="moment-form" onSubmit={(event) => { event.preventDefault(); markMoment(); }}>
-                <TagPicker selected={tag} onSelect={setTag} />
-                <div className="moment-entry">
-                  <input aria-label={S.markerLabel} placeholder={S.markerLabel} value={label}
-                    onChange={(event) => setLabel(event.currentTarget.value)} />
-                  <button className="btn btn-mark" disabled={!canTimestamp} aria-keyshortcuts="M">
-                    <Icon name="flag" size={15} />{S.addMark}<kbd aria-hidden="true">M</kbd>
-                  </button>
-                </div>
-              </form>
-              {annotations && annotations.liveMarkers.length > 0 && (
-                <MarkerList markers={annotations.liveMarkers} onRemove={canAnnotate ? (id) => {
-                  onAnnotationsChange(meetingId, (data) => removeLiveMarker(data, id));
-                } : undefined} />
-              )}
-            </section>
-            <Scratchpad meeting={meeting} carryOver={carryOver} value={annotations?.scratchpad ?? ""} disabled={!canAnnotate}
-              live={{ inputRef: scratchpadInput, timestampButton: (
-                <button type="button" className="btn btn-mark compact mono" onClick={stampScratchpad}
-                  disabled={!canTimestamp} aria-label={S.addTimestamp} title={S.addTimestamp}>
-                  + [{formatTimestamp(elapsed)}]
-                </button>
-              ) }}
-              onUpdate={(update) => onAnnotationsChange(meetingId, (data) => setScratchpad(data, update(data.scratchpad)))} />
+              {pauseButton}
+              {stopButton}
+            </div>
           </div>
-          {live && (
-            <section className="draft">
-              <h2 className="section-title">Live draft</h2>
-              <p className={draftFailing ? "draft-caption error-text" : "draft-caption"}>
-                {draftFailing ? S.draftUnavailable : S.draftCaption}
-              </p>
-              <DraftLines lines={lines} online={online} visible={visible} />
+          <RecordingActivity samples={samples} clock={clock} visible={visible} tracks={tracks}
+            micSilent={micSilent} onOpenMicSettings={onOpenMicSettings} onOpenSystemSettings={onOpenSystemSettings} />
+          <p className="notice">{S.notice}</p>
+          <details className="capture-details">
+            <summary>Audio devices &amp; speakers</summary>
+            {tracks.map(({ track, name, device }) => <p key={track}>{name} · {device}</p>)}
+            <SpeakersSelect value={speakers} onChange={onSpeakersChange} online={online} />
+          </details>
+        </div>
+        {live && !showDraft && draftAlert}
+        <div className="recording-workbench" data-live={live && showDraft || undefined}>
+          <Scratchpad meeting={meeting} carryOver={carryOver} value={annotations?.scratchpad ?? ""} disabled={!canAnnotate}
+            live={{ inputRef: scratchpadInput, commitCommand, tools: (
+              <>
+                <span key={markCount} className="mark-total mono" role="status">{markCount}</span>
+                <button className="btn btn-secondary compact" disabled={!canTimestamp} onClick={stampScratchpad}
+                  title={S.addTimestamp}>+ Timestamp</button>
+                <button className="btn btn-mark compact" disabled={!canTimestamp} onClick={() => markMoment()} aria-keyshortcuts="M">
+                  <Icon name="flag" size={15} />Mark moment<kbd aria-hidden="true">M</kbd>
+                </button>
+              </>
+            ), markers: (
+              <div className="capture-marks">
+                <div className="capture-options" role="group" aria-label={S.liveMarkers}>
+                  {ANNOTATION_TAGS.filter((option) => option !== "key").map((option) => (
+                    <button key={option} className="tag-option" disabled={!canTimestamp} onClick={() => markMoment(option)}>
+                      + {S.annotationTags[option]}
+                    </button>
+                  ))}
+                </div>
+                <ul className="capture-list">
+                  {annotations?.liveMarkers.slice().reverse().map((marker) => (
+                    <li key={marker.id}>
+                      <span className="mono">{formatTimestamp(marker.time)}</span>
+                      <select aria-label="Marker category" value={marker.tag} disabled={!canAnnotate}
+                        onChange={(event) => {
+                          const next = ANNOTATION_TAGS.find((option) => option === event.currentTarget.value);
+                          if (next) editMarker(marker.id, { tag: next });
+                        }}>
+                        {ANNOTATION_TAGS.map((option) => <option key={option} value={option}>{S.annotationTags[option]}</option>)}
+                      </select>
+                      <input aria-label={S.markerLabel} placeholder={S.markerLabel} value={marker.label} disabled={!canAnnotate}
+                        onChange={(event) => editMarker(marker.id, { label: event.currentTarget.value })} />
+                      <button className="icon-btn small" aria-label={S.removeMark} title={S.removeMark} disabled={!canAnnotate}
+                        onClick={() => onAnnotationsChange(meetingId, (data) => removeLiveMarker(data, marker.id))}>
+                        <Icon name="close" size={14} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) }}
+            onUpdate={(update) => onAnnotationsChange(meetingId, (data) => setScratchpad(data, update(data.scratchpad)))} />
+          {live && showDraft && (
+            <section className="draft" aria-label={S.liveDraft}>
+              <h2 className="section-title">{S.liveDraft}</h2>
+              {draftAlert || <p className="draft-caption">{S.draftCaption}</p>}
+              {lines.length > 0 ? (
+                <DraftLines lines={lines} online={online} visible={visible} />
+              ) : draftError === null && (
+                <p role="status" className="draft-caption">
+                  {stopping ? S.stopping : paused ? S.recordingPaused : S.listeningForSpeech}
+                </p>
+              )}
             </section>
           )}
         </div>

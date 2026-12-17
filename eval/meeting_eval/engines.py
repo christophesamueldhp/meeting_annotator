@@ -276,16 +276,68 @@ def _wav_bytes(samples: np.ndarray) -> bytes:
     return buf.getvalue()
 
 
+def _extract_openrouter_content(data: object) -> str:
+    if not isinstance(data, dict):
+        raise RuntimeError("malformed OpenRouter response: expected JSON object")
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise RuntimeError("malformed OpenRouter response: missing choices[0]")
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        raise RuntimeError("malformed OpenRouter response: missing message object")
+    content = message.get("content")
+    if not isinstance(content, str):
+        raise RuntimeError("malformed OpenRouter response: missing text content")
+    return content
+
+
+def _http_error_summary(response: httpx.Response, api_key: str) -> str:
+    summary = response.reason_phrase or "request failed"
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            err_type = err.get("type")
+            code = err.get("code")
+            if isinstance(err_type, str) and err_type.strip():
+                summary = err_type.strip()
+            elif code is not None:
+                summary = f"error code {code}"
+    if api_key and api_key in summary:
+        summary = response.reason_phrase or "request failed"
+    return f"HTTP {response.status_code}: {summary}"
+
+
 class OpenRouterEngine:
     def __init__(self, model: str, vad_model: Path, api_key: str, client: httpx.Client | None = None,
                  backoff: float = 2.0):
         if model not in OPENROUTER_MODELS:
             raise ValueError(f"model '{model}' is not on the open-weight allowlist: {OPENROUTER_MODELS}")
         self.model, self.vad_model, self.api_key = model, vad_model, api_key
+        self._owns_client = client is None
         self.client = client or httpx.Client(timeout=60.0)
         self.backoff = backoff
         self.glossary: list[str] = []
         self.load_seconds = 0.0
+
+    def close(self) -> None:
+        if self._owns_client and not self.client.is_closed:
+            self.client.close()
+
+    def __enter__(self) -> "OpenRouterEngine":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def load(self, glossary: list[str]) -> None:
         self.glossary = glossary
@@ -314,13 +366,12 @@ class OpenRouterEngine:
                 if isinstance(data, dict) and data.get("error") is not None:
                     err = data["error"]
                     message = err.get("message", "unknown error") if isinstance(err, dict) else str(err)
+                    if self.api_key:
+                        message = message.replace(self.api_key, "[REDACTED]")
                     last = f"200 with error body: {message}"
                     continue
-                content = data["choices"][0]["message"]["content"]
-                if not isinstance(content, str):
-                    raise RuntimeError(f"response without text: {data}")
-                return clean_openrouter_text(content)
-            last = f"HTTP {r.status_code}: {r.text[:300]}"
+                return clean_openrouter_text(_extract_openrouter_content(data))
+            last = _http_error_summary(r, self.api_key)
             if r.status_code == 429 or r.status_code == 408 or r.status_code >= 500:
                 continue
             raise RuntimeError(last)

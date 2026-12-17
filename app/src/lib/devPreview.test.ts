@@ -3,7 +3,6 @@ import test from "node:test";
 import type { NoteTemplate } from "../api.ts";
 import { isNoteTemplate, S } from "../strings.ts";
 import { demoApi, demoEvents } from "./devPreview.ts";
-import { NOTES_SERVERS } from "./settings.ts";
 import { FAILED_CLIP_TEXT } from "./transcriptEdits.ts";
 
 test("preview subtitle import stays transcript-only after speaker and text edits", async () => {
@@ -21,6 +20,7 @@ test("preview subtitle import stays transcript-only after speaker and text edits
     const edited = await demoApi.editSegmentText(meta.id, 0, "New pilot discussion");
     assert.equal(edited.audio_path, "");
     assert.equal(edited.transcript?.segments[0].text, "New pilot discussion");
+    assert.equal(edited.notes?.outdated, true);
     await demoApi.exportMeeting(meta.id, "html", "Captions.html");
     await assert.rejects(demoApi.transcribe(meta.id, null), /imported without audio/);
     await assert.rejects(demoApi.retrySegment(meta.id, 0, null), /imported without audio/);
@@ -54,16 +54,22 @@ test("preview answers from the requested meetings and can cancel a pending quest
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const original = await demoApi.getSettings();
   t.after(() => demoApi.saveSettings(original));
-  await demoApi.saveSettings({ ...original, notes_api_base_url: "https://notes.preview.test/v1", redact_pii_for_cloud: true });
-  const scopedRequest = demoApi.askMeetings(S.askStarters[0], "preview-product-sync");
+  await demoApi.saveSettings({ ...original, redact_pii_for_cloud: true });
+  const previewDrafts: string[] = [];
+  const scopedRequest = demoApi.askMeetings(S.askStarters[0], "preview-product-sync", (draft) => {
+    previewDrafts.push(draft);
+  });
   t.mock.timers.tick(350);
   const scoped = await scopedRequest;
+  assert.ok(previewDrafts.length > 0);
+  assert.ok(previewDrafts.every((draft, i) => draft.length > 0 && scoped.answer.startsWith(draft) && (i === 0 || draft.length > previewDrafts[i - 1].length)));
+  assert.equal(scoped.model, "Preview");
   assert.match(scoped.answer, /Limit the first pilot/);
   assert.ok(scoped.citations.every(({ meeting_id }) => meeting_id === "preview-product-sync"));
   assert.equal(scoped.searched_meetings, 1);
   assert.equal(scoped.redacted_items, 3);
 
-  await demoApi.saveSettings({ ...original, notes_api_base_url: NOTES_SERVERS.ollama, notes_model: "local", redact_pii_for_cloud: true });
+  await demoApi.saveSettings({ ...original, redact_pii_for_cloud: false });
   const crossing = demoApi.askMeetings("How should we route billing escalations?", null);
   t.mock.timers.tick(350);
   const answer = await crossing;
@@ -120,20 +126,14 @@ test("preview pauses both tracks and stops at the active duration", async (t) =>
   assert.equal(await demoApi.setMiniHud(false), false);
 });
 
-test("preview discovers models and saves an independent notes endpoint", async () => {
+test("preview reports OpenAI as default developer provider and saves privacy settings", async () => {
   const before = await demoApi.getSettings();
   try {
-    assert.deepEqual(await demoApi.listNotesModels(NOTES_SERVERS.ollama), ["deepseek-r1:14b", "gemma3:27b", "qwen2.5:14b"]);
-    assert.deepEqual(await demoApi.listNotesModels(NOTES_SERVERS.lmStudio), ["google/gemma-3-12b", "qwen/qwen2.5-14b-instruct"]);
-    await assert.rejects(demoApi.listNotesModels("http://localhost:1/v1"), /Could not reach/);
-    await demoApi.saveSettings({ ...before, notes_api_base_url: ` ${NOTES_SERVERS.ollama} `, notes_model: " gemma3:27b " });
+    assert.equal((await demoApi.processingInfo()).provider, "OpenAI");
+    await demoApi.saveSettings({ ...before, redact_pii_for_cloud: true, redaction_terms: [" Pilot A ", "pilot a"] });
     assert.deepEqual(await demoApi.getSettings(), {
-      ...before, notes_api_base_url: NOTES_SERVERS.ollama, notes_model: "gemma3:27b",
+      ...before, redact_pii_for_cloud: true, redaction_terms: ["Pilot A"],
     });
-    assert.equal((await demoApi.processingInfo()).provider, "Local");
-    const cleared = await demoApi.saveSettings({ ...before, notes_api_base_url: "  ", notes_model: "  " });
-    assert.equal(cleared.notes_api_base_url, null);
-    assert.equal(cleared.notes_model, null);
   } finally {
     await demoApi.saveSettings(before);
   }
@@ -147,7 +147,7 @@ test("preview inbox lists cited open and completed actions and shares the meetin
   assert.ok(new Set(items.filter(({ completed }) => completed).map(({ meeting_id }) => meeting_id)).size > 1);
   assert.equal(first.action_key, JSON.stringify([first.task, 0]));
   const before = await demoApi.getMeeting(first.meeting_id);
-  assert.notEqual(first.segment_index, null);
+  assert.ok(first.segment_index !== null);
   assert.equal(first.timestamp_s, before.transcript?.segments[first.segment_index]?.start);
   try {
     const saved = await demoApi.toggleMeetingAction(first.meeting_id, first.action_key);
@@ -216,6 +216,7 @@ test("preview retries a failed clip with optional hint terms and requires audio"
   assert.equal((await demoApi.retrySegment(id, 0, null)).transcript?.segments[0].text, "The team continued the discussion.");
   await demoApi.deleteAudio(id);
   await assert.rejects(demoApi.retrySegment(id, 0, null), /audio was deleted/);
+  await assert.rejects(demoApi.transcribe(id, null), /audio was deleted/);
 });
 
 test("every selectable note template generates and saves distinct notes in preview", async (t) => {
@@ -236,7 +237,7 @@ test("every selectable note template generates and saves distinct notes in previ
     assert.ok(isNoteTemplate(value));
     const [expectedLabel, firstTopic] = expected[value];
     assert.equal(label, expectedLabel);
-    const pending = demoApi.generateNotes(id, "en", value);
+    const pending = demoApi.generateNotes(id, "en", value, null, "replace", "OpenAI");
     assert.equal((await demoApi.getMeeting(id)).notes_busy, true);
     t.mock.timers.tick(1300);
     const stored = await pending;
@@ -254,12 +255,12 @@ test("preview notes save per-meeting focus, simulate shielding, and clear on reg
   const original = await demoApi.getSettings();
   t.after(() => demoApi.saveSettings(original));
   await demoApi.saveSettings({
-    ...original, notes_api_base_url: "https://notes.preview.test/v1",
+    ...original,
     redact_pii_for_cloud: true, redaction_terms: ["Project Layar"],
   });
   const id = "preview-product-sync";
   const originalOther = (await demoApi.getMeeting("preview-support")).notes;
-  const pending = demoApi.generateNotes(id, "en", "standup", "  Project Layar\n reviewer@example.net  ");
+  const pending = demoApi.generateNotes(id, "en", "standup", "  Project Layar\n reviewer@example.net  ", "replace", "OpenAI");
   t.mock.timers.tick(1300);
   const stored = await pending;
   assert.equal(stored.focus, "Project Layar reviewer@example.net");
@@ -269,7 +270,7 @@ test("preview notes save per-meeting focus, simulate shielding, and clear on reg
   assert.deepEqual((await demoApi.getMeeting(id)).notes, stored);
   assert.equal((await demoApi.saveNotes(id, stored.notes)).focus, stored.focus);
 
-  const clearing = demoApi.generateNotes(id, "en", "standup", "  ");
+  const clearing = demoApi.generateNotes(id, "en", "standup", "  ", "replace", "OpenAI");
   t.mock.timers.tick(1300);
   const cleared = await clearing;
   assert.equal(cleared.focus, null);

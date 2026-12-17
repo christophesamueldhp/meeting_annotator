@@ -28,9 +28,8 @@ def cpu_name() -> str:
 
 
 def machine_id() -> str:
-    if os.environ.get("EVAL_MACHINE_ID"):
-        return os.environ["EVAL_MACHINE_ID"]
-    return re.sub(r"[^A-Za-z0-9_-]+", "-", platform.node()).strip("-").lower() or "machine"
+    raw = os.environ.get("EVAL_MACHINE_ID") or platform.node()
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", raw).strip("-").lower() or "machine"
 
 
 def default_threads() -> int:

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Notes } from "../api.ts";
-import { addNoteItem, blankNotes, editDecision } from "./noteItems.ts";
+import { addNoteItem, blankNotes, editDecision, remapCollapsedTopics, remapCompletedActions } from "./noteItems.ts";
 
 const empty = blankNotes("en");
 
@@ -44,4 +44,51 @@ test("adding a point keeps a topic's existing sources", () => {
 test("skips empty additions and a point whose topic is gone", () => {
   assert.equal(addNoteItem(empty, { kind: "topic", text: " \n " }), empty);
   assert.equal(addNoteItem(empty, { kind: "point", topicIndex: 0, text: "missing topic" }), empty);
+});
+
+function withActions(...tasks: string[]): Notes {
+  return tasks.reduce((notes, text) => addNoteItem(notes, { kind: "action", text }), empty);
+}
+
+test("renaming a completed action keeps it checked and drops stale keys", () => {
+  assert.deepEqual(remapCompletedActions({
+    previousActions: withActions("Invite team", "Call support").action_items,
+    nextActions: withActions("Email team", "Call support").action_items,
+    completedActions: ['["Invite team",0]', '["Call support",0]', '["Removed task",0]'],
+    change: { kind: "edit" },
+  }), ['["Email team",0]', '["Call support",0]']);
+});
+
+test("clearing a completed action removes its key", () => {
+  assert.deepEqual(remapCompletedActions({
+    previousActions: withActions("Invite team", "Call support").action_items,
+    nextActions: withActions("Call support").action_items,
+    completedActions: ['["Invite team",0]'],
+    change: { kind: "remove", index: 0 },
+  }), []);
+});
+
+test("deleting the first duplicate shifts the second duplicate's completed key", () => {
+  assert.deepEqual(remapCompletedActions({
+    previousActions: withActions("Invite team", "Call support", "Invite team").action_items,
+    nextActions: withActions("Call support", "Invite team").action_items,
+    completedActions: ['["Invite team",1]'],
+    change: { kind: "remove", index: 0 },
+  }), ['["Invite team",0]']);
+});
+
+test("renaming a duplicate preserves completion across both affected sets of occurrences", () => {
+  assert.deepEqual(remapCompletedActions({
+    previousActions: withActions("Invite team", "Invite team", "Call support", "Invite team").action_items,
+    nextActions: withActions("Invite team", "Call support", "Call support", "Invite team").action_items,
+    completedActions: ['["Invite team",1]', '["Invite team",2]'],
+    change: { kind: "edit" },
+  }), ['["Call support",0]', '["Invite team",1]']);
+});
+
+test("removing a topic drops its collapse state and shifts subsequent indices", () => {
+  const collapsed = new Set([0, 2, 3, 5]);
+  assert.deepEqual(remapCollapsedTopics(collapsed, 2), new Set([0, 2, 4]));
+  assert.deepEqual(remapCollapsedTopics(collapsed, 1), new Set([0, 1, 2, 4]));
+  assert.deepEqual(collapsed, new Set([0, 2, 3, 5]));
 });

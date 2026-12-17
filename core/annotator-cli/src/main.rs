@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
 use annotator_core::aec::EchoCancel;
-use annotator_core::asr::openrouter::{FINAL_MODEL, OpenRouterEngine};
+use annotator_core::asr::openrouter::{OpenRouterEngine, default_final_model, default_live_model};
 use annotator_core::asr::whisper::{WhisperEngine, silence_native_logs};
 use annotator_core::asr::{AsrEngine, AsrOptions, Lang};
 use annotator_core::audio;
@@ -14,9 +14,12 @@ use annotator_core::config;
 use annotator_core::diarize::SherpaDiarizer;
 use annotator_core::live::{LiveEvent, LiveSession};
 use annotator_core::models::{MODELS, ModelStore};
-use annotator_core::notes::openrouter::{NOTES_MODEL, NOTES_REASONING, OpenRouterLlm};
+use annotator_core::notes::openrouter::{NOTES_REASONING, OpenRouterLlm, default_notes_model};
 use annotator_core::notes::{self, LlmEngine, NoteTemplate, NotesLang, NotesOptions};
-use annotator_core::openrouter::{API_BASE_URL_ENV, ApiBaseUrl};
+use annotator_core::openrouter::{
+    API_BASE_URL_ENV, ASR_MODEL_ENV, ApiBaseUrl, NOTES_MODEL_ENV, OPENAI_API_KEY_ENV,
+    OPENROUTER_API_KEY_ENV, PROVIDER_ENV,
+};
 use annotator_core::pipeline::{self, CancelToken, Engines, Event, Inputs, Options};
 use annotator_core::transcript::{Transcript, format_timestamp};
 use annotator_core::turns::ClipConfig;
@@ -36,6 +39,7 @@ struct Cli {
 #[derive(Clone, Copy, ValueEnum)]
 enum EngineKind {
     Local,
+    Openai,
     Openrouter,
 }
 
@@ -48,7 +52,7 @@ enum EchoArg {
 
 #[derive(Args)]
 struct AsrArgs {
-    /// Speech-recognition engine (defaults to local unless a base URL is configured)
+    /// Speech-recognition engine (defaults to local unless a provider/base URL is configured)
     #[arg(long, value_enum)]
     engine: Option<EngineKind>,
     /// Local model key (see `annotator models list`) or allowlisted API model ID
@@ -57,14 +61,11 @@ struct AsrArgs {
     /// Spoken language: id, en or auto
     #[arg(long, default_value = "id")]
     lang: String,
-    /// File with one name/term per line to bias recognition (not used by OpenRouter Whisper models)
-    #[arg(long)]
-    glossary: Option<PathBuf>,
     /// OpenAI-compatible API base URL [env: ANNOTATOR_API_BASE_URL]
     #[arg(long)]
     base_url: Option<String>,
     /// Parallel requests when using an API
-    #[arg(long, default_value_t = config::OPENROUTER_CONCURRENCY)]
+    #[arg(long, default_value_t = config::OPENROUTER_CONCURRENCY, value_parser = parse_concurrency)]
     concurrency: usize,
 }
 
@@ -112,7 +113,7 @@ enum Command {
         system: Option<PathBuf>,
         /// Number of speakers, if known (improves speaker separation). In dual-track mode
         /// (--system), this counts remote speakers only; the mic owner ("Saya") is excluded.
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=i32::MAX as u64))]
         speakers: Option<u64>,
         /// Echo cancellation of the microphone track (only with --system) [default: full]
         #[arg(long, value_enum)]
@@ -183,14 +184,14 @@ impl EngineHandle {
 }
 
 fn main() -> Result<()> {
-    if let Err(e) = dotenvy::dotenv()
+    if let Ok(dir) = std::env::current_dir()
+        && let Err(e) = dotenvy::from_path(dir.join(".env"))
         && !e.not_found()
     {
         return Err(e).context("reading .env");
     }
     silence_native_logs();
     let cli = Cli::parse();
-    let store = ModelStore::new(ModelStore::default_dir())?;
     match cli.command {
         Command::Transcribe {
             audio,
@@ -200,7 +201,7 @@ fn main() -> Result<()> {
             asr,
             out,
         } => transcribe(
-            &store,
+            &ModelStore::new(ModelStore::default_dir())?,
             &audio,
             system,
             speakers.map(|n| n as usize),
@@ -208,30 +209,40 @@ fn main() -> Result<()> {
             &asr,
             &out,
         ),
-        Command::Live { audio, asr, speed } => live(&store, &audio, &asr, speed),
+        Command::Live { audio, asr, speed } => live(
+            &ModelStore::new(ModelStore::default_dir())?,
+            &audio,
+            &asr,
+            speed,
+        ),
         Command::Notes(args) => write_notes(&args),
-        Command::Models { action } => models(&store, action),
+        Command::Models { action } => models(action),
     }
+}
+
+fn parse_concurrency(s: &str) -> Result<usize, String> {
+    s.parse::<std::num::NonZeroUsize>()
+        .map(std::num::NonZeroUsize::get)
+        .map_err(|_| "concurrency must be an integer greater than zero".into())
 }
 
 fn parse_speed(s: &str) -> Result<f64, String> {
     let speed: f64 = s.parse().map_err(|_| format!("invalid speed '{s}'"))?;
-    if !speed.is_finite() || speed < 0.0 {
-        return Err(format!("speed must be a finite number >= 0, got {speed}"));
+    if !speed.is_finite() || (speed != 0.0 && speed < 0.01) {
+        return Err(format!(
+            "speed must be 0 or a finite number >= 0.01, got {speed}"
+        ));
     }
-    Ok(speed)
+    Ok(if speed == 0.0 { 0.0 } else { speed })
 }
 
 fn asr_options(args: &AsrArgs) -> Result<AsrOptions> {
     let lang = Lang::parse(&args.lang)
         .with_context(|| format!("unknown language '{}' (use id, en or auto)", args.lang))?;
-    let glossary = args
-        .glossary
-        .as_deref()
-        .map(read_terms)
-        .transpose()?
-        .unwrap_or_default();
-    Ok(AsrOptions { lang, glossary })
+    Ok(AsrOptions {
+        lang,
+        ..Default::default()
+    })
 }
 
 fn read_terms(path: &Path) -> Result<Vec<String>> {
@@ -244,35 +255,132 @@ fn read_terms(path: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+fn nonblank_env_from(read_env: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    read_env(name)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn nonblank_env(name: &str) -> Option<String> {
+    nonblank_env_from(&|key| std::env::var(key).ok(), name)
+}
+
+fn default_cloud_endpoint() -> Result<ApiBaseUrl> {
+    default_cloud_endpoint_from(|key| std::env::var(key).ok())
+}
+
+fn default_cloud_endpoint_from(read_env: impl Fn(&str) -> Option<String>) -> Result<ApiBaseUrl> {
+    if let Some(provider) = nonblank_env_from(&read_env, PROVIDER_ENV) {
+        match provider.to_ascii_lowercase().as_str() {
+            "openai" => return Ok(ApiBaseUrl::openai()),
+            "openrouter" => return Ok(ApiBaseUrl::default()),
+            "local" => {}
+            other => {
+                anyhow::bail!("unknown {PROVIDER_ENV} '{other}' (use openai, openrouter, or local)")
+            }
+        }
+    }
+    if nonblank_env_from(&read_env, OPENAI_API_KEY_ENV).is_some() {
+        Ok(ApiBaseUrl::openai())
+    } else if nonblank_env_from(&read_env, OPENROUTER_API_KEY_ENV).is_some() {
+        Ok(ApiBaseUrl::default())
+    } else {
+        anyhow::bail!("notes require {OPENAI_API_KEY_ENV}, {OPENROUTER_API_KEY_ENV}, or --base-url")
+    }
+}
+
 fn endpoint(explicit: Option<&str>) -> Result<Option<ApiBaseUrl>> {
+    endpoint_from(explicit, |key| std::env::var(key).ok())
+}
+
+fn endpoint_from(
+    explicit: Option<&str>,
+    read_env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<ApiBaseUrl>> {
     if let Some(url) = explicit {
         return Ok(Some(ApiBaseUrl::parse(url)?));
     }
-    Ok(std::env::var(API_BASE_URL_ENV)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
+    Ok(nonblank_env_from(&read_env, API_BASE_URL_ENV)
         .map(|value| ApiBaseUrl::parse(&value))
         .transpose()?)
 }
 
 fn asr_endpoint(args: &AsrArgs) -> Result<Option<ApiBaseUrl>> {
-    if matches!(args.engine, Some(EngineKind::Local)) {
-        ensure!(
-            args.base_url.is_none(),
-            "--base-url cannot be combined with --engine local"
-        );
-        return Ok(None);
-    }
-    let base_url = endpoint(args.base_url.as_deref())?;
-    Ok(match args.engine {
-        Some(EngineKind::Openrouter) => Some(base_url.unwrap_or_default()),
-        _ => base_url,
-    })
+    asr_endpoint_from(args, |key| std::env::var(key).ok())
 }
 
-fn asr_engine(store: &ModelStore, args: &AsrArgs, default_local: &str) -> Result<EngineHandle> {
+fn asr_endpoint_from(
+    args: &AsrArgs,
+    read_env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<ApiBaseUrl>> {
+    match args.engine {
+        Some(EngineKind::Local) => {
+            ensure!(
+                args.base_url.is_none(),
+                "--base-url cannot be combined with --engine local"
+            );
+            return Ok(None);
+        }
+        Some(EngineKind::Openai) => {
+            ensure!(
+                args.base_url.is_none(),
+                "--base-url cannot be combined with --engine openai"
+            );
+            return Ok(Some(ApiBaseUrl::openai()));
+        }
+        Some(EngineKind::Openrouter) => {
+            ensure!(
+                args.base_url.is_none(),
+                "--base-url cannot be combined with --engine openrouter"
+            );
+            return Ok(Some(ApiBaseUrl::default()));
+        }
+        None => {}
+    }
+    if let Some(url) = args.base_url.as_deref() {
+        return Ok(Some(ApiBaseUrl::parse(url)?));
+    }
+    if let Some(provider) = nonblank_env_from(&read_env, PROVIDER_ENV) {
+        return match provider.to_ascii_lowercase().as_str() {
+            "local" => Ok(None),
+            "openai" => Ok(Some(ApiBaseUrl::openai())),
+            "openrouter" => Ok(Some(ApiBaseUrl::default())),
+            other => {
+                anyhow::bail!("unknown {PROVIDER_ENV} '{other}' (use openai, openrouter, or local)")
+            }
+        };
+    }
+    if let Some(url) = nonblank_env_from(&read_env, API_BASE_URL_ENV) {
+        return Ok(Some(ApiBaseUrl::parse(&url)?));
+    }
+    if nonblank_env_from(&read_env, OPENAI_API_KEY_ENV).is_some() {
+        return Ok(Some(ApiBaseUrl::openai()));
+    }
+    if nonblank_env_from(&read_env, OPENROUTER_API_KEY_ENV).is_some() {
+        return Ok(Some(ApiBaseUrl::default()));
+    }
+    Ok(None)
+}
+
+fn asr_engine(
+    store: &ModelStore,
+    args: &AsrArgs,
+    default_local: &str,
+    live: bool,
+) -> Result<EngineHandle> {
     if let Some(base_url) = asr_endpoint(args)? {
-        let model = args.model.as_deref().unwrap_or(FINAL_MODEL);
+        let env_model = nonblank_env(ASR_MODEL_ENV);
+        let model = args
+            .model
+            .as_deref()
+            .or(env_model.as_deref())
+            .unwrap_or_else(|| {
+                if live {
+                    default_live_model(&base_url)
+                } else {
+                    default_final_model(&base_url)
+                }
+            });
         let key = std::env::var(base_url.key_env()).unwrap_or_default();
         return Ok(EngineHandle::Openrouter(OpenRouterEngine::for_endpoint(
             model, &base_url, &key,
@@ -296,7 +404,7 @@ fn transcribe(
     out: &Path,
 ) -> Result<()> {
     let asr = asr_options(args)?;
-    let engine = asr_engine(store, args, config::default_final_model())?;
+    let engine = asr_engine(store, args, config::default_final_model(), false)?;
     let opts = Options {
         asr,
         num_speakers: speakers,
@@ -363,7 +471,7 @@ fn transcribe(
 }
 
 fn live(store: &ModelStore, audio_path: &Path, args: &AsrArgs, speed: f64) -> Result<()> {
-    let engine = asr_engine(store, args, config::LIVE_MODEL)?;
+    let engine = asr_engine(store, args, config::LIVE_MODEL, true)?;
     let vad = SileroStream::for_live_draft(&store.path(config::VAD_MODEL)?)?;
     let session = LiveSession::new(engine.asr(), Box::new(vad), asr_options(args)?);
     let result = run_live(session, audio_path, speed);
@@ -391,14 +499,18 @@ fn write_notes(args: &NotesArgs) -> Result<()> {
     let transcript =
         Transcript::from_json(&text).with_context(|| format!("parsing {}", path.display()))?;
     let terms = args.redact_terms.as_deref().map(read_terms).transpose()?;
-    let base_url = endpoint(args.base_url.as_deref())?.unwrap_or_default();
+    let base_url = match endpoint(args.base_url.as_deref())? {
+        Some(url) => url,
+        None => default_cloud_endpoint()?,
+    };
     let key = std::env::var(base_url.key_env()).unwrap_or_default();
-    let llm = OpenRouterLlm::for_endpoint(
-        args.model.as_deref().unwrap_or(NOTES_MODEL),
-        &base_url,
-        &key,
-    )?
-    .with_reasoning(args.reasoning);
+    let env_model = nonblank_env(NOTES_MODEL_ENV);
+    let model = args
+        .model
+        .as_deref()
+        .or(env_model.as_deref())
+        .unwrap_or_else(|| default_notes_model(&base_url));
+    let llm = OpenRouterLlm::for_endpoint(model, &base_url, &key)?.with_reasoning(args.reasoning);
     let started = Instant::now();
     let result = notes::generate_with_options(
         &transcript.segments,
@@ -449,7 +561,7 @@ fn run_live(mut session: LiveSession, audio_path: &Path, speed: f64) -> Result<b
                 Ok(e) => {
                     let wall = started.elapsed().as_secs_f64();
                     let lag = if speed > 0.0 {
-                        format!(" (+{:.1}s)", wall - e.end / speed)
+                        format!(" ({:+.1}s)", wall - e.end / speed)
                     } else {
                         String::new()
                     };
@@ -469,11 +581,11 @@ fn run_live(mut session: LiveSession, audio_path: &Path, speed: f64) -> Result<b
     };
     let chunk = audio::SAMPLE_RATE as usize / 10;
     for (i, samples) in pcm.chunks(chunk).enumerate() {
-        if speed > 0.0 {
-            let due = Duration::from_secs_f64((i + 1) as f64 * 0.1 / speed);
-            if let Some(wait) = due.checked_sub(started.elapsed()) {
-                sleep(wait);
-            }
+        if speed > 0.0
+            && let Ok(due) = Duration::try_from_secs_f64((i + 1) as f64 * 0.1 / speed)
+            && let Some(wait) = due.checked_sub(started.elapsed())
+        {
+            sleep(wait);
         }
         print(session.push(samples));
     }
@@ -481,7 +593,7 @@ fn run_live(mut session: LiveSession, audio_path: &Path, speed: f64) -> Result<b
     Ok(had_error)
 }
 
-fn models(store: &ModelStore, action: ModelsAction) -> Result<()> {
+fn models(action: ModelsAction) -> Result<()> {
     match action {
         ModelsAction::List => {
             for m in MODELS {
@@ -489,6 +601,7 @@ fn models(store: &ModelStore, action: ModelsAction) -> Result<()> {
             }
         }
         ModelsAction::Download { keys } => {
+            let store = ModelStore::new(ModelStore::default_dir())?;
             let keys: Vec<String> = if keys.is_empty() {
                 MODELS.iter().map(|m| m.key.to_owned()).collect()
             } else {
@@ -507,12 +620,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_speed_rejects_negative_and_non_finite() {
+    fn cli_rejects_zero_concurrency() {
+        assert!(
+            Cli::try_parse_from([
+                "annotator",
+                "transcribe",
+                "meeting.wav",
+                "--concurrency",
+                "0"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "annotator",
+                "transcribe",
+                "meeting.wav",
+                "--concurrency",
+                "1"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn parse_speed_rejects_negative_subnormal_and_non_finite() {
         assert!(parse_speed("-1").is_err());
         assert!(parse_speed("nan").is_err());
         assert!(parse_speed("inf").is_err());
+        assert!(parse_speed("1e-320").is_err());
+        assert!(parse_speed("0.005").is_err());
         assert_eq!(parse_speed("0"), Ok(0.0));
+        assert_eq!(parse_speed("-0.0"), Ok(0.0));
+        assert_eq!(parse_speed("0.01"), Ok(0.01));
         assert_eq!(parse_speed("1.5"), Ok(1.5));
+    }
+
+    #[test]
+    fn cli_clamps_speakers_range() {
+        assert!(
+            Cli::try_parse_from(["annotator", "transcribe", "meeting.wav", "--speakers", "0"])
+                .is_err()
+        );
+        let overflow = (i32::MAX as u64 + 1).to_string();
+        assert!(
+            Cli::try_parse_from([
+                "annotator",
+                "transcribe",
+                "meeting.wav",
+                "--speakers",
+                &overflow
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "annotator",
+                "transcribe",
+                "meeting.wav",
+                "--speakers",
+                &i32::MAX.to_string()
+            ])
+            .is_ok()
+        );
     }
 
     #[test]
@@ -562,5 +732,145 @@ mod tests {
         );
         let error = endpoint(Some("https://user:secret@localhost/v1")).unwrap_err();
         assert!(!error.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn default_cloud_endpoint_handles_local_provider_and_missing_keys() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find_map(|(k, v)| (*k == key).then(|| (*v).to_owned()))
+            }
+        };
+
+        assert_eq!(
+            default_cloud_endpoint_from(env(&[
+                (PROVIDER_ENV, "local"),
+                (OPENAI_API_KEY_ENV, "sk-openai"),
+            ]))
+            .unwrap(),
+            ApiBaseUrl::openai()
+        );
+        assert_eq!(
+            default_cloud_endpoint_from(env(&[
+                (PROVIDER_ENV, "local"),
+                (OPENROUTER_API_KEY_ENV, "sk-or"),
+            ]))
+            .unwrap(),
+            ApiBaseUrl::default()
+        );
+        let err = default_cloud_endpoint_from(env(&[(PROVIDER_ENV, "local")])).unwrap_err();
+        assert!(err.to_string().contains("--base-url"), "{err}");
+        let err = default_cloud_endpoint_from(env(&[])).unwrap_err();
+        assert!(err.to_string().contains(OPENAI_API_KEY_ENV), "{err}");
+    }
+
+    #[test]
+    fn asr_endpoint_honors_precedence_and_explicit_engine_isolation() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find_map(|(k, v)| (*k == key).then(|| (*v).to_owned()))
+            }
+        };
+        let parse_asr = |argv: &[&str]| {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            match cli.command {
+                Command::Transcribe { asr, .. } | Command::Live { asr, .. } => asr,
+                _ => unreachable!(),
+            }
+        };
+
+        let bare = parse_asr(&["annotator", "transcribe", "meeting.wav"]);
+        assert_eq!(
+            asr_endpoint_from(
+                &bare,
+                env(&[
+                    (PROVIDER_ENV, "local"),
+                    (API_BASE_URL_ENV, "http://localhost:8000/v1"),
+                    (OPENAI_API_KEY_ENV, "sk-openai"),
+                ])
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            asr_endpoint_from(
+                &bare,
+                env(&[
+                    (API_BASE_URL_ENV, "http://localhost:8000/v1"),
+                    (OPENAI_API_KEY_ENV, "sk-openai"),
+                ])
+            )
+            .unwrap()
+            .unwrap()
+            .as_str(),
+            "http://localhost:8000/v1"
+        );
+        assert_eq!(
+            asr_endpoint_from(
+                &bare,
+                env(&[
+                    (OPENAI_API_KEY_ENV, "sk-openai"),
+                    (OPENROUTER_API_KEY_ENV, "sk-or"),
+                ])
+            )
+            .unwrap(),
+            Some(ApiBaseUrl::openai())
+        );
+        assert_eq!(
+            asr_endpoint_from(&bare, env(&[(OPENROUTER_API_KEY_ENV, "sk-or")])).unwrap(),
+            Some(ApiBaseUrl::default())
+        );
+        assert_eq!(asr_endpoint_from(&bare, env(&[])).unwrap(), None);
+
+        let openai = parse_asr(&[
+            "annotator",
+            "transcribe",
+            "meeting.wav",
+            "--engine",
+            "openai",
+        ]);
+        assert_eq!(
+            asr_endpoint_from(
+                &openai,
+                env(&[(API_BASE_URL_ENV, "http://localhost:8000/v1")])
+            )
+            .unwrap(),
+            Some(ApiBaseUrl::openai())
+        );
+        let openrouter = parse_asr(&[
+            "annotator",
+            "transcribe",
+            "meeting.wav",
+            "--engine",
+            "openrouter",
+        ]);
+        assert_eq!(
+            asr_endpoint_from(
+                &openrouter,
+                env(&[(API_BASE_URL_ENV, "http://localhost:8000/v1")])
+            )
+            .unwrap(),
+            Some(ApiBaseUrl::default())
+        );
+
+        for engine in ["local", "openai", "openrouter"] {
+            let conflicting = parse_asr(&[
+                "annotator",
+                "transcribe",
+                "meeting.wav",
+                "--engine",
+                engine,
+                "--base-url",
+                "http://localhost:8000/v1",
+            ]);
+            assert!(
+                asr_endpoint_from(&conflicting, env(&[])).is_err(),
+                "{engine}"
+            );
+        }
     }
 }

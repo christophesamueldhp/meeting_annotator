@@ -20,7 +20,7 @@ export function Modal({ title, body, wide, children, actions, onCancel }: ModalP
     const element = dialog.current;
     if (!element) return;
     const previous = document.activeElement;
-    element.showModal();
+    if (!element.open) element.showModal();
     const initial = element.querySelector<HTMLElement>("[data-initial-focus]:not(:disabled)")
       ?? (wide ? element.querySelector<HTMLElement>(".dialog-content select:not(:disabled), .dialog-content input:not(:disabled), .dialog-content textarea:not(:disabled)") : null)
       ?? element;

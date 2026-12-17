@@ -1,29 +1,37 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, errorText, type Meta, type QaAnswer, type QaCitation } from "../api";
 import { formatTimestamp } from "../format";
 import { S } from "../strings";
 import { Icon } from "./Icon";
 
 interface Props {
+  docked: boolean;
+  expanded: boolean;
+  onExpand: (open: boolean) => void;
   currentMeeting: Pick<Meta, "id" | "title"> | undefined;
+  onInsert: (id: string, answer: string) => boolean;
   onCitation: (citation: QaCitation) => void;
 }
 
 interface Turn {
   id: number;
+  meetingId: string | null;
+  sourceTitle: string;
+  inserted: boolean;
   question: string;
   response: QaAnswer;
 }
 
 type RequestState =
   | { kind: "idle" }
-  | { kind: "asking" | "cancelling"; question: string };
+  | { kind: "asking"; question: string; answerDraft: string; source: string | null; sourceTitle: string }
+  | { kind: "cancelling"; question: string };
 
 interface PendingAsk {
   cancellation: Promise<void> | null;
 }
 
-export function AskPane({ currentMeeting, onCitation }: Props) {
+export function AskPane({ docked, expanded, onExpand, currentMeeting, onInsert, onCitation }: Props) {
   const [scope, setScope] = useState<"all" | "current">("all");
   const [draft, setDraft] = useState("");
   const [turns, setTurns] = useState<Turn[]>([]);
@@ -34,19 +42,38 @@ export function AskPane({ currentMeeting, onCitation }: Props) {
   const busy = request.kind !== "idle";
   const meetingId = scope === "current" ? currentMeeting?.id ?? null : null;
 
+  useEffect(() => {
+    setScope(docked && currentMeeting ? "current" : "all");
+  }, [docked, currentMeeting?.id]);
+
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const opener = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (docked && expanded) composer.current?.focus();
+  }, [docked, expanded]);
+  function collapse() {
+    onExpand(false);
+    requestAnimationFrame(() => opener.current?.focus());
+  }
+
   async function ask(input: string) {
     const question = input.trim();
     if (active.current || !question) return;
     const pending: PendingAsk = { cancellation: null };
     active.current = pending;
-    setRequest({ kind: "asking", question });
+    const sourceTitle = meetingId && currentMeeting ? currentMeeting.title : S.askAll;
+    setRequest({ kind: "asking", question, answerDraft: "", source: meetingId, sourceTitle });
     setError("");
     setDraft("");
     try {
-      const response = await api.askMeetings(question, meetingId);
+      const response = await api.askMeetings(question, meetingId, (answerDraft: string) => {
+        if (active.current !== pending || pending.cancellation) return;
+        setRequest({ kind: "asking", question, answerDraft, source: meetingId, sourceTitle });
+      });
       if (!pending.cancellation) {
         const id = ++turnId.current;
-        setTurns((previous) => [{ id, question, response }, ...previous]);
+        setTurns((previous) => [{ id, meetingId, question, response, inserted: false,
+          sourceTitle }, ...previous]);
       }
     } catch (failure) {
       if (!pending.cancellation) {
@@ -54,7 +81,10 @@ export function AskPane({ currentMeeting, onCitation }: Props) {
         setDraft(question);
       }
     } finally {
-      await pending.cancellation;
+      if (pending.cancellation) {
+        await pending.cancellation;
+        setDraft(input);
+      }
       active.current = null;
       setRequest({ kind: "idle" });
     }
@@ -68,11 +98,22 @@ export function AskPane({ currentMeeting, onCitation }: Props) {
     });
   }
 
+  if (docked && !expanded) return <button className="ask-opener" ref={opener} aria-expanded={false} onClick={() => onExpand(true)}>
+    <Icon name="help" /><span>{busy ? S.askWaiting : draft || (meetingId ? "Ask this meeting…" : "Ask across meetings…")}</span>
+    <Icon name="arrow" />
+  </button>;
+
   return (
-    <section className="pane-body ask-pane" aria-labelledby="ask-title">
+    <section onKeyDown={event => {
+      if (docked && event.key === "Escape" && !event.nativeEvent.isComposing && !event.defaultPrevented) {
+        event.preventDefault();
+        collapse();
+      }
+    }} className="pane-body ask-pane" data-expanded={expanded || undefined} aria-labelledby="ask-title">
       <header className="ask-header">
         <h1 id="ask-title">{S.askMeetings}</h1>
         <div className="ask-tools">
+          {docked && <button className="icon-btn" aria-label="Collapse Ask" onClick={collapse}><Icon name="close" /></button>}
           <select
             aria-label={S.askScope}
             value={meetingId === null ? "all" : "current"}
@@ -95,12 +136,14 @@ export function AskPane({ currentMeeting, onCitation }: Props) {
       </header>
       <form className="ask-composer" onSubmit={(event) => {
         event.preventDefault();
+        onExpand(true);
         void ask(draft);
       }}>
         <textarea
           aria-label={S.askQuestion}
-          placeholder={S.askPlaceholder}
-          rows={2}
+          placeholder={docked ? meetingId ? "Ask this meeting…" : "Ask across meetings…" : S.askPlaceholder}
+          ref={composer}
+          rows={docked ? 1 : 2}
           value={draft}
           disabled={busy}
           onChange={(event) => setDraft(event.currentTarget.value)}
@@ -112,7 +155,10 @@ export function AskPane({ currentMeeting, onCitation }: Props) {
           }}
         />
         {busy ? (
-          <button className="btn btn-secondary" type="button" disabled={request.kind === "cancelling"} onClick={cancel}>
+          <button className="btn btn-secondary" type="button" disabled={request.kind === "cancelling"} onClick={(event) => {
+            event.preventDefault();
+            cancel();
+          }}>
             {request.kind === "cancelling" ? S.cancelling : S.cancel}
           </button>
         ) : (
@@ -123,9 +169,16 @@ export function AskPane({ currentMeeting, onCitation }: Props) {
       </form>
       {error && <p className="ask-error" role="alert">{error}</p>}
       {request.kind !== "idle" && (
-        <div className="ask-turn" role="status">
+        <div className="ask-turn">
           <h2>{request.question}</h2>
-          <p className="ask-meta">{request.kind === "cancelling" ? S.cancelling : S.askWaiting}</p>
+          <p className="ask-meta" role="status">
+            {request.kind === "cancelling" ? S.cancelling : request.source !== meetingId
+              ? `${S.askWaiting} · ${request.sourceTitle}`
+              : request.answerDraft ? "Draft · Answer in progress…" : S.askWaiting}
+          </p>
+          {request.kind === "asking" && request.source === meetingId && request.answerDraft && (
+            <p className="ask-answer">{request.answerDraft}</p>
+          )}
         </div>
       )}
       {!busy && turns.length === 0 && (
@@ -138,11 +191,18 @@ export function AskPane({ currentMeeting, onCitation }: Props) {
         </div>
       )}
       <div className="ask-history" aria-live="polite">
-        {turns.map(({ id, question, response }) => (
+        {turns.map(({ id, question, response, meetingId: source, sourceTitle, inserted }) => (
           <article className="ask-turn" key={id}>
             <h2>{question}</h2>
             <p className="ask-answer">{response.answer}</p>
+            <AnswerTools answer={response.answer} inserted={inserted} insert={docked && source && source === currentMeeting?.id
+              ? () => {
+                if (onInsert(source, response.answer)) {
+                  setTurns(previous => previous.map(turn => turn.id === id ? { ...turn, inserted: true } : turn));
+                }
+              } : undefined} />
             <div className="ask-meta">
+              <span>{sourceTitle}</span>
               <span>{response.model}</span>
               <span>{S.askSearched(response.searched_meetings)}</span>
               {response.redacted_items > 0 && (
@@ -176,4 +236,25 @@ export function AskPane({ currentMeeting, onCitation }: Props) {
       </div>
     </section>
   );
+}
+
+function AnswerTools({ answer, inserted, insert }: { answer: string; inserted: boolean; insert?: () => void }) {
+  const [copy, setCopy] = useState<"idle" | "copied" | "failed">("idle");
+  useEffect(() => {
+    if (copy === "idle") return;
+    const timer = setTimeout(() => setCopy("idle"), 2200);
+    return () => clearTimeout(timer);
+  }, [copy]);
+  return <div className="ask-answer-tools" aria-live="polite">
+    <button className="btn btn-quiet compact" onClick={async () => {
+      try {
+        await navigator.clipboard.writeText(answer);
+        setCopy("copied");
+      } catch {
+        setCopy("failed");
+      }
+    }}><Icon name={copy === "copied" ? "check" : "copy"} />{copy === "copied" ? "Copied" : copy === "failed" ? "Copy failed" : "Copy"}</button>
+    {insert && <button className="btn btn-quiet compact" disabled={inserted}
+      onClick={insert}>{inserted ? "Inserted" : "Insert into notes"}</button>}
+  </div>;
 }

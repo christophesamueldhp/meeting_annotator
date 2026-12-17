@@ -3,6 +3,7 @@ import tarfile
 import zipfile
 
 import numpy as np
+import pytest
 
 from meeting_eval.audio import SR, write_wav16k
 from meeting_eval.datasets import (
@@ -53,6 +54,26 @@ def test_prepare_fleurs_with_fake_fetch(tmp_path):
     assert rec.lang == "id" and rec.segments[0].end == 0.5
     assert json.loads((set_dir / "subset.json").read_text())["seed"] == 1
     assert prepare_fleurs("id", data_dir=tmp_path / "data", n=2, seed=1, fetch=None) == set_dir
+
+
+def test_prepare_fleurs_counts_only_wanted_stems(tmp_path):
+    src = tmp_path / "src"
+    tsv = src / "test.tsv"
+    src.mkdir()
+    tsv.write_text("1\ta.wav\tHalo.\thalo\n2\tb.wav\tApa kabar?\tapa\n", encoding="utf-8")
+    tar_path = src / "test.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tar:
+        write_wav16k(src / "a.wav", np.zeros(SR // 2, dtype=np.float32))
+        tar.add(src / "a.wav", arcname="test/a.wav")
+
+    data_dir = tmp_path / "data"
+    (data_dir / "fleurs-id" / "_stray").mkdir(parents=True)
+
+    def fetch(filename):
+        return str(tsv if filename.endswith(".tsv") else tar_path)
+
+    with pytest.raises(RuntimeError, match="expected 2 files, extracted 1"):
+        prepare_fleurs("id", data_dir=data_dir, n=2, seed=1, fetch=fetch)
 
 
 def test_parse_ami_words_groups_on_gaps_and_skips_punctuation():

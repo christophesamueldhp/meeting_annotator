@@ -53,6 +53,8 @@ def score(script: list[tuple[str, str]], hyp: str) -> dict:
         words = normalize_text(text).split()
         ref += words
         classes += [cls] * len(words)
+    if not classes:
+        raise ValueError("script contains no reference words")
     words = normalize_text(hyp).split()
     errors = dict.fromkeys(classes, 0)
     insertions = 0
@@ -71,10 +73,10 @@ def score(script: list[tuple[str, str]], hyp: str) -> dict:
     return result
 
 
-def transcribe(cli: Path, meeting: Path, echo: str, lang: str, out: Path) -> dict:
+def transcribe(cli: Path, meeting: Path, echo: str, lang: str, out: Path, engine: str = "openrouter") -> dict:
     subprocess.run(
         [str(cli), "transcribe", str(meeting / "audio.wav"), "--system", str(meeting / "system.wav"),
-         "--engine", "openrouter", "--echo-cancel", echo, "--lang", lang, "--out", str(out)],
+         "--engine", engine, "--echo-cancel", echo, "--lang", lang, "--out", str(out)],
         check=True, capture_output=True, text=True,
     )
     return json.loads((out / "audio.json").read_text(encoding="utf-8"))
@@ -85,13 +87,14 @@ def main() -> None:
     p.add_argument("--cli", type=Path, required=True)
     p.add_argument("--meeting", type=Path, required=True)
     p.add_argument("--script", type=Path, default=SCRIPT)
+    p.add_argument("--engine", default="openrouter", choices=("local", "openai", "openrouter"))
     args = p.parse_args()
     script = load_script(args.script)
     print(f"{'echo':<5} {'lang':<5} {'WER':>6} {'id':>6} {'mix':>6} {'ins':>4}")
     for echo in ECHO_MODES:
         for lang in LANGS:
             with tempfile.TemporaryDirectory() as tmp:
-                s = score(script, owner_text(transcribe(args.cli, args.meeting, echo, lang, Path(tmp))))
+                s = score(script, owner_text(transcribe(args.cli, args.meeting, echo, lang, Path(tmp), args.engine)))
             print(f"{echo:<5} {lang:<5} {s['wer']:6.1%} {s['wer_id']:6.1%} {s['wer_mix']:6.1%} {s['insertions']:4d}")
 
 

@@ -21,7 +21,7 @@ fn is_echo(m: &Segment, system: &[Segment]) -> bool {
     }
     let mut overlapping: Vec<&Segment> = system
         .iter()
-        .filter(|s| s.end > m.start && s.start < m.end)
+        .filter(|s| !s.failed && s.end > m.start && s.start < m.end)
         .collect();
     if overlap_share(m, &overlapping) < ECHO_MIN_OVERLAP {
         return false;
@@ -88,6 +88,16 @@ mod tests {
             remove_echo(mic, &system),
             vec![seg("Saya", 10.0, 12.0, "oke setuju")]
         );
+    }
+
+    #[test]
+    fn a_failed_system_clip_does_not_contribute_echo_evidence() {
+        let mic = seg("Saya", 5.0, 9.0, "kita mulai rapat hari ini");
+        let system = Segment {
+            failed: true,
+            ..seg("spk0", 5.0, 9.0, &mic.text)
+        };
+        assert_eq!(remove_echo(vec![mic.clone()], &[system]), vec![mic]);
     }
 
     #[test]

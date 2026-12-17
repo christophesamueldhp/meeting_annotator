@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createMeetingSearch, filterMeetings, highlightSnippet, parseMeetingQuery, stepMatch, transcriptMatches, type MeetingSearchResult } from "./search.ts";
+import { createMeetingSearch, filterMeetings, highlightSnippet, highlightTranscript, parseMeetingQuery, stepMatch, transcriptMatches, type MeetingSearchResult } from "./search.ts";
 import type { SearchHit } from "../api.ts";
 
 test("filters meetings by title or a renamed speaker in library order", () => {
@@ -78,4 +78,21 @@ test("debounces edits and ignores stale responses and errors", async (t) => {
   requests.get("clear while loading")?.resolve([]);
   await Promise.resolve();
   assert.equal(published.length, 1);
+});
+
+test("highlights canonical equivalents while preserving the original transcript", () => {
+  for (const text of ["before Cafe\u0301 after", "before Café after"]) {
+    const query = text.includes("\u0301") ? "CAFÉ" : "CAFE\u0301";
+    assert.deepEqual(transcriptMatches([{ text }], query), [0]);
+    assert.deepEqual(highlightTranscript(text, query), [
+      { text: "before ", match: false },
+      { text: text.slice(7, -6), match: true },
+      { text: " after", match: false },
+    ]);
+  }
+  assert.deepEqual(highlightTranscript("İ and ΟΣ", "ος"), [
+    { text: "İ and ", match: false },
+    { text: "ΟΣ", match: true },
+  ]);
+  assert.deepEqual(highlightTranscript("literal []", "."), [{ text: "literal []", match: false }]);
 });

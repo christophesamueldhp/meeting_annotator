@@ -31,7 +31,7 @@ pub struct RedactionVault<'a> {
     by_value: HashMap<String, String>,
     by_placeholder: HashMap<String, String>,
     reserved: HashSet<String>,
-    labeled: HashMap<String, Kind>,
+    labeled: HashMap<Vec<u8>, Kind>,
     counters: HashMap<Kind, usize>,
     replacements: usize,
 }
@@ -68,7 +68,12 @@ impl<'a> RedactionVault<'a> {
                     && kind == label
                 {
                     self.labeled
-                        .entry(input[start..start + len].to_owned())
+                        .entry(
+                            input[start..start + len]
+                                .bytes()
+                                .filter(u8::is_ascii_digit)
+                                .collect(),
+                        )
                         .or_insert(label);
                 }
             }
@@ -88,18 +93,19 @@ impl<'a> RedactionVault<'a> {
             let before = &text[..start];
             let ch = tail.chars().next().unwrap();
             let previous = before.chars().next_back();
+            let label = number_label(before);
             let builtin = if ch.is_ascii_digit() || matches!(ch, '+' | '(') {
                 number_start(before)
                     .then(|| {
                         npwp(tail)
                             .map(|len| (len, Kind::Npwp))
-                            .or_else(|| number(tail, number_label(before), &self.labeled))
+                            .or_else(|| number(tail, label, &self.labeled))
                     })
                     .flatten()
             } else {
                 None
             };
-            let sensitive = if email_local(ch) && !previous.is_some_and(email_local_boundary) {
+            let sensitive = if email_local(ch) && email_start(before) {
                 email(tail).map(|end| (end, Kind::Email)).or(builtin)
             } else {
                 builtin
@@ -113,6 +119,11 @@ impl<'a> RedactionVault<'a> {
             if let Some((len, kind)) = sensitive {
                 if start + len > end {
                     break;
+                }
+                if label == Some(kind) {
+                    self.labeled
+                        .entry(tail[..len].bytes().filter(u8::is_ascii_digit).collect())
+                        .or_insert(kind);
                 }
                 output.push_str(self.insert(&tail[..len], kind));
                 start += len;
@@ -142,6 +153,43 @@ impl<'a> RedactionVault<'a> {
                 output.push_str(&text[start..offset]);
                 output.push_str(value);
                 start = end;
+            }
+        }
+        output.push_str(&text[start..]);
+        output
+    }
+
+    pub(crate) fn restore_stream_prefix(&self, text: &str) -> String {
+        let mut output = String::with_capacity(text.len());
+        let mut start = 0;
+        for (offset, _) in text.match_indices('[') {
+            if offset < start {
+                continue;
+            }
+            if let Some(len) = placeholder_len(&text[offset..]) {
+                let end = offset + len;
+                if let Some(value) = self
+                    .by_placeholder
+                    .get(&text[offset..end].to_ascii_uppercase())
+                {
+                    output.push_str(&text[start..offset]);
+                    output.push_str(value);
+                    start = end;
+                    continue;
+                }
+                output.push_str(&text[start..offset]);
+                return output;
+            }
+            let Some(close) = text[offset + 1..].find(']') else {
+                output.push_str(&text[start..offset]);
+                return output;
+            };
+            if text[offset + 1..offset + 1 + close]
+                .bytes()
+                .any(|byte| byte.is_ascii_alphabetic())
+            {
+                output.push_str(&text[start..offset]);
+                return output;
             }
         }
         output.push_str(&text[start..]);
@@ -191,11 +239,30 @@ pub(crate) fn placeholder_len(text: &str) -> Option<usize> {
 }
 
 fn email_local(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ".!#$%&'*+-/=?^_`{|}~".contains(ch)
+    ch.is_ascii_alphanumeric() || ".!#$%'+-=?^_{}~".contains(ch)
 }
 
 fn email_local_boundary(ch: char) -> bool {
     ch.is_alphanumeric() || email_local(ch) || ch == '@'
+}
+
+fn email_start(before: &str) -> bool {
+    let Some(previous) = before.chars().next_back() else {
+        return true;
+    };
+    if !email_local_boundary(previous) {
+        return true;
+    }
+    if previous == '.' {
+        let without_dots = before.trim_end_matches('.');
+        let dot_count = before.len() - without_dots.len();
+        return dot_count >= 3
+            || !without_dots
+                .chars()
+                .next_back()
+                .is_some_and(email_local_boundary);
+    }
+    false
 }
 
 fn email(text: &str) -> Option<usize> {
@@ -205,18 +272,29 @@ fn email(text: &str) -> Option<usize> {
         return None;
     }
     let domain = text[local_end..].strip_prefix('@')?;
-    let end = domain
+    let mut end = domain
         .bytes()
         .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
         .count();
-    let domain_name = domain[..end].strip_suffix('.').unwrap_or(&domain[..end]);
-    let (_, tld) = domain_name.rsplit_once('.')?;
+    if let Some(ellipsis) = domain[..end].find("...") {
+        end = ellipsis;
+    }
+    let trimmed_domain = domain[..end].trim_end_matches('.');
+    let (host, tld_part) = trimmed_domain.rsplit_once('.')?;
+    let (tld, stripped_dash) = match tld_part.split_once('-') {
+        Some((tld, _)) => (tld, true),
+        None => (tld_part, false),
+    };
+    let domain_name = &trimmed_domain[..host.len() + 1 + tld.len()];
+    let stripped_suffix = stripped_dash || domain_name.len() < end;
     if tld.len() < 2
         || !tld.bytes().all(|b| b.is_ascii_alphabetic())
         || domain_name
             .split('.')
             .any(|part| part.is_empty() || part.starts_with('-') || part.ends_with('-'))
-        || domain[end..].starts_with(|ch: char| ch.is_alphanumeric() || matches!(ch, '@' | '_'))
+        || (!stripped_suffix
+            && domain[end..]
+                .starts_with(|ch: char| ch.is_alphanumeric() || matches!(ch, '@' | '_')))
     {
         return None;
     }
@@ -224,6 +302,13 @@ fn email(text: &str) -> Option<usize> {
 }
 
 fn npwp(text: &str) -> Option<usize> {
+    legacy_npwp(text).or_else(|| {
+        let body = text.strip_prefix('0')?.trim_start_matches([' ', '-']);
+        Some(text.len() - body.len() + legacy_npwp(body)?)
+    })
+}
+
+fn legacy_npwp(text: &str) -> Option<usize> {
     let shape = b"00.000.000.0-000.000";
     let candidate = text.as_bytes().get(..shape.len())?;
     (candidate.iter().zip(shape).all(|(byte, pattern)| {
@@ -256,7 +341,9 @@ fn number_label(before: &str) -> Option<Kind> {
         .trim_end_matches(horizontal_space)
         .trim_end_matches([':', '#', '.'])
         .trim_end_matches(horizontal_space);
-    if ["nik", "ktp"]
+    if ends_with_word(label, "npwp") {
+        Some(Kind::Npwp)
+    } else if ["nik", "ktp"]
         .into_iter()
         .any(|key| ends_with_word(label, key))
     {
@@ -308,29 +395,40 @@ fn number_end(after: &str) -> bool {
 }
 
 fn number_punctuation(ch: char) -> bool {
-    matches!(ch, ':' | '/' | '.' | ',' | '-')
+    matches!(ch, '.' | '-')
 }
 
 fn number(
     text: &str,
     label: Option<Kind>,
-    labeled: &HashMap<String, Kind>,
+    labeled: &HashMap<Vec<u8>, Kind>,
 ) -> Option<(usize, Kind)> {
     let bytes = text.as_bytes();
-    let (mut cursor, head_len, international, landline) = if text.starts_with("(021)") {
-        (phone_separator(bytes, 5), 3, false, true)
-    } else if bytes.first() == Some(&b'+') && matches!(bytes.get(1), Some(b'1'..=b'9')) {
-        (1, 0, true, false)
-    } else if bytes.first().is_some_and(u8::is_ascii_digit) {
-        (0, 0, false, text.starts_with("021-"))
-    } else {
-        return None;
-    };
+    let (mut cursor, area, international) =
+        if let Some((area, _)) = text.strip_prefix('(').and_then(|s| s.split_once(')')) {
+            if !landline_area(area.as_bytes()) {
+                return None;
+            }
+            (
+                phone_separator(bytes, area.len() + 2),
+                area.as_bytes(),
+                false,
+            )
+        } else if bytes.first() == Some(&b'+') && matches!(bytes.get(1), Some(b'1'..=b'9')) {
+            (1, &[][..], true)
+        } else if bytes.first().is_some_and(u8::is_ascii_digit) {
+            (0, &[][..], false)
+        } else {
+            return None;
+        };
+    let landline = !area.is_empty()
+        || [3, 4].into_iter().any(|len| {
+            bytes.get(..len).is_some_and(landline_area)
+                && matches!(bytes.get(len), Some(b' ' | b'-'))
+        });
     let mut digits = [0; 20];
-    if head_len != 0 {
-        digits[..head_len].copy_from_slice(b"021");
-    }
-    let mut count = head_len;
+    digits[..area.len()].copy_from_slice(area);
+    let mut count = area.len();
     let mut best = None;
     while let Some(&digit @ b'0'..=b'9') = bytes.get(cursor) {
         if count == digits.len() {
@@ -364,21 +462,69 @@ fn number(
                 cursor = phone_separator(bytes, next + area.len() + 2);
                 continue;
             }
-            cursor = next;
+            cursor = if bytes.get(cursor) == Some(&b'.')
+                && (digits[..count].starts_with(b"08")
+                    || digits[..count].starts_with(b"628")
+                    || (international && digits[..count].starts_with(b"62"))
+                    || label == Some(Kind::Npwp)
+                    || !labeled.is_empty())
+            {
+                cursor + 1
+            } else {
+                next
+            };
         }
     }
     best
 }
 
 fn phone_separator(bytes: &[u8], index: usize) -> usize {
-    index + usize::from(matches!(bytes.get(index), Some(b' ' | b'-')))
+    match bytes.get(index) {
+        Some(b'-') => index + 1 + usize::from(bytes.get(index + 1) == Some(&b' ')),
+        Some(b' ') => {
+            if bytes.get(index + 1) == Some(&b'-') {
+                index + 2 + usize::from(bytes.get(index + 2) == Some(&b' '))
+            } else {
+                index + 1
+            }
+        }
+        _ => index,
+    }
+}
+
+fn landline_area(area: &[u8]) -> bool {
+    matches!(
+        area,
+        b"021"
+            | b"022"
+            | b"024"
+            | b"031"
+            | b"0341"
+            | b"0361"
+            | b"0271"
+            | b"0274"
+            | b"0251"
+            | b"0261"
+            | b"061"
+            | b"0711"
+            | b"0751"
+            | b"0761"
+            | b"0778"
+            | b"0542"
+            | b"0551"
+            | b"0561"
+            | b"0411"
+            | b"0431"
+            | b"0911"
+            | b"0967"
+    )
 }
 
 fn number_kind(
     raw: &str,
     digits: &[u8],
     label: Option<Kind>,
-    labeled: &HashMap<String, Kind>,
+    labeled: &HashMap<Vec<u8>, Kind>,
     explicit_phone: bool,
 ) -> Option<Kind> {
     let count = digits.len();
@@ -386,22 +532,39 @@ fn number_kind(
     if starts_with_digit && label == Some(Kind::Account) && (8..=20).contains(&count) {
         return Some(Kind::Account);
     }
-    if let Some(&kind) = labeled.get(raw) {
+    if starts_with_digit && matches!(count, 15 | 16) && label == Some(Kind::Npwp) {
+        return Some(Kind::Npwp);
+    }
+    if let Some(&kind) = labeled.get(digits) {
         return Some(kind);
     }
     if starts_with_digit && count == 16 && label == Some(Kind::Nik) {
         return Some(Kind::Nik);
     }
+    let allows_dots = digits.starts_with(b"08")
+        || digits.starts_with(b"628")
+        || (explicit_phone && digits.starts_with(b"62"));
+    if raw.contains('.') && !allows_dots {
+        return None;
+    }
     if explicit_phone {
         return (9..=15).contains(&count).then_some(Kind::Phone);
     }
-    if (9..=15).contains(&count) && digits.starts_with(b"08") {
+    if ((9..=15).contains(&count) && digits.starts_with(b"08"))
+        || ((10..=15).contains(&count) && digits.starts_with(b"628"))
+        || unseparated_landline(digits)
+    {
         return Some(Kind::Phone);
     }
-    if (13..=19).contains(&count) && valid_card(digits) {
-        return Some(Kind::Card);
+    if count == 16 && valid_nik(raw, digits) {
+        return Some(Kind::Nik);
     }
-    (count == 16 && valid_nik(raw, digits)).then_some(Kind::Nik)
+    ((13..=19).contains(&count) && valid_card(digits)).then_some(Kind::Card)
+}
+
+fn unseparated_landline(digits: &[u8]) -> bool {
+    (9..=11).contains(&digits.len()) && digits.get(..3).is_some_and(landline_area)
+        || (10..=12).contains(&digits.len()) && digits.get(..4).is_some_and(landline_area)
 }
 
 fn valid_nik(raw: &str, digits: &[u8]) -> bool {
@@ -413,8 +576,10 @@ fn valid_nik(raw: &str, digits: &[u8]) -> bool {
     }
     let pair = |index: usize| (digits[index] - b'0') * 10 + digits[index + 1] - b'0';
     let day = pair(6);
-    (11..=99).contains(&pair(0))
-        && ((1..=31).contains(&day) || (41..=71).contains(&day))
+    matches!(
+        pair(0),
+        11..=19 | 21 | 31..=36 | 51..=53 | 61..=65 | 71..=76 | 81..=82 | 91..=96
+    ) && ((1..=31).contains(&day) || (41..=71).contains(&day))
         && (1..=12).contains(&pair(8))
 }
 
@@ -476,6 +641,7 @@ mod tests {
                 "Kontak: ([EMAIL_1]), atau [EMAIL_2].",
             ),
             ("NPWP 12.345.678.9-012.345.", "NPWP [NPWP_1]."),
+            ("012.345.678.9-012.345", "[NPWP_1]"),
             ("3174054501900003", "[NIK_1]"),
             ("327301 120389 0007", "[NIK_1]"),
             ("3471-1207-0692-0004", "[NIK_1]"),
@@ -489,6 +655,11 @@ mod tests {
             ("+62 812-3456-7890", "[PHONE_1]"),
             ("(021) 555-0123", "[PHONE_1]"),
             ("021-5550123", "[PHONE_1]"),
+            ("(0361) 555 0123", "[PHONE_1]"),
+            ("022 5550123", "[PHONE_1]"),
+            ("061-5550123", "[PHONE_1]"),
+            ("0812.3456.7890", "[PHONE_1]"),
+            ("NPWP: 0123.4567.8901.2345", "NPWP: [NPWP_1]"),
             ("+1 (415) 555-2671", "[PHONE_1]"),
             ("+44 20 7946 0958", "[PHONE_1]"),
             ("+123456789", "[PHONE_1]"),
@@ -526,6 +697,20 @@ mod tests {
         let mut vault = RedactionVault::new(&[]);
         assert_eq!(vault.redact("VA #98765432"), "VA #[ACCOUNT_1]");
         assert_eq!(vault.redact("rekening 021-5550123"), "rekening [ACCOUNT_2]");
+    }
+
+    #[test]
+    fn recognizes_labeled_values_with_different_separators_on_later_mentions() {
+        let labeled = "NPWP 0123.4567.8901.2345";
+        let plain = "0123456789012345";
+        let mut vault = RedactionVault::new(&[]);
+        vault.prepare([plain, labeled]);
+        assert_eq!(vault.redact(plain), "[NPWP_1]");
+        assert_eq!(vault.redact(labeled), "NPWP [NPWP_2]");
+        assert_eq!(
+            vault.restore("[NPWP_1] [NPWP_2]"),
+            format!("{plain} 0123.4567.8901.2345")
+        );
     }
 
     #[test]
@@ -582,6 +767,111 @@ mod tests {
         assert_eq!(
             vault.restore("[term_1] [phone_2] [PHONE_1] [PHONE_02] [PHONE_9]"),
             "name[TERM_2] 081234567890 [PHONE_1] [PHONE_02] [PHONE_9]"
+        );
+    }
+
+    #[test]
+    fn stream_prefix_restores_complete_placeholders_and_withholds_unsafe_brackets() {
+        let terms = ["Project Layar".to_owned()];
+        let mut vault = RedactionVault::new(&terms);
+        assert_eq!(
+            vault.redact("Call 0812-3456-7890 for Project Layar."),
+            "Call [PHONE_1] for [TERM_1]."
+        );
+        let full = "Call [PHONE_1] [1] for [term_1].";
+        let mut previous = String::new();
+        for (end, _) in full
+            .char_indices()
+            .skip(1)
+            .chain(std::iter::once((full.len(), '\0')))
+        {
+            let prefix = vault.restore_stream_prefix(&full[..end]);
+            assert!(
+                prefix.starts_with(&previous),
+                "{prefix:?} did not extend {previous:?}"
+            );
+            assert!(!prefix.contains("[PHONE"), "leaked placeholder: {prefix:?}");
+            assert!(!prefix.contains("[term"), "leaked placeholder: {prefix:?}");
+            previous = prefix;
+        }
+        assert_eq!(previous, "Call 0812-3456-7890 [1] for Project Layar.");
+        assert_eq!(vault.restore_stream_prefix("Call [PHONE_9] now"), "Call ");
+        assert_eq!(vault.restore_stream_prefix("Call [PHONE 1] now"), "Call ");
+        assert_eq!(vault.restore_stream_prefix("Call [PHONE_1 now"), "Call ");
+        assert_eq!(
+            vault.restore_stream_prefix("Call [PHONE_1] and [REDACTED]"),
+            "Call 0812-3456-7890 and "
+        );
+    }
+
+    #[test]
+    fn redacts_adjacent_numbers_across_delimiters_and_alphanumeric_prefixes() {
+        for (input, expected) in [
+            ("081234567890/081398765432", "[PHONE_1]/[PHONE_2]"),
+            ("081234567890,081398765432", "[PHONE_1],[PHONE_2]"),
+            ("3174054501900003,3174054501900004", "[NIK_1],[NIK_2]"),
+            ("WA1:081234567890", "WA1:[PHONE_1]"),
+        ] {
+            let mut vault = RedactionVault::new(&[]);
+            let masked = vault.redact(input);
+            assert_eq!(masked, expected, "{input}");
+            assert_eq!(vault.restore(&masked), input);
+        }
+    }
+
+    #[test]
+    fn redacts_emails_next_to_delimiters_markdown_ellipses_and_hyphen_suffixes() {
+        for (input, expected) in [
+            ("dina@example.org/budi@example.org", "[EMAIL_1]/[EMAIL_2]"),
+            ("dina@example.org|budi@example.org", "[EMAIL_1]|[EMAIL_2]"),
+            ("dina@example.org&budi@example.org", "[EMAIL_1]&[EMAIL_2]"),
+            ("`dina@example.org`", "`[EMAIL_1]`"),
+            ("**dina@example.org**", "**[EMAIL_1]**"),
+            ("Wait...dina@example.org", "Wait...[EMAIL_1]"),
+            ("...dina@example.org", "...[EMAIL_1]"),
+            ("..dina@example.org", "..[EMAIL_1]"),
+            ("dina@example.org...", "[EMAIL_1]..."),
+            ("dina@example.org..", "[EMAIL_1].."),
+            ("dina@example.org...next", "[EMAIL_1]...next"),
+            ("dina@example.org-note", "[EMAIL_1]-note"),
+        ] {
+            let mut vault = RedactionVault::new(&[]);
+            let masked = vault.redact(input);
+            assert_eq!(masked, expected, "{input}");
+            assert_eq!(vault.restore(&masked), input);
+        }
+    }
+
+    #[test]
+    fn redacts_indonesian_phone_variants_nik_precedence_and_dot_npwp_repeats() {
+        for (input, expected) in [
+            ("6281234567890", "[PHONE_1]"),
+            ("62812-3456-7890", "[PHONE_1]"),
+            ("62812.3456.7890", "[PHONE_1]"),
+            ("+62.812.3456.7890", "[PHONE_1]"),
+            ("0812 - 3456 - 7890", "[PHONE_1]"),
+            ("0215550123", "[PHONE_1]"),
+            ("03615550123", "[PHONE_1]"),
+            ("3174054501900006", "[NIK_1]"),
+        ] {
+            let mut vault = RedactionVault::new(&[]);
+            let masked = vault.redact(input);
+            assert_eq!(masked, expected, "{input}");
+            assert_eq!(vault.restore(&masked), input);
+        }
+
+        let labeled = "NPWP 0123.4567.8901.2345";
+        let repeat = "0123.4567.8901.2345";
+        let mut vault = RedactionVault::new(&[]);
+        vault.prepare([repeat, labeled]);
+        assert_eq!(vault.redact(repeat), "[NPWP_1]");
+        assert_eq!(vault.redact(labeled), "NPWP [NPWP_1]");
+        assert_eq!(vault.redact("17.12.2026"), "17.12.2026");
+
+        let mut single_pass = RedactionVault::new(&[]);
+        assert_eq!(
+            single_pass.redact("NPWP 0123.4567.8901.2345 dan 0123.4567.8901.2345"),
+            "NPWP [NPWP_1] dan [NPWP_1]"
         );
     }
 }

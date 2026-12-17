@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use crate::aec::{self, EchoCancel};
+use crate::aec::EchoCancel;
 use crate::asr::{AsrEngine, AsrOptions};
 use crate::audio;
 use crate::diarize::{Diarizer, Turn};
 use crate::dual;
-use crate::filters::is_hallucination;
+use crate::filters::clean_transcription;
 use crate::transcript::{
     AudioInfo, EngineInfo, FAILED_CLIP_TEXT, SCHEMA_VERSION, Segment, Transcript,
 };
@@ -20,15 +20,55 @@ use crate::{Error, Result};
 pub const OWNER_LABEL: &str = "Saya";
 
 #[derive(Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken(Arc<Cancellation>);
+
+#[derive(Default)]
+struct Cancellation {
+    flag: AtomicBool,
+    notify: tokio::sync::Notify,
+    children: Mutex<Vec<Weak<Cancellation>>>,
+}
 
 impl CancelToken {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.flag.store(true, Ordering::SeqCst);
+        self.0.notify.notify_waiters();
+        let children: Vec<_> = {
+            let mut guard = self.0.children.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|w| w.strong_count() > 0);
+            guard.iter().filter_map(Weak::upgrade).collect()
+        };
+        for child in children {
+            CancelToken(child).cancel();
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.flag.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn child(&self) -> Self {
+        let child = Self::default();
+        {
+            let mut guard = self.0.children.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|w| w.strong_count() > 0);
+            guard.push(Arc::downgrade(&child.0));
+        }
+        if self.is_cancelled() {
+            child.cancel();
+        }
+        child
+    }
+
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.0.flag
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        let notified = self.0.notify.notified();
+        if !self.is_cancelled() {
+            notified.await;
+        }
     }
 
     pub(crate) fn check(&self) -> Result<()> {
@@ -130,9 +170,7 @@ pub fn run(
             let progress = ClipProgress::new(clips.len(), on_event);
             (
                 transcribe(
-                    &main,
-                    &clips,
-                    system_label,
+                    &tasks(&main, &clips, false).collect::<Vec<_>>(),
                     engines.asr,
                     opts,
                     cancel,
@@ -156,40 +194,37 @@ pub fn run(
             mic.resize(len, 0.0);
             system.resize(len, 0.0);
             warn_if_too_long(audio::seconds(len), on_event);
-            let owner_speech = {
-                let cleaned = if opts.echo == EchoCancel::Off {
-                    None
-                } else {
-                    on_event(Event::Stage("echo"));
-                    Some(aec::cancel_echo(&mic, &system, opts.echo, cancel)?)
-                };
+            let owner_speech = if opts.echo == EchoCancel::Off {
                 on_event(Event::Stage("vad"));
-                engines.vad.regions(cleaned.as_deref().unwrap_or(&mic))?
+                engines.vad.regions(&mic)?
+            } else {
+                on_event(Event::Stage("echo"));
+                engines
+                    .vad
+                    .regions_with_echo(&mic, &system, opts.echo, cancel)?
             };
             cancel.check()?;
             let system_clips = diarized_clips(&system, engines, opts, cancel, on_event)?;
             let mic_clips = owner_clips(&owner_speech, &mic, opts);
             let progress = ClipProgress::new(system_clips.len() + mic_clips.len(), on_event);
-            let from_system = transcribe(
-                &system,
-                &system_clips,
-                system_label,
-                engines.asr,
-                opts,
-                cancel,
-                &tally,
-                &progress,
-            )?;
-            let from_mic = transcribe(
-                &mic,
-                &mic_clips,
-                |_| OWNER_LABEL.to_owned(),
-                engines.asr,
-                opts,
-                cancel,
-                &tally,
-                &progress,
-            )?;
+            let transcribe = |work: &[ClipTask<'_>]| {
+                transcribe(work, engines.asr, opts, cancel, &tally, &progress)
+            };
+            let (from_mic, from_system) = if opts.concurrency <= 1 {
+                let from_system =
+                    transcribe(&tasks(&system, &system_clips, false).collect::<Vec<_>>())?;
+                drop(system);
+                let from_mic = transcribe(&tasks(&mic, &mic_clips, true).collect::<Vec<_>>())?;
+                (from_mic, from_system)
+            } else {
+                let mut work: Vec<_> = tasks(&system, &system_clips, false)
+                    .chain(tasks(&mic, &mic_clips, true))
+                    .collect();
+                work.sort_by(|a, b| a.clip.start.total_cmp(&b.clip.start));
+                transcribe(&work)?
+                    .into_iter()
+                    .partition(|segment| segment.speaker == OWNER_LABEL)
+            };
             (
                 dual::merge(dual::remove_echo(from_mic, &from_system), from_system),
                 audio::seconds(len),
@@ -250,8 +285,28 @@ fn diarized_clips(
     ))
 }
 
-fn system_label(clip: &Clip) -> String {
-    format!("spk{}", clip.speaker)
+struct ClipTask<'a> {
+    clip: Clip,
+    samples: &'a [f32],
+    owner: bool,
+}
+
+impl ClipTask<'_> {
+    fn label(&self) -> String {
+        if self.owner {
+            OWNER_LABEL.to_owned()
+        } else {
+            format!("spk{}", self.clip.speaker)
+        }
+    }
+}
+
+fn tasks<'a>(pcm: &'a [f32], clips: &'a [Clip], owner: bool) -> impl Iterator<Item = ClipTask<'a>> {
+    clips.iter().map(move |&clip| ClipTask {
+        clip,
+        samples: audio::slice(pcm, clip.start, clip.end),
+        owner,
+    })
 }
 
 fn owner_clips(speech: &[Speech], pcm: &[f32], opts: &Options) -> Vec<Clip> {
@@ -295,7 +350,7 @@ struct Tally {
 impl Tally {
     fn fail(&self, e: Error) {
         self.failed.fetch_add(1, Ordering::SeqCst);
-        *self.last_error.lock().unwrap() = Some(e);
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
     }
 
     fn hopeless(&self) -> bool {
@@ -306,25 +361,21 @@ impl Tally {
     fn take_error(&self) -> Error {
         self.last_error
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .take()
             .unwrap_or_else(|| Error::Asr("no clip could be transcribed".into()))
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn transcribe(
-    pcm: &[f32],
-    clips: &[Clip],
-    label: impl Fn(&Clip) -> String,
+    clips: &[ClipTask<'_>],
     asr: &dyn AsrEngine,
     opts: &Options,
     cancel: &CancelToken,
     tally: &Tally,
     progress: &ClipProgress<'_>,
 ) -> Result<Vec<Segment>> {
-    let run_clip =
-        |clip: &Clip| asr.transcribe(audio::slice(pcm, clip.start, clip.end), &opts.asr, cancel);
+    let run_cancel = cancel.child();
     let next = AtomicUsize::new(0);
     let texts: Mutex<Vec<Option<String>>> = Mutex::new(vec![None; clips.len()]);
     let stop: Mutex<Option<Error>> = Mutex::new(None);
@@ -333,32 +384,38 @@ fn transcribe(
         for _ in 0..workers {
             scope.spawn(|| {
                 loop {
-                    if cancel.is_cancelled() || stop.lock().unwrap().is_some() {
+                    if run_cancel.is_cancelled()
+                        || stop.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                    {
                         return;
                     }
                     let i = next.fetch_add(1, Ordering::SeqCst);
                     let Some(clip) = clips.get(i) else { return };
-                    let text = match run_clip(clip) {
+                    let text = match asr.transcribe(clip.samples, &opts.asr, &run_cancel) {
                         Ok(text) => {
                             tally.succeeded.fetch_add(1, Ordering::SeqCst);
                             Some(text)
                         }
                         Err(e) if e.ends_run() => {
-                            stop.lock().unwrap().get_or_insert(e);
+                            stop.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_or_insert(e);
+                            run_cancel.cancel();
                             return;
                         }
                         Err(e) => {
                             tally.fail(e);
                             if tally.hopeless() {
                                 stop.lock()
-                                    .unwrap()
+                                    .unwrap_or_else(|e| e.into_inner())
                                     .get_or_insert_with(|| tally.take_error());
+                                run_cancel.cancel();
                                 return;
                             }
                             None
                         }
                     };
-                    let mut slots = texts.lock().unwrap();
+                    let mut slots = texts.lock().unwrap_or_else(|e| e.into_inner());
                     slots[i] = text;
                     let finished = progress.done.fetch_add(1, Ordering::SeqCst) + 1;
                     (progress.emit)(Event::Clips {
@@ -369,18 +426,19 @@ fn transcribe(
             });
         }
     });
-    if let Some(e) = stop.into_inner().unwrap() {
+    cancel.check()?;
+    if let Some(e) = stop.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(e);
     }
-    cancel.check()?;
-    let mut texts = texts.into_inner().unwrap();
+    run_cancel.check()?;
+    let mut texts = texts.into_inner().unwrap_or_else(|e| e.into_inner());
     let mut failing = 0;
     for (clip, slot) in clips.iter().zip(&mut texts) {
         if slot.is_some() || failing >= GIVE_UP_AFTER {
             continue;
         }
         cancel.check()?;
-        match run_clip(clip) {
+        match asr.transcribe(clip.samples, &opts.asr, cancel) {
             Ok(text) => {
                 failing = 0;
                 tally.failed.fetch_sub(1, Ordering::SeqCst);
@@ -390,7 +448,7 @@ fn transcribe(
             Err(e) if e.ends_run() => return Err(e),
             Err(e) => {
                 failing += 1;
-                *tally.last_error.lock().unwrap() = Some(e);
+                *tally.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
             }
         }
     }
@@ -398,13 +456,13 @@ fn transcribe(
     Ok(clips
         .iter()
         .zip(texts)
-        .filter_map(|(clip, text)| {
+        .filter_map(|(task, text)| {
+            let clip = task.clip;
             let Some(text) = text else {
-                return Some(Segment::failed(label(clip), clip.start, clip.end));
+                return Some(Segment::failed(task.label(), clip.start, clip.end));
             };
-            let text = text.trim().to_owned();
-            (!is_hallucination(&text)).then(|| Segment {
-                speaker: label(clip),
+            clean_transcription(&text).map(|text| Segment {
+                speaker: task.label(),
                 start: clip.start,
                 end: clip.end,
                 text,
@@ -1064,5 +1122,24 @@ mod tests {
         .unwrap();
         assert_eq!(serial.segments, parallel.segments);
         assert_eq!(serial.segments.len(), 10);
+    }
+
+    #[test]
+    fn fatal_error_cancels_sibling_workers_without_cancelling_caller_token() {
+        let asr = Counting(AtomicUsize::new(0), |cancel| {
+            static ENTERED: AtomicUsize = AtomicUsize::new(0);
+            if ENTERED.fetch_add(1, Ordering::SeqCst) == 0 {
+                cancel.sleep(Duration::from_secs(10))?;
+                Ok("slow".into())
+            } else {
+                Err(Error::Refused("HTTP 401".into()))
+            }
+        });
+        let caller = CancelToken::default();
+        let started = Instant::now();
+        let (result, _) = ten_clips(&asr, 2, &caller);
+        assert!(matches!(result, Err(Error::Refused(_))), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!caller.is_cancelled());
     }
 }

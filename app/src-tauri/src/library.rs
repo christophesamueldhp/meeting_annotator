@@ -138,8 +138,11 @@ pub enum PassEnd {
 
 pub fn audio_due_at(meta: &Meta, retention: Retention) -> Option<u64> {
     let days = retention.days()?;
-    meta.can_transcribe()
-        .then(|| meta.created_at + days * SECONDS_PER_DAY)
+    if !meta.can_transcribe() {
+        return None;
+    }
+    meta.created_at
+        .checked_add(days.saturating_mul(SECONDS_PER_DAY))
 }
 
 fn audio_in_use(status: Status) -> bool {
@@ -229,10 +232,79 @@ impl MeetingAnnotations {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum FileStamp {
+    Missing,
+    Present {
+        modified: SystemTime,
+        len: u64,
+        #[cfg(unix)]
+        identity: (u64, u64, i64, i64),
+    },
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::Missing),
+            Err(e) => return Err(e),
+        };
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self::Present {
+            modified: meta.modified()?,
+            len: meta.len(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+struct CachedFile<T> {
+    stamp: FileStamp,
+    value: T,
+}
+
+fn read_cached<T: Clone>(
+    cache: &mut HashMap<String, CachedFile<T>>,
+    id: &str,
+    path: &Path,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let stamp = FileStamp::read(path).ok();
+    if let Some(cached) = cache.get(id)
+        && stamp.as_ref() == Some(&cached.stamp)
+    {
+        return Ok(cached.value.clone());
+    }
+    cache.remove(id);
+    let value = read()?;
+    if let Some(stamp) = stamp
+        && FileStamp::read(path).is_ok_and(|current| current == stamp)
+    {
+        cache.insert(
+            id.to_owned(),
+            CachedFile {
+                stamp,
+                value: value.clone(),
+            },
+        );
+    }
+    Ok(value)
+}
+
+#[derive(Default)]
+struct ListCache {
+    metadata: HashMap<String, CachedFile<Meta>>,
+    annotation_counts: HashMap<String, CachedFile<Option<usize>>>,
+}
+
 #[derive(Clone)]
 pub struct Library {
     root: PathBuf,
     lock: Arc<Mutex<()>>,
+    cache: Arc<Mutex<ListCache>>,
 }
 
 impl Library {
@@ -240,6 +312,7 @@ impl Library {
         Self {
             root: root.into(),
             lock: Arc::new(Mutex::new(())),
+            cache: Arc::default(),
         }
     }
 
@@ -295,6 +368,23 @@ impl Library {
             original_name,
             status,
             |_| Ok(()),
+        )
+    }
+
+    pub fn import_audio(
+        &self,
+        title: &str,
+        audio_ext: &str,
+        original_name: Option<String>,
+        copy: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Meta> {
+        self.create_with(
+            title,
+            Source::Imported,
+            Some(audio_ext),
+            original_name,
+            Status::Queued,
+            |meta| copy(&self.audio_path(meta)),
         )
     }
 
@@ -392,22 +482,39 @@ impl Library {
     }
 
     pub fn list(&self) -> Result<Vec<Meta>> {
-        let Ok(entries) = fs::read_dir(&self.root) else {
-            return Ok(Vec::new());
-        };
-        let mut out: Vec<Meta> = entries
+        let ids: HashSet<String> = fs::read_dir(&self.root)
+            .into_iter()
             .flatten()
-            .filter_map(|e| self.load(&e.file_name().to_string_lossy()).ok())
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+        let mut cache = crate::lock(&self.cache);
+        cache.metadata.retain(|id, _| ids.contains(id));
+        cache.annotation_counts.retain(|id, _| ids.contains(id));
+        let mut out: Vec<Meta> = ids
+            .iter()
+            .filter_map(|id| self.load_cached(id, &mut cache).ok())
             .collect();
         out.sort_by_key(|m| std::cmp::Reverse(m.id.parse::<u64>().unwrap_or(0)));
         Ok(out)
     }
 
     pub fn load(&self, id: &str) -> Result<Meta> {
+        self.load_cached(id, &mut crate::lock(&self.cache))
+    }
+
+    fn load_cached(&self, id: &str, cache: &mut ListCache) -> Result<Meta> {
         let path = self.dir(id)?.join(META);
-        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        read_cached(&mut cache.metadata, id, &path, || {
+            Self::read_meta(id, &path)
+        })
+    }
+
+    fn read_meta(id: &str, path: &Path) -> Result<Meta> {
+        let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         let meta: Meta =
             serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        ensure!(meta.id == id, "meeting id does not match its directory");
         let names = Some(&meta.audio_file)
             .filter(|name| !name.is_empty())
             .into_iter()
@@ -429,7 +536,9 @@ impl Library {
         write_atomic(
             &self.dir(&meta.id)?.join(META),
             serde_json::to_string_pretty(meta)?.as_bytes(),
-        )
+        )?;
+        crate::lock(&self.cache).metadata.remove(&meta.id);
+        Ok(())
     }
 
     fn update(&self, id: &str, f: impl FnOnce(&mut Meta)) -> Result<Meta> {
@@ -543,6 +652,19 @@ impl Library {
         self.save_transcript_locked(id, t)
     }
 
+    pub(crate) fn save_final_transcript(&self, id: &str, t: &Transcript) -> Result<()> {
+        let _guard = crate::lock(&self.lock);
+        let mut meta = self.load(id)?;
+        let staged = stage_atomic(&self.dir(id)?.join(TRANSCRIPT), t.to_json().as_bytes())?;
+        self.mark_notes_outdated_locked(id)?;
+        meta.speaker_strip = None;
+        meta.speaker_names.clear();
+        self.save_locked(&meta)?;
+        staged.commit()?;
+        self.cache_strip(&mut meta, &speaker_strip(t, STRIP_BUCKETS));
+        Ok(())
+    }
+
     fn save_transcript_locked(&self, id: &str, t: &Transcript) -> Result<()> {
         let mut meta = self.load(id)?;
         let strip = speaker_strip(t, STRIP_BUCKETS);
@@ -650,6 +772,19 @@ impl Library {
         self.save_notes_locked(id, &stored)
     }
 
+    pub(crate) fn annotation_mark_count(&self, id: &str) -> Result<Option<usize>> {
+        let path = self.dir(id)?.join(ANNOTATIONS);
+        read_cached(
+            &mut crate::lock(&self.cache).annotation_counts,
+            id,
+            &path,
+            || {
+                let annotations = self.load_annotations(id)?;
+                Ok((!annotations.is_empty()).then(|| annotations.mark_count()))
+            },
+        )
+    }
+
     pub fn load_annotations(&self, id: &str) -> Result<MeetingAnnotations> {
         let path = self.dir(id)?.join(ANNOTATIONS);
         let text = match fs::read_to_string(&path) {
@@ -669,16 +804,28 @@ impl Library {
     ) -> Result<MeetingAnnotations> {
         let _guard = crate::lock(&self.lock);
         self.load(id)?;
-        self.save_annotations_locked(id, annotations)?;
-        Ok(annotations.clone())
+        let mut to_save = annotations.clone();
+        if self.dir(id)?.join(ANNOTATIONS).exists()
+            && let Ok(existing) = self.load_annotations(id)
+        {
+            to_save.completed_actions = existing.completed_actions;
+        }
+        self.save_annotations_locked(id, &to_save)?;
+        Ok(to_save)
     }
 
-    pub fn toggle_meeting_action(&self, id: &str, action_key: String) -> Result<MeetingAnnotations> {
+    pub fn toggle_meeting_action(
+        &self,
+        id: &str,
+        action_key: String,
+    ) -> Result<MeetingAnnotations> {
         let _guard = crate::lock(&self.lock);
         self.load(id)?;
         let mut annotations = self.load_annotations(id)?;
         if annotations.completed_actions.contains(&action_key) {
-            annotations.completed_actions.retain(|key| key != &action_key);
+            annotations
+                .completed_actions
+                .retain(|key| key != &action_key);
         } else {
             annotations.completed_actions.push(action_key);
         }
@@ -688,12 +835,17 @@ impl Library {
 
     fn save_annotations_locked(&self, id: &str, annotations: &MeetingAnnotations) -> Result<()> {
         let json = serde_json::to_string_pretty(annotations)?;
-        write_atomic(&self.dir(id)?.join(ANNOTATIONS), json.as_bytes())
+        write_atomic(&self.dir(id)?.join(ANNOTATIONS), json.as_bytes())?;
+        crate::lock(&self.cache).annotation_counts.remove(id);
+        Ok(())
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
         let _guard = crate::lock(&self.lock);
         fs::remove_dir_all(self.dir(id)?)?;
+        let mut cache = crate::lock(&self.cache);
+        cache.metadata.remove(id);
+        cache.annotation_counts.remove(id);
         Ok(())
     }
 
@@ -703,6 +855,9 @@ impl Library {
             && self.load_annotations(id).is_ok_and(|data| data.is_empty());
         if empty {
             fs::remove_dir_all(self.dir(id)?)?;
+            let mut cache = crate::lock(&self.cache);
+            cache.metadata.remove(id);
+            cache.annotation_counts.remove(id);
         }
         Ok(empty)
     }
@@ -745,13 +900,23 @@ impl Library {
         due
     }
 
+    #[cfg(test)]
     pub fn delete_due_audio(&self, settings: &Settings, now: u64) -> Vec<Meta> {
+        self.delete_due_audio_with(settings, now, |id| self.delete_audio(id))
+    }
+
+    pub(crate) fn delete_due_audio_with(
+        &self,
+        settings: &Settings,
+        now: u64,
+        delete: impl Fn(&str) -> Result<Meta>,
+    ) -> Vec<Meta> {
         if !settings.retention_notice_answered {
             return Vec::new();
         }
         self.audio_due(settings.retention, now)
             .iter()
-            .filter_map(|m| match self.delete_audio(&m.id) {
+            .filter_map(|m| match delete(&m.id) {
                 Ok(meta) => Some(meta),
                 Err(_) => {
                     crate::log::warn(&format!("deleting the audio of meeting {} failed", m.id));
@@ -762,17 +927,26 @@ impl Library {
     }
 
     pub fn audio_due_counts(&self, now: u64) -> BTreeMap<Retention, usize> {
-        [
-            Retention::Days7,
-            Retention::Days30,
-            Retention::Days90,
-            Retention::Never,
-        ]
-        .into_iter()
-        .map(|r| (r, self.audio_due(r, now).len()))
-        .collect()
+        let mut counts = BTreeMap::from([
+            (Retention::Days7, 0),
+            (Retention::Days30, 0),
+            (Retention::Days90, 0),
+            (Retention::Never, 0),
+        ]);
+        for meta in self.list().unwrap_or_default() {
+            if audio_in_use(meta.status) || !matches!(self.load_transcript(&meta.id), Ok(Some(_))) {
+                continue;
+            }
+            for (retention, count) in &mut counts {
+                if audio_due_at(&meta, *retention).is_some_and(|at| now >= at) {
+                    *count += 1;
+                }
+            }
+        }
+        counts
     }
 
+    #[cfg(test)]
     pub fn answer_retention_notice(
         &self,
         settings_path: &Path,
@@ -803,11 +977,21 @@ impl Library {
             let result = match meta.status {
                 Status::Recording => {
                     let repaired = repair_wav(&self.audio_path(&meta));
-                    let system_kept = self
-                        .system_audio_path(&meta)
-                        .is_none_or(|p| repair_wav(&p).is_ok_and(|d| d > 0.0) && has_sound(&p));
+                    let (system_kept, system_duration) = match self.system_audio_path(&meta) {
+                        None => (true, 0.0),
+                        Some(p) => match repair_wav(&p) {
+                            Ok(d) if d > 0.0 && has_sound(&p) => (true, d),
+                            _ => (false, 0.0),
+                        },
+                    };
                     let end = match repaired {
-                        Ok(duration_s) => RecordingEnd::Recovered { duration_s },
+                        Ok(mic_duration) => RecordingEnd::Recovered {
+                            duration_s: if system_kept {
+                                mic_duration.max(system_duration)
+                            } else {
+                                mic_duration
+                            },
+                        },
                         Err(e) => {
                             RecordingEnd::Failed(format!("Recording could not be recovered: {e}"))
                         }
@@ -829,16 +1013,38 @@ impl Library {
         Ok(())
     }
 
+    pub fn move_transcript_segment(
+        &self,
+        id: &str,
+        index: usize,
+        label: Option<&str>,
+    ) -> Result<()> {
+        self.edit_transcript_with(id, |meta, transcript| {
+            move_segment(transcript, index, label, &meta.speaker_names)
+        })?;
+        Ok(())
+    }
+
     pub fn edit_transcript(
         &self,
         id: &str,
         edit: impl FnOnce(&mut Transcript) -> Result<()>,
     ) -> Result<Transcript> {
+        self.edit_transcript_with(id, |_, transcript| edit(transcript))
+    }
+
+    fn edit_transcript_with(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&Meta, &mut Transcript) -> Result<()>,
+    ) -> Result<Transcript> {
         let _guard = crate::lock(&self.lock);
+        let meta = self.load(id)?;
         let mut t = self
             .load_transcript(id)?
             .context("this meeting has no transcript yet")?;
-        edit(&mut t)?;
+        edit(&meta, &mut t)?;
+        self.mark_notes_outdated_locked(id)?;
         self.save_transcript_locked(id, &t)?;
         Ok(t)
     }
@@ -924,7 +1130,11 @@ impl Library {
             .transpose()?;
         let notes_write = self.stage_outdated_notes(id, Some(indices))?;
         self.save_transcript_locked(id, &transcript)?;
-        for write in [annotations_write, notes_write].into_iter().flatten() {
+        if let Some(write) = annotations_write {
+            write.commit()?;
+            crate::lock(&self.cache).annotation_counts.remove(id);
+        }
+        if let Some(write) = notes_write {
             write.commit()?;
         }
         Ok(())
@@ -1128,8 +1338,7 @@ pub fn speaker_strip(t: &Transcript, buckets: usize) -> Vec<Option<u8>> {
         .collect()
 }
 
-pub fn named(meta: &Meta, t: &Transcript) -> Transcript {
-    let mut t = t.clone();
+pub fn named(meta: &Meta, mut t: Transcript) -> Transcript {
     for seg in &mut t.segments {
         seg.speaker = display_name(meta, &seg.speaker);
     }
@@ -1140,27 +1349,67 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     stage_atomic(path, bytes)?.commit()
 }
 
-struct AtomicWrite {
+pub(crate) struct AtomicWrite {
     temp: PathBuf,
     target: PathBuf,
 }
 
 impl AtomicWrite {
-    fn commit(self) -> Result<()> {
+    pub(crate) fn create(path: &Path) -> Result<(Self, File)> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = path.file_name().context("missing output filename")?;
+        loop {
+            let mut temp_name = name.to_os_string();
+            let next = NEXT.fetch_add(1, Ordering::Relaxed);
+            temp_name.push(format!(".{}.{next}.tmp", std::process::id()));
+            let temp = path.with_file_name(temp_name);
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+            {
+                Ok(file) => {
+                    return Ok((
+                        Self {
+                            temp,
+                            target: path.to_owned(),
+                        },
+                        file,
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    pub(crate) fn commit(self) -> Result<()> {
         fs::rename(&self.temp, &self.target)?;
         Ok(())
     }
 }
 
+impl Drop for AtomicWrite {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.temp);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_STAGE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 fn stage_atomic(path: &Path, bytes: &[u8]) -> Result<AtomicWrite> {
-    let tmp = path.with_extension("json.tmp");
-    let mut file = File::create(&tmp)?;
+    #[cfg(test)]
+    if FAIL_STAGE.with(|fail| fail.borrow().as_deref() == Some(path)) {
+        bail!("write failed for {}", path.display());
+    }
+    let (write, mut file) = AtomicWrite::create(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    Ok(AtomicWrite {
-        temp: tmp,
-        target: path.to_owned(),
-    })
+    Ok(write)
 }
 
 #[cfg(test)]
@@ -1397,7 +1646,6 @@ pub(crate) mod tests {
         let old = aged(&lib, Status::Ready, 8, true);
         let preferences = Settings {
             asr_lang: "en".into(),
-            glossary: vec!["Budi".into()],
             mic_device: Some("Microphone".into()),
             ..Settings::default()
         };
@@ -1502,6 +1750,69 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn unchanged_files_reuse_cached_values() {
+        let (dir, _) = lib();
+        let path = dir.path().join("cached.json");
+        fs::write(&path, "value").unwrap();
+        let mut cache = HashMap::new();
+        assert_eq!(read_cached(&mut cache, "1", &path, || Ok(23)).unwrap(), 23);
+        assert_eq!(
+            read_cached(&mut cache, "1", &path, || panic!("unchanged file was read")).unwrap(),
+            23
+        );
+        fs::write(&path, "longer value").unwrap();
+        assert_eq!(read_cached(&mut cache, "1", &path, || Ok(24)).unwrap(), 24);
+    }
+
+    #[test]
+    fn cached_lists_follow_library_mutations_and_disk_edits() {
+        let (_dir, lib) = lib();
+        let meta = lib
+            .create("Draft", Source::Recorded, "wav", None, Status::Recording)
+            .unwrap();
+        let id = &meta.id;
+        assert_eq!(lib.list().unwrap(), std::slice::from_ref(&meta));
+        assert_eq!(lib.annotation_mark_count(id).unwrap(), None);
+
+        lib.rename(id, "Planning").unwrap();
+        lib.set_tags(id, &["work".into()]).unwrap();
+        let ready = lib
+            .recording_ended(id, false, RecordingEnd::Recovered { duration_s: 1.0 })
+            .unwrap();
+        assert_eq!(lib.list().unwrap(), std::slice::from_ref(&ready));
+        assert_eq!(ready.title, "Planning");
+        assert_eq!(ready.tags, ["work"]);
+        assert_eq!(ready.status, Status::Recovered);
+
+        let annotation = MeetingAnnotations {
+            scratchpad: "Agenda".into(),
+            ..MeetingAnnotations::default()
+        };
+        lib.save_annotations(id, &annotation).unwrap();
+        assert_eq!(lib.annotation_mark_count(id).unwrap(), Some(0));
+
+        let mut external = ready.clone();
+        external.title = "External".into();
+        let folder = lib.dir(id).unwrap();
+        let external_meta = serde_json::to_vec_pretty(&external).unwrap();
+        write_atomic(&folder.join(META), &external_meta).unwrap();
+        assert_eq!(lib.list().unwrap(), [external]);
+        fs::write(
+            folder.join(ANNOTATIONS),
+            r#"{"liveMarkers":[{"id":"1","time":0,"tag":"key","label":"","createdAt":0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(lib.annotation_mark_count(id).unwrap(), Some(1));
+        fs::remove_file(folder.join(ANNOTATIONS)).unwrap();
+        assert_eq!(lib.annotation_mark_count(id).unwrap(), None);
+
+        lib.delete(id).unwrap();
+        assert!(lib.list().unwrap().is_empty());
+        let cache = crate::lock(&lib.cache);
+        assert!(cache.metadata.is_empty() && cache.annotation_counts.is_empty());
+    }
+
+    #[test]
     fn create_list_load_delete() {
         let (_d, lib) = lib();
         let a = lib
@@ -1537,6 +1848,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rejects_a_metadata_id_that_differs_from_its_folder() {
+        let (_dir, lib) = lib();
+        let mut meta = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let id = std::mem::replace(&mut meta.id, "../elsewhere".into());
+        fs::write(
+            lib.dir(&id).unwrap().join(META),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+        assert!(lib.load(&id).is_err());
+        assert!(lib.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn staged_writes_have_unique_names_and_clean_up_when_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("data.json");
+        let first = stage_atomic(&target, b"first").unwrap();
+        let second = stage_atomic(&target, b"second").unwrap();
+        assert_ne!(first.temp, second.temp);
+        drop(first);
+        second.commit().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn saves_atomically_and_ignores_leftover_temp_files() {
         let (_d, lib) = lib();
         let m = lib
@@ -1545,7 +1885,10 @@ pub(crate) mod tests {
         std::fs::write(lib.root().join(&m.id).join("meta.json.tmp"), "{broken").unwrap();
         let m2 = lib.update(&m.id, |m| m.title = "Renamed".into()).unwrap();
         assert_eq!(lib.load(&m.id).unwrap(), m2);
-        assert!(!lib.root().join(&m.id).join("meta.json.tmp").exists());
+        assert_eq!(
+            fs::read_to_string(lib.root().join(&m.id).join("meta.json.tmp")).unwrap(),
+            "{broken"
+        );
         std::fs::create_dir(lib.root().join("not-a-meeting")).unwrap();
         assert_eq!(lib.list().unwrap().len(), 1);
     }
@@ -1757,7 +2100,7 @@ pub(crate) mod tests {
                 },
             ]
         );
-        let named = named(&m, &t);
+        let named = named(&m, t.clone());
         assert_eq!(named.segments[0].speaker, "Budi");
         assert_eq!(named.segments[1].speaker, "Speaker 1");
         let m = lib.rename_speaker(&m.id, "spk1", " ").unwrap();
@@ -2065,7 +2408,7 @@ pub(crate) mod tests {
         };
         lib.save_annotations(&m.id, &annotations).unwrap();
         let notes = lib.edit_notes(&m.id, cited_notes(vec![1])).unwrap();
-        fs::create_dir(lib.dir(&m.id).unwrap().join("notes.json.tmp")).unwrap();
+        FAIL_STAGE.with(|fail| fail.replace(Some(lib.dir(&m.id).unwrap().join(NOTES))));
 
         assert!(lib.split_segment(&m.id, 0, 5).is_err());
         assert_eq!(lib.load_transcript(&m.id).unwrap(), Some(t));
@@ -2081,8 +2424,7 @@ pub(crate) mod tests {
             .unwrap();
         let before = transcript(&["spk0", "spk1"]);
         lib.save_transcript(&meta.id, &before).unwrap();
-        let temporary_file = lib.root().join(&meta.id).join("transcript.json.tmp");
-        fs::create_dir(&temporary_file).unwrap();
+        FAIL_STAGE.with(|fail| fail.replace(Some(lib.dir(&meta.id).unwrap().join(TRANSCRIPT))));
 
         let replacement = transcript(&["spk0", "spk0"]);
         assert!(lib.save_transcript(&meta.id, &replacement).is_err());
@@ -2681,5 +3023,119 @@ pub(crate) mod tests {
         assert_eq!(audio_due_at(&m, Retention::Never), None);
         let deleted = lib.delete_audio(&m.id).unwrap();
         assert_eq!(audio_due_at(&deleted, Retention::Days7), None);
+
+        let mut max_time = m.clone();
+        max_time.created_at = u64::MAX;
+        assert_eq!(audio_due_at(&max_time, Retention::Days7), None);
+    }
+
+    #[test]
+    fn audio_due_counts_ignores_unreadable_transcripts() {
+        let (_d, lib) = lib();
+        let unreadable = aged(&lib, Status::Ready, 40, true);
+        fs::write(lib.root().join(&unreadable.id).join(TRANSCRIPT), "{").unwrap();
+        let counts = lib.audio_due_counts(NOW);
+        assert!(counts.values().all(|&count| count == 0));
+    }
+
+    #[test]
+    fn save_annotations_preserves_toggled_actions_after_initial_file_exists() {
+        let (_d, lib) = lib();
+        let m = lib
+            .create("T", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let initial = MeetingAnnotations {
+            completed_actions: vec!["legacy".into()],
+            scratchpad: "Initial".into(),
+            ..Default::default()
+        };
+        assert_eq!(lib.save_annotations(&m.id, &initial).unwrap(), initial);
+        lib.toggle_meeting_action(&m.id, "toggled".into()).unwrap();
+
+        let stale = MeetingAnnotations {
+            completed_actions: vec![],
+            scratchpad: "Updated scratchpad".into(),
+            ..Default::default()
+        };
+        let saved = lib.save_annotations(&m.id, &stale).unwrap();
+        assert_eq!(saved.scratchpad, "Updated scratchpad");
+        assert_eq!(saved.completed_actions, ["legacy", "toggled"]);
+        assert_eq!(lib.load_annotations(&m.id).unwrap(), saved);
+    }
+
+    #[test]
+    fn library_mutations_invalidate_cache_entries() {
+        let (_d, lib) = lib();
+        let m = lib.create_recording("One", false, true).unwrap();
+        let _ = lib.load(&m.id).unwrap();
+        let _ = lib.annotation_mark_count(&m.id).unwrap();
+        assert!(crate::lock(&lib.cache).metadata.contains_key(&m.id));
+        assert!(
+            crate::lock(&lib.cache)
+                .annotation_counts
+                .contains_key(&m.id)
+        );
+
+        lib.rename(&m.id, "Two").unwrap();
+        assert!(!crate::lock(&lib.cache).metadata.contains_key(&m.id));
+        assert_eq!(lib.load(&m.id).unwrap().title, "Two");
+
+        lib.save_annotations(
+            &m.id,
+            &MeetingAnnotations {
+                scratchpad: "Note".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !crate::lock(&lib.cache)
+                .annotation_counts
+                .contains_key(&m.id)
+        );
+        assert_eq!(lib.annotation_mark_count(&m.id).unwrap(), Some(0));
+
+        lib.delete(&m.id).unwrap();
+        assert!(!crate::lock(&lib.cache).metadata.contains_key(&m.id));
+        assert!(
+            !crate::lock(&lib.cache)
+                .annotation_counts
+                .contains_key(&m.id)
+        );
+
+        let empty = lib.create_recording("Empty", false, true).unwrap();
+        let _ = lib.load(&empty.id).unwrap();
+        let _ = lib.annotation_mark_count(&empty.id).unwrap();
+        assert!(lib.discard_empty_recording(&empty.id).unwrap());
+        assert!(!crate::lock(&lib.cache).metadata.contains_key(&empty.id));
+        assert!(
+            !crate::lock(&lib.cache)
+                .annotation_counts
+                .contains_key(&empty.id)
+        );
+    }
+
+    #[test]
+    fn crash_recovery_uses_max_of_mic_and_kept_system_duration() {
+        let (_d, lib) = lib();
+        let m = lib.create_recording("Online", true, true).unwrap();
+        let mic = lib.audio_path(&m);
+        let sys = lib.system_audio_path(&m).unwrap();
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        for path in [&mic, &sys] {
+            let mut w = hound::WavWriter::create(path, spec).unwrap();
+            w.write_sample(100i16).unwrap();
+            w.finalize().unwrap();
+        }
+        lib.recover_after_crash(|path| Ok(if path == sys { 9.5 } else { 3.0 }))
+            .unwrap();
+        let recovered = lib.load(&m.id).unwrap();
+        assert_eq!(recovered.status, Status::Recovered);
+        assert_eq!(recovered.duration_s, 9.5);
     }
 }

@@ -1,7 +1,9 @@
 import hashlib
 import json
+import shutil
 import subprocess
 import tarfile
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -61,12 +63,15 @@ def download_file(url: str, dest: Path) -> None:
     cmd = ["curl", "--location", "--fail", "--silent", "--show-error", "--http1.1",
            "--retry", "10", "--retry-delay", "5",
            "--speed-limit", "10240", "--speed-time", "60",
-           "--continue-at", "-", "--output", str(part), url]
+           "--continue-at", "-", "--output", str(part), "--", url]
     for attempt in range(DOWNLOAD_ATTEMPTS):
-        # curl's own --retry skips some errors (e.g. dropped streams); each rerun resumes the .part file
+        prev_size = part.stat().st_size if part.exists() else -1
         if subprocess.run(cmd).returncode == 0:
             part.replace(dest)
             return
+        cur_size = part.stat().st_size if part.exists() else -1
+        if part.exists() and (attempt >= 1 or (prev_size >= 0 and cur_size <= prev_size)):
+            part.unlink()
         print(f"download interrupted (attempt {attempt + 1}/{DOWNLOAD_ATTEMPTS}), resuming", flush=True)
     raise RuntimeError(f"download failed after {DOWNLOAD_ATTEMPTS} attempts: {url}")
 
@@ -96,8 +101,18 @@ def ensure_model(key: str, models_dir: Path = MODELS_DIR, lock_path: Path = MODE
             dest.unlink()
             raise ChecksumError(f"{f.dest}: sha256 {digest} does not match pinned {pinned}")
         if f.extract_to and not (models_dir / f.extract_to).exists():
-            with tarfile.open(dest) as tar:
-                tar.extractall(models_dir, filter="data")
+            target = models_dir / f.extract_to
+            target.parent.mkdir(parents=True, exist_ok=True)
+            stage = Path(tempfile.mkdtemp(dir=target.parent, prefix=f".{target.name}."))
+            try:
+                with tarfile.open(dest) as tar:
+                    tar.extractall(stage, filter="data")
+                extracted = stage / f.extract_to
+                source = extracted if extracted.exists() else stage
+                source.replace(target)
+            finally:
+                if stage.exists():
+                    shutil.rmtree(stage)
 
 
 def model_root(key: str, models_dir: Path = MODELS_DIR) -> Path:

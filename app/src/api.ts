@@ -1,6 +1,23 @@
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open, save, type OpenDialogOptions } from "@tauri-apps/plugin-dialog";
+
+export interface DialogFilter {
+  name: string;
+  extensions: string[];
+}
+
+export interface OpenFileOptions {
+  title?: string;
+  filters?: DialogFilter[];
+  multiple?: false;
+  directory?: false;
+}
+
+export interface SaveFileOptions {
+  title?: string;
+  defaultPath?: string;
+  filters?: DialogFilter[];
+}
 
 export type Status = "recording" | "recovered" | "queued" | "transcribing" | "ready" | "failed" | "cancelled";
 
@@ -176,15 +193,12 @@ export interface Settings {
   retention: Retention;
   retention_notice_answered: boolean;
   asr_lang: AsrLang;
-  glossary: string[];
   mic_device: string | null;
   system_device: string | null;
-  api_base_url: string | null;
-  notes_api_base_url: string | null;
-  notes_model: string | null;
   redact_pii_for_cloud: boolean;
   redaction_terms: string[];
   local_live_draft: boolean;
+  automatic_notes: boolean;
 }
 
 export interface AudioDeviceInfo {
@@ -259,12 +273,11 @@ export interface RecordingError {
   problem: RecordingProblem;
 }
 
-export type ApiKeySource = "keychain" | "env" | "none";
-
 export type ProcessingInfo =
-  | { provider: "Local"; api_key_stored: boolean; api_key_source: ApiKeySource }
-  | { provider: "OpenRouter"; api_key_stored: boolean; api_key_source: ApiKeySource }
-  | { provider: "Self-hosted"; host: string; api_key_stored: boolean; api_key_source: ApiKeySource };
+  | { provider: "Local" }
+  | { provider: "OpenAI" }
+  | { provider: "OpenRouter" }
+  | { provider: "Self-hosted"; host: string };
 
 export function errorText(e: unknown): string {
   if (typeof e === "string") return e;
@@ -276,11 +289,20 @@ const nativeApi = {
   setupStatus: () => invoke<MissingModel[]>("setup_status"),
   downloadModels: () => invoke<void>("download_models"),
   cancelDownload: () => invoke<void>("cancel_download"),
+  notesDestination: () => invoke<string | null>("notes_destination"),
   processingInfo: () => invoke<ProcessingInfo>("processing_info"),
   listMeetings: () => invoke<MeetingList>("list_meetings"),
   searchMeetings: (query: string, limit?: number) => invoke<SearchHit[]>("search_meetings", { query, limit }),
   listActionItems: () => invoke<InboxActionItem[]>("list_action_items"),
-  askMeetings: (question: string, meetingId: string | null) => invoke<QaAnswer>("ask_meetings", { question, meetingId }),
+  askMeetings: (question: string, meetingId: string | null, onDraft?: (text: string) => void) => {
+    let settled = false;
+    const channel = new Channel<string>((draft) => {
+      if (!settled && typeof draft === "string") onDraft?.(draft);
+    });
+    return invoke<QaAnswer>("ask_meetings", { question, meetingId, onDraft: channel }).finally(() => {
+      settled = true;
+    });
+  },
   cancelAsk: () => invoke<void>("cancel_ask"),
   toggleMeetingAction: (id: string, actionKey: string) =>
     invoke<MeetingAnnotations>("toggle_meeting_action", { id, actionKey }),
@@ -315,10 +337,7 @@ const nativeApi = {
   getSettings: () => invoke<Settings>("get_settings"),
   setRetention: (retention: Retention) => invoke<Settings>("set_retention", { retention }),
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
-  setApiKey: (key: string) => invoke<void>("set_api_key", { key }),
-  clearApiKey: () => invoke<void>("clear_api_key"),
   listAudioDevices: () => invoke<AudioDevices>("list_audio_devices"),
-  listNotesModels: (baseUrl: string) => invoke<string[]>("list_notes_models", { baseUrl }),
   retentionNoticeCounts: () => invoke<Record<Retention, number>>("retention_notice_counts"),
   answerRetentionNotice: (retention: Retention) => invoke<Settings>("answer_retention_notice", { retention }),
   exportMeeting: (id: string, format: ExportFormat, path: string) =>
@@ -327,8 +346,8 @@ const nativeApi = {
     invoke<void>("export_audio_clip", { id, index, path }),
   exportActionItemsIcs: (path: string, meetingId: string | null) =>
     invoke<number>("export_action_items_ics", { path, meetingId }),
-  generateNotes: (id: string, lang: NotesLang, template: NoteTemplate, focus?: string | null) =>
-    invoke<StoredNotes>("generate_notes", { id, lang, template, focus }),
+  generateNotes: (id: string, lang: NotesLang, template: NoteTemplate, focus: string | null, generation: "automatic" | "create" | "replace", consent: string) =>
+    invoke<StoredNotes>("generate_notes", { id, lang, template, focus, request: { generation, consent } }),
   cancelNotes: (id: string) => invoke<void>("cancel_notes", { id }),
   saveNotes: (id: string, notes: Notes) => invoke<StoredNotes>("save_notes", { id, notes }),
   saveAnnotations: (id: string, annotations: MeetingAnnotations) =>
@@ -336,6 +355,14 @@ const nativeApi = {
   openMicSettings: () => invoke<void>("open_mic_settings"),
   openSystemAudioSettings: () => invoke<void>("open_system_audio_settings"),
   openLogsFolder: () => invoke<void>("open_logs_folder"),
+  pickOpenFile: (options?: OpenFileOptions) =>
+    invoke<string | null>("pick_open_file", { title: options?.title ?? null, filters: options?.filters ?? null }),
+  pickSaveFile: (options?: SaveFileOptions) =>
+    invoke<string | null>("pick_save_file", {
+      title: options?.title ?? null,
+      defaultPath: options?.defaultPath ?? null,
+      filters: options?.filters ?? null,
+    }),
 };
 
 type Handler<T> = (value: T) => void;
@@ -365,7 +392,8 @@ const preview = import.meta.env.DEV && typeof window !== "undefined" && !("__TAU
 export const api = preview?.demoApi ?? nativeApi;
 export const events = preview?.demoEvents ?? nativeEvents;
 export const initialPreview = preview?.initialPreview;
-export const openAudioFile = (options: OpenDialogOptions & { multiple: false; directory: false }) =>
-  preview ? preview.openDemoAudioFile(options) : open(options);
-export const saveExportFile: typeof save = preview ? async (options) => options?.defaultPath ?? null : save;
+export const openAudioFile = (options?: OpenFileOptions) =>
+  preview ? preview.openDemoAudioFile(options) : nativeApi.pickOpenFile(options);
+export const saveExportFile = (options?: SaveFileOptions) =>
+  preview ? Promise.resolve(options?.defaultPath ?? null) : nativeApi.pickSaveFile(options);
 export const audioSource = preview ? (path: string) => path : convertFileSrc;

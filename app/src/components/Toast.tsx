@@ -1,12 +1,28 @@
-import { useEffect } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import { S } from "../strings";
 import { Icon } from "./Icon";
 
-export function Toast({ message, onClose }: { message: string; onClose: () => void }) {
+interface ToastMessage {
+  message: string;
+  revision: number;
+}
+
+export function useToast(): [ToastMessage | null, (message: string) => void, () => void] {
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const revision = useRef(0);
+  const show = useCallback((message: string) => {
+    setToast({ message, revision: ++revision.current });
+  }, []);
+  const close = useCallback(() => setToast(null), []);
+  return [toast, show, close];
+}
+
+export function Toast({ message, revision, onClose }: { message: string; revision?: number; onClose: () => void }) {
+  const close = useEffectEvent(onClose);
   useEffect(() => {
-    const timer = setTimeout(onClose, 6000);
+    const timer = setTimeout(() => close(), 6000);
     return () => clearTimeout(timer);
-  }, [message]);
+  }, [message, revision]);
   return (
     <div className="toast" role="status">
       <span>{message}</span>

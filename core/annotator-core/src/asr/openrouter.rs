@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 use super::{AsrEngine, AsrOptions, Lang};
-use crate::audio::{SAMPLE_RATE, wav_bytes_16k};
+use crate::audio::{SAMPLE_RATE, WAV_HEADER_BYTES, flac_bytes_16k, wav_bytes_16k};
 use crate::openrouter::{ApiBaseUrl, Client};
 pub use crate::openrouter::{DEFAULT_BASE_URL, MAX_ATTEMPTS};
 use crate::pipeline::CancelToken;
@@ -18,11 +18,35 @@ pub const ALLOWED_MODELS: &[&str] = &[
     "mistralai/voxtral-small-24b-2507",
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
 ];
-/// Open-weight Whisper models on OpenRouter's `/audio/transcriptions` endpoint (checked 2026-10-03).
-pub const TRANSCRIPTION_MODELS: &[&str] =
-    &["openai/whisper-large-v3", "openai/whisper-large-v3-turbo"];
+/// Whisper / audio transcription models on OpenAI and OpenRouter's `/audio/transcriptions` endpoint.
+pub const TRANSCRIPTION_MODELS: &[&str] = &[
+    "whisper-1",
+    "gpt-4o-transcribe",
+    "gpt-4o-mini-transcribe",
+    "gpt-transcribe",
+    "openai/whisper-large-v3",
+    "openai/whisper-large-v3-turbo",
+];
+pub const OPENAI_FINAL_MODEL: &str = "whisper-1";
+pub const OPENAI_LIVE_MODEL: &str = "whisper-1";
 pub const FINAL_MODEL: &str = "openai/whisper-large-v3";
 pub const LIVE_MODEL: &str = "openai/whisper-large-v3-turbo";
+
+pub fn default_final_model(base_url: &ApiBaseUrl) -> &'static str {
+    if base_url.is_openai() {
+        OPENAI_FINAL_MODEL
+    } else {
+        FINAL_MODEL
+    }
+}
+
+pub fn default_live_model(base_url: &ApiBaseUrl) -> &'static str {
+    if base_url.is_openai() {
+        OPENAI_LIVE_MODEL
+    } else {
+        LIVE_MODEL
+    }
+}
 
 pub struct OpenRouterEngine {
     client: Client,
@@ -44,9 +68,10 @@ impl OpenRouterEngine {
     }
 
     pub fn for_endpoint(model: &str, base_url: &ApiBaseUrl, api_key: &str) -> Result<Self> {
+        let model = model.trim();
         if !ALLOWED_MODELS.contains(&model) && !TRANSCRIPTION_MODELS.contains(&model) {
             return Err(Error::OpenRouter(format!(
-                "model '{model}' is not on the open-weight allowlist: {}, {}",
+                "model '{model}' is not on the supported model allowlist: {}, {}",
                 TRANSCRIPTION_MODELS.join(", "),
                 ALLOWED_MODELS.join(", ")
             )));
@@ -102,7 +127,16 @@ pub fn instruction(opts: &AsrOptions) -> String {
     text
 }
 
-pub fn request_body(model: &str, prompt: &str, wav: &[u8]) -> Value {
+fn audio_format(audio: &[u8]) -> &'static str {
+    if audio.starts_with(b"fLaC") {
+        "flac"
+    } else {
+        "wav"
+    }
+}
+
+/// Build the chat request from encoded FLAC or WAV bytes.
+pub fn request_body(model: &str, prompt: &str, audio: &[u8]) -> Value {
     json!({
         "model": model,
         "temperature": 0,
@@ -112,17 +146,18 @@ pub fn request_body(model: &str, prompt: &str, wav: &[u8]) -> Value {
             "role": "user",
             "content": [
                 {"type": "text", "text": prompt},
-                {"type": "input_audio", "input_audio": {"data": STANDARD.encode(wav), "format": "wav"}}
+                {"type": "input_audio", "input_audio": {"data": STANDARD.encode(audio), "format": audio_format(audio)}}
             ]
         }]
     })
 }
 
-pub fn transcription_body(model: &str, opts: &AsrOptions, wav: &[u8]) -> Value {
+/// Build the OpenRouter transcription request from encoded FLAC or WAV bytes.
+pub fn transcription_body(model: &str, opts: &AsrOptions, audio: &[u8]) -> Value {
     let mut body = json!({
         "model": model,
         "temperature": 0,
-        "input_audio": {"data": STANDARD.encode(wav), "format": "wav"}
+        "input_audio": {"data": STANDARD.encode(audio), "format": audio_format(audio)}
     });
     if opts.lang != Lang::Auto {
         body["language"] = opts.lang.code().into();
@@ -130,19 +165,26 @@ pub fn transcription_body(model: &str, opts: &AsrOptions, wav: &[u8]) -> Value {
     body
 }
 
-fn multipart_transcription(model: &str, lang: Lang, wav: &[u8]) -> (String, Vec<u8>) {
+fn multipart_transcription(model: &str, opts: &AsrOptions, audio: &[u8]) -> (String, Vec<u8>) {
+    let format = audio_format(audio);
+    let prompt = opts.glossary.join(", ");
     let boundary = (0..)
         .map(|n| format!("meeting-annotator-audio-boundary-{n}"))
         .find(|candidate| {
-            !wav.windows(candidate.len())
-                .any(|w| w == candidate.as_bytes())
+            !prompt.contains(candidate)
+                && !audio
+                    .windows(candidate.len())
+                    .any(|w| w == candidate.as_bytes())
         })
         .expect("finite audio with an unused boundary");
     let mut fields = vec![("model", model), ("temperature", "0")];
-    if lang != Lang::Auto {
-        fields.push(("language", lang.code()));
+    if opts.lang != Lang::Auto {
+        fields.push(("language", opts.lang.code()));
     }
-    let mut body = Vec::with_capacity(wav.len() + 512);
+    if !prompt.is_empty() {
+        fields.push(("prompt", &prompt));
+    }
+    let mut body = Vec::with_capacity(audio.len() + 512);
     for (name, value) in fields {
         body.extend_from_slice(
             format!(
@@ -152,9 +194,9 @@ fn multipart_transcription(model: &str, lang: Lang, wav: &[u8]) -> (String, Vec<
         );
     }
     body.extend_from_slice(
-        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes(),
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.{format}\"\r\nContent-Type: audio/{format}\r\n\r\n").as_bytes(),
     );
-    body.extend_from_slice(wav);
+    body.extend_from_slice(audio);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     (format!("multipart/form-data; boundary={boundary}"), body)
 }
@@ -180,16 +222,17 @@ pub fn clean_output(text: &str) -> String {
 
 impl AsrEngine for OpenRouterEngine {
     fn transcribe(&self, clip: &[f32], opts: &AsrOptions, cancel: &CancelToken) -> Result<String> {
-        self.audio_samples_sent
-            .fetch_add(clip.len(), Ordering::Relaxed);
-        let wav = wav_bytes_16k(clip);
-        if self.is_transcription() {
+        cancel.check()?;
+        let audio = flac_bytes_16k(clip)
+            .filter(|flac| flac.len() < WAV_HEADER_BYTES + clip.len() * size_of::<i16>())
+            .unwrap_or_else(|| wav_bytes_16k(clip));
+        let text = if self.is_transcription() {
             let text = if self.client.is_openrouter() {
-                let body = transcription_body(&self.model, opts, &wav);
+                let body = transcription_body(&self.model, opts, &audio);
                 self.client
                     .call("audio/transcriptions", "/text", &body, cancel)?
             } else {
-                let (content_type, body) = multipart_transcription(&self.model, opts.lang, &wav);
+                let (content_type, body) = multipart_transcription(&self.model, opts, &audio);
                 self.client
                     .call_with("audio/transcriptions", "/text", cancel, |request| {
                         request
@@ -197,21 +240,24 @@ impl AsrEngine for OpenRouterEngine {
                             .body(body.clone())
                     })?
             };
-            Ok(text.trim().to_owned())
+            text.trim().to_owned()
         } else {
-            let mut body = request_body(&self.model, &instruction(opts), &wav);
+            let mut body = request_body(&self.model, &instruction(opts), &audio);
             if !self.client.is_openrouter()
                 && let Some(fields) = body.as_object_mut()
             {
                 fields.remove("reasoning");
             }
-            Ok(clean_output(&self.client.call(
+            clean_output(&self.client.call(
                 "chat/completions",
                 "/choices/0/message/content",
                 &body,
                 cancel,
-            )?))
-        }
+            )?)
+        };
+        self.audio_samples_sent
+            .fetch_add(clip.len(), Ordering::Relaxed);
+        Ok(text)
     }
 
     fn name(&self) -> String {
@@ -277,7 +323,7 @@ mod tests {
                 .path("/audio/transcriptions")
                 .header("authorization", "Bearer test-key")
                 .json_body_includes(r#"{"model":"openai/whisper-large-v3","language":"id"}"#)
-                .json_body_includes(r#"{"input_audio":{"format":"wav"}}"#);
+                .json_body_includes(r#"{"input_audio":{"format":"flac"}}"#);
             then.status(200).json_body(serde_json::json!({
                 "text": " \"Halo,\" katanya. ",
                 "usage": {"seconds": 0.1, "input_tokens": 12, "output_tokens": 3}
@@ -308,8 +354,9 @@ mod tests {
                 .header_missing("authorization")
                 .header_includes("content-type", "multipart/form-data; boundary=")
                 .body_includes("name=\"model\"\r\n\r\nopenai/whisper-large-v3")
+                .body_includes("name=\"prompt\"\r\n\r\nDina, OKR")
                 .body_includes(
-                    "name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF",
+                    "name=\"file\"; filename=\"audio.flac\"\r\nContent-Type: audio/flac\r\n\r\nfLaC",
                 );
             then.status(200).json_body(json!({"text": "Hello"}));
         });
@@ -319,7 +366,10 @@ mod tests {
             engine
                 .transcribe(
                     &[0.0; 1600],
-                    &AsrOptions::default(),
+                    &AsrOptions {
+                        glossary: vec!["Dina".into(), "OKR".into()],
+                        ..Default::default()
+                    },
                     &CancelToken::default()
                 )
                 .unwrap(),
@@ -332,8 +382,50 @@ mod tests {
     }
 
     #[test]
+    fn tiny_and_empty_uploads_use_wav() {
+        let server = MockServer::start();
+        let request = server.mock(|when, then| {
+            when.method(POST)
+                .path("/audio/transcriptions")
+                .body_includes("filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF");
+            then.status(200).json_body(json!({"text": "Hello"}));
+        });
+        let base = ApiBaseUrl::parse(&server.base_url()).unwrap();
+        let engine = OpenRouterEngine::for_endpoint(FINAL_MODEL, &base, "").unwrap();
+        for clip in [&[][..], &[0.25][..]] {
+            assert_eq!(
+                engine
+                    .transcribe(clip, &AsrOptions::default(), &CancelToken::default())
+                    .unwrap(),
+                "Hello"
+            );
+        }
+        request.assert_calls(2);
+    }
+
+    #[test]
+    fn chat_and_transcription_json_contain_flac_bytes() {
+        let audio = flac_bytes_16k(&[0.25; 1_600]).unwrap();
+        let chat = request_body(MODEL, "Transcribe", &audio);
+        let transcription = transcription_body(FINAL_MODEL, &AsrOptions::default(), &audio);
+        for input in [
+            &chat["messages"][0]["content"][1]["input_audio"],
+            &transcription["input_audio"],
+        ] {
+            assert_eq!(input["format"], "flac");
+            assert!(
+                STANDARD
+                    .decode(input["data"].as_str().unwrap())
+                    .unwrap()
+                    .starts_with(b"fLaC")
+            );
+        }
+    }
+
+    #[test]
     fn transcription_body_omits_auto_language_and_the_glossary() {
         let opts = AsrOptions {
+            greedy: false,
             lang: Lang::Auto,
             glossary: vec!["Rizky".into(), "OKR".into()],
         };
@@ -621,10 +713,33 @@ mod tests {
         );
         assert_eq!(body["reasoning"]["enabled"], false);
         let opts = AsrOptions {
+            greedy: false,
             glossary: vec!["Tauri".into()],
             ..AsrOptions::default()
         };
         assert!(instruction(&opts).contains("Tauri"));
         assert!(instruction(&opts).contains("Do not translate"));
+    }
+
+    #[test]
+    fn trims_model_id_and_counts_audio_only_after_success() {
+        let trimmed = OpenRouterEngine::new(&format!("  {FINAL_MODEL}  "), "k").unwrap();
+        assert_eq!(trimmed.name(), format!("openrouter:{FINAL_MODEL}"));
+
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/chat/completions");
+            then.status(401);
+        });
+        let eng = engine(&server);
+        assert!(
+            eng.transcribe(
+                &[0.0; 1600],
+                &AsrOptions::default(),
+                &CancelToken::default(),
+            )
+            .is_err()
+        );
+        assert_eq!(eng.usage().audio_seconds, 0.0);
     }
 }

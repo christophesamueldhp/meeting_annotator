@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use anyhow::Result;
 use annotator_core::notes::ActionItem;
+use anyhow::Result;
 use serde::Serialize;
 
 use crate::library::Library;
@@ -33,8 +33,19 @@ pub(crate) fn keyed_actions(
 }
 
 pub fn list_action_items(lib: &Library) -> Result<Vec<InboxActionItem>> {
+    action_items(lib, lib.list()?)
+}
+
+pub(crate) fn action_items_for(lib: &Library, id: &str) -> Result<Vec<InboxActionItem>> {
+    action_items(lib, [lib.load(id)?])
+}
+
+fn action_items(
+    lib: &Library,
+    meetings: impl IntoIterator<Item = crate::library::Meta>,
+) -> Result<Vec<InboxActionItem>> {
     let mut items = Vec::new();
-    for meta in lib.list()? {
+    for meta in meetings {
         let id = &meta.id;
         let Some(stored) = lib
             .load_notes(id)
@@ -45,7 +56,13 @@ pub fn list_action_items(lib: &Library) -> Result<Vec<InboxActionItem>> {
             continue;
         };
         let annotations = lib.load_annotations(id).unwrap_or_default();
-        let transcript = lib.load_transcript(id).ok().flatten();
+        let transcript = stored
+            .notes
+            .action_items
+            .iter()
+            .any(|item| !item.sources.is_empty())
+            .then(|| lib.load_transcript(id).ok().flatten())
+            .flatten();
         let segments = transcript
             .as_ref()
             .map_or(&[][..], |t| t.segments.as_slice());

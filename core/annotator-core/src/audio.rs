@@ -1,6 +1,8 @@
 use std::fs::File;
 use std::path::Path;
 
+use flacenc::component::BitRepr;
+use flacenc::error::Verify;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
@@ -13,6 +15,8 @@ use symphonia::core::meta::MetadataOptions;
 use crate::{Error, Result};
 
 pub const SAMPLE_RATE: u32 = 16_000;
+pub(crate) const WAV_HEADER_BYTES: usize = 44;
+const MAX_INITIAL_RESERVE_SAMPLES: usize = SAMPLE_RATE as usize * 3600;
 
 fn audio_err(path: &Path, e: impl std::fmt::Display) -> Error {
     Error::Audio(format!("{}: {e}", path.display()))
@@ -23,14 +27,36 @@ pub fn decode_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
     let mut mono = Vec::new();
     let rate = decode_packets(path, |_, _, samples| {
         mono.extend_from_slice(samples);
-        Ok(())
+        Ok(true)
     })?;
     Ok((mono, rate))
 }
 
+/// Decode only a time range to mono at the native rate, skipping earlier samples in place.
+pub fn decode_range_mono(path: &Path, start: f64, end: f64) -> Result<(Vec<f32>, u32)> {
+    if !start.is_finite() || !end.is_finite() || end <= start || end <= 0.0 {
+        return Ok((Vec::new(), SAMPLE_RATE));
+    }
+    let start = start.max(0.0);
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let rate = decode_packets(path, |rate, _, samples| {
+        let start = (start * f64::from(rate)) as usize;
+        let end = (end * f64::from(rate)).ceil() as usize;
+        let first = start.saturating_sub(offset).min(samples.len());
+        let last = end.saturating_sub(offset).min(samples.len());
+        if first < last {
+            out.extend_from_slice(&samples[first..last]);
+        }
+        offset = offset.saturating_add(samples.len());
+        Ok(offset < end)
+    })?;
+    Ok((out, rate))
+}
+
 fn decode_packets(
     path: &Path,
-    mut on_samples: impl FnMut(u32, Option<u64>, &[f32]) -> Result<()>,
+    mut on_samples: impl FnMut(u32, Option<u64>, &[f32]) -> Result<bool>,
 ) -> Result<u32> {
     let file = File::open(path).map_err(|e| audio_err(path, e))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -73,16 +99,30 @@ fn decode_packets(
             Err(SymError::DecodeError(_)) => continue,
             Err(e) => return Err(audio_err(path, e)),
         };
-        rate = buf.spec().rate();
+        let packet_rate = buf.spec().rate();
+        if packet_rate == 0 || (rate != 0 && rate != packet_rate) {
+            return Err(audio_err(path, "invalid or changing audio sample rate"));
+        }
+        rate = packet_rate;
         let channels = buf.spec().channels().count();
-        buf.copy_to_vec_interleaved(&mut interleaved); // resizes and overwrites
-        mono.clear();
-        mono.extend(
-            interleaved
-                .chunks_exact(channels)
-                .map(|f| f.iter().sum::<f32>() / channels as f32),
-        );
-        on_samples(rate, frames, &mono)?;
+        if channels == 0 {
+            return Err(audio_err(path, "audio has no channels"));
+        }
+        buf.copy_to_vec_interleaved(&mut interleaved);
+        let samples = if channels == 1 {
+            &interleaved
+        } else {
+            mono.clear();
+            mono.extend(
+                interleaved
+                    .chunks_exact(channels)
+                    .map(|f| f.iter().sum::<f32>() / channels as f32),
+            );
+            &mono
+        };
+        if !on_samples(rate, frames, samples)? {
+            break;
+        }
     }
     if rate == 0 {
         return Err(audio_err(path, "no audio decoded"));
@@ -91,6 +131,9 @@ fn decode_packets(
 }
 
 pub fn resample(input: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
     if from == to {
         return Ok(input.to_vec());
     }
@@ -101,13 +144,13 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
     // rubato 5.0.0's process_all trims the startup delay incorrectly (it moves only `delay`
     // frames), so drive the chunks here and drop the delay ourselves.
     let delay = resampler.output_delay();
-    let expected = (input.len() as u64 * to as u64).div_ceil(from as u64) as usize;
+    let expected = ((input.len() as u64).saturating_mul(to as u64)).div_ceil(from as u64) as usize;
     let mut out = vec![0.0f32; resampler.process_all_needed_output_len(input.len())];
     let out_len = out.len();
     let mut out_adapter = InterleavedSlice::new_mut(&mut out, 1, out_len).map_err(|e| err(&e))?;
     let mut indexing = Indexing::default();
     while indexing.output_offset < delay + expected {
-        let left = input.len() - indexing.input_offset;
+        let left = input.len().saturating_sub(indexing.input_offset);
         // A short final chunk is zero-padded; past the end, zeros flush the filter.
         indexing.partial_len = (left < resampler.input_frames_next()).then_some(left);
         let (n_in, n_out) = resampler
@@ -128,6 +171,7 @@ pub struct StreamResampler {
     resampler: Option<Fft<f32>>,
     from: u32,
     pending: Vec<f32>,
+    scratch: Vec<f32>,
     received: u64,
     skip: usize,
     emitted: u64,
@@ -154,6 +198,7 @@ impl StreamResampler {
             resampler,
             from,
             pending: Vec::new(),
+            scratch: Vec::new(),
             received: 0,
             skip,
             emitted: 0,
@@ -161,52 +206,69 @@ impl StreamResampler {
     }
 
     pub fn push(&mut self, input: &[f32]) -> Result<Vec<f32>> {
-        self.received += input.len() as u64;
+        let mut out = Vec::new();
+        self.push_into(input, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn push_into(&mut self, input: &[f32], out: &mut Vec<f32>) -> Result<()> {
+        self.received = self.received.saturating_add(input.len() as u64);
         let Some(resampler) = self.resampler.as_mut() else {
-            return Ok(input.to_vec());
+            out.extend_from_slice(input);
+            return Ok(());
         };
         self.pending.extend_from_slice(input);
-        let mut raw = Vec::new();
         let mut used = 0;
-        while self.pending.len() - used >= resampler.input_frames_next() {
+        while self.pending.len().saturating_sub(used) >= resampler.input_frames_next() {
             let n = resampler.input_frames_next();
-            raw.extend(process_chunk(
+            process_chunk(
                 resampler,
                 &self.pending[used..used + n],
                 None,
                 self.from,
-            )?);
+                &mut self.scratch,
+            )?;
             used += n;
+            let drop = self.skip.min(self.scratch.len());
+            self.skip -= drop;
+            self.emitted += (self.scratch.len() - drop) as u64;
+            out.extend_from_slice(&self.scratch[drop..]);
         }
         self.pending.drain(..used);
-        Ok(self.take(raw))
+        Ok(())
     }
 
-    /// Flushes the filter; call once after the last `push`.
-    pub fn finish(mut self) -> Result<Vec<f32>> {
-        let Some(mut resampler) = self.resampler.take() else {
-            return Ok(Vec::new());
-        };
-        let expected = (self.received * SAMPLE_RATE as u64).div_ceil(self.from as u64);
-        let mut rest = std::mem::take(&mut self.pending);
+    /// Flushes the filter; call once after the last push.
+    pub fn finish(self) -> Result<Vec<f32>> {
         let mut out = Vec::new();
-        while self.emitted < expected {
-            // A short final chunk is zero-padded; after it, zeros flush the filter.
-            let raw = process_chunk(&mut resampler, &rest, Some(rest.len()), self.from)?;
-            rest.clear();
-            out.extend(self.take(raw));
-        }
-        let extra = (self.emitted - expected) as usize;
-        out.truncate(out.len() - extra);
+        self.finish_into(&mut out)?;
         Ok(out)
     }
 
-    fn take(&mut self, mut raw: Vec<f32>) -> Vec<f32> {
-        let drop = self.skip.min(raw.len());
-        raw.drain(..drop);
-        self.skip -= drop;
-        self.emitted += raw.len() as u64;
-        raw
+    pub fn finish_into(mut self, out: &mut Vec<f32>) -> Result<()> {
+        let Some(mut resampler) = self.resampler.take() else {
+            return Ok(());
+        };
+        let expected = self
+            .received
+            .saturating_mul(SAMPLE_RATE as u64)
+            .div_ceil(self.from as u64);
+        while self.emitted < expected {
+            process_chunk(
+                &mut resampler,
+                &self.pending,
+                Some(self.pending.len()),
+                self.from,
+                &mut self.scratch,
+            )?;
+            self.pending.clear();
+            let drop = self.skip.min(self.scratch.len());
+            self.skip -= drop;
+            let take = (self.scratch.len() - drop).min((expected - self.emitted) as usize);
+            self.emitted += take as u64;
+            out.extend_from_slice(&self.scratch[drop..drop + take]);
+        }
+        Ok(())
     }
 }
 
@@ -219,12 +281,12 @@ fn process_chunk(
     chunk: &[f32],
     partial: Option<usize>,
     from: u32,
-) -> Result<Vec<f32>> {
+    buf: &mut Vec<f32>,
+) -> Result<()> {
     let input = InterleavedSlice::new(chunk, 1, chunk.len()).map_err(|e| resample_err(from, &e))?;
-    let mut buf = vec![0.0f32; resampler.output_frames_max()];
+    buf.resize(resampler.output_frames_max(), 0.0);
     let len = buf.len();
-    let mut output =
-        InterleavedSlice::new_mut(&mut buf, 1, len).map_err(|e| resample_err(from, &e))?;
+    let mut output = InterleavedSlice::new_mut(buf, 1, len).map_err(|e| resample_err(from, &e))?;
     let indexing = Indexing {
         partial_len: partial,
         ..Default::default()
@@ -233,7 +295,7 @@ fn process_chunk(
         .process_into_buffer(&input, &mut output, Some(&indexing))
         .map_err(|e| resample_err(from, &e))?;
     buf.truncate(n_out);
-    Ok(buf)
+    Ok(())
 }
 
 /// Decode and resample to 16 kHz mono.
@@ -245,8 +307,11 @@ pub fn load_16k(path: &Path) -> Result<Vec<f32>> {
         if out.capacity() == 0
             && let Some(frames) = frames
         {
-            let _ =
-                out.try_reserve_exact((frames * SAMPLE_RATE as u64).div_ceil(rate as u64) as usize);
+            let estimated = frames
+                .saturating_mul(u64::from(SAMPLE_RATE))
+                .div_ceil(u64::from(rate))
+                .min(MAX_INITIAL_RESERVE_SAMPLES as u64) as usize;
+            let _ = out.try_reserve_exact(estimated);
         }
         if rate == SAMPLE_RATE {
             out.extend_from_slice(samples);
@@ -255,12 +320,12 @@ pub fn load_16k(path: &Path) -> Result<Vec<f32>> {
                 Some(s) => s,
                 None => stream.insert(StreamResampler::new(rate)?),
             };
-            out.extend(stream.push(samples)?);
+            stream.push_into(samples, &mut out)?;
         }
-        Ok(())
+        Ok(true)
     })?;
     if let Some(stream) = stream {
-        out.extend(stream.finish()?);
+        stream.finish_into(&mut out)?;
     }
     Ok(out)
 }
@@ -278,22 +343,28 @@ pub fn slice(pcm: &[f32], start: f64, end: f64) -> &[f32] {
 
 /// 16-bit PCM mono WAV bytes.
 pub fn wav_bytes(pcm: &[f32], rate: u32) -> Vec<u8> {
-    let data_len = (pcm.len() * 2) as u32;
-    let mut out = Vec::with_capacity(44 + data_len as usize);
+    const MAX_WAV_SAMPLES: usize = ((u32::MAX - 36) / 2) as usize;
+    let pcm = &pcm[..pcm.len().min(MAX_WAV_SAMPLES)];
+    let data_len = u32::try_from(pcm.len().saturating_mul(2)).expect("bounded by MAX_WAV_SAMPLES");
+    let riff_len = 36u32
+        .checked_add(data_len)
+        .expect("bounded by MAX_WAV_SAMPLES");
+    let byte_rate = rate.saturating_mul(2);
+    let mut out = Vec::with_capacity(WAV_HEADER_BYTES + data_len as usize);
     out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(&riff_len.to_le_bytes());
     out.extend_from_slice(b"WAVEfmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&rate.to_le_bytes());
-    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
     out.extend_from_slice(&2u16.to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
-    for s in pcm {
-        out.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    for &sample in pcm {
+        out.extend_from_slice(&pcm_i16(sample).to_le_bytes());
     }
     out
 }
@@ -302,9 +373,61 @@ pub fn wav_bytes_16k(pcm: &[f32]) -> Vec<u8> {
     wav_bytes(pcm, SAMPLE_RATE)
 }
 
+/// Encode 16 kHz mono audio as FLAC with the same 16-bit quantization as WAV.
+pub fn flac_bytes_16k(pcm: &[f32]) -> Option<Vec<u8>> {
+    if pcm.is_empty() {
+        return None;
+    }
+    let config = flacenc::config::Encoder::default().into_verified().ok()?;
+    let samples: Vec<i32> = pcm
+        .iter()
+        .map(|&sample| i32::from(pcm_i16(sample)))
+        .collect();
+    let source = flacenc::source::MemSource::from_samples(&samples, 1, 16, SAMPLE_RATE as usize);
+    let mut stream =
+        flacenc::encode_with_fixed_block_size(&config, source, config.block_size).ok()?;
+    // flacenc includes the short final frame in the minimum block size for fixed-block streams.
+    stream
+        .stream_info_mut()
+        .set_block_sizes(config.block_size, config.block_size)
+        .ok()?;
+    let mut sink = flacenc::bitsink::ByteSink::new();
+    stream.write(&mut sink).ok()?;
+    Some(sink.into_inner())
+}
+
+fn pcm_i16(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_flac_round_trips_the_same_pcm_as_wav_at_a_smaller_size() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/two_speakers.wav");
+        let mut pcm = load_16k(&fixture).unwrap();
+        assert!(pcm.iter().any(|sample| sample.abs() > 0.1));
+        pcm.extend([-2.0, 2.0, f32::NAN]);
+        let flac = flac_bytes_16k(&pcm).unwrap();
+        let wav = wav_bytes_16k(&pcm);
+        assert!(flac.starts_with(b"fLaC"));
+        assert!(
+            flac.len() * 4 < wav.len() * 3,
+            "FLAC {} WAV {}",
+            flac.len(),
+            wav.len()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let flac_path = dir.path().join("speech.flac");
+        let wav_path = dir.path().join("speech.wav");
+        std::fs::write(&flac_path, flac).unwrap();
+        std::fs::write(&wav_path, wav).unwrap();
+        let (decoded, rate) = decode_mono(&flac_path).unwrap();
+        assert_eq!(rate, SAMPLE_RATE);
+        assert_eq!(decoded, load_16k(&wav_path).unwrap());
+    }
 
     fn sine(rate: u32, seconds: f64) -> Vec<f32> {
         let n = (rate as f64 * seconds) as usize;
@@ -459,5 +582,34 @@ mod tests {
     fn stream_resampler_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<StreamResampler>();
+    }
+
+    #[test]
+    fn resample_empty_and_decode_range_invalid_short_circuit_cleanly() {
+        assert!(resample(&[], 48_000, SAMPLE_RATE).unwrap().is_empty());
+        let missing = Path::new("/nonexistent/audio.wav");
+        for (start, end) in [
+            (f64::NAN, 1.0),
+            (0.0, f64::NAN),
+            (0.0, f64::INFINITY),
+            (2.0, 1.0),
+            (1.0, 1.0),
+            (-2.0, 0.0),
+            (-2.0, -1.0),
+        ] {
+            let (samples, rate) = decode_range_mono(missing, start, end).unwrap();
+            assert!(samples.is_empty(), "{start}..{end}");
+            assert_eq!(rate, SAMPLE_RATE);
+        }
+    }
+
+    #[test]
+    fn wav_bytes_avoids_u32_byte_rate_overflow() {
+        let bytes = wav_bytes(&[0.0], u32::MAX);
+        assert_eq!(bytes.len(), WAV_HEADER_BYTES + 2);
+        assert_eq!(
+            u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+            u32::MAX
+        );
     }
 }

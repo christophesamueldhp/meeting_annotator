@@ -1,10 +1,23 @@
-import type { Notes, NotesLang, Segment } from "../api";
+import type { MeetingAnnotations, Notes, NotesLang, Segment, StoredNotes } from "../api";
 import { formatTimestamp } from "../format.ts";
 
 type NoteItem =
   | { kind: "decision" | "topic"; text: string; sources?: number[] }
   | { kind: "action"; text: string; sources?: number[]; assignee?: string }
   | { kind: "point"; topicIndex: number; text: string };
+
+type ActionChange = { kind: "edit" } | { kind: "remove"; index: number };
+
+export type NotesEdit = (notes: Notes) => Notes;
+
+export interface ActionNotesSave {
+  notes: Notes;
+  previousActions: Notes["action_items"];
+  change: ActionChange;
+  onSaved: (stored: StoredNotes) => void;
+}
+
+export type NotesEditOptions = { kind: "action"; change: ActionChange } | { kind: "notice"; message: string };
 
 export function blankNotes(lang: NotesLang): Notes {
   return { lang, template: "general", summary: "", decisions: [], decision_sources: [], action_items: [], topics: [] };
@@ -17,6 +30,28 @@ export function keyedActions<T extends { task: string }>(items: readonly T[]) {
     occurrences.set(item.task, occurrence + 1);
     return { item, key: JSON.stringify([item.task, occurrence]) };
   });
+}
+
+export function remapCompletedActions({ previousActions, nextActions, change, completedActions }: {
+  previousActions: readonly Notes["action_items"][number][];
+  nextActions: readonly Notes["action_items"][number][];
+  change: ActionChange;
+  completedActions: MeetingAnnotations["completedActions"];
+}): string[] {
+  const previous = keyedActions(previousActions);
+  const completed = new Set(completedActions);
+  const next = keyedActions(nextActions).flatMap(({ key }, index) => {
+    const oldIndex = change.kind === "remove" && index >= change.index ? index + 1 : index;
+    const oldKey = previous[oldIndex]?.key;
+    return oldKey !== undefined && completed.has(oldKey) ? [key] : [];
+  });
+  return next.length === completedActions.length && next.every((key, index) => key === completedActions[index])
+    ? completedActions : next;
+}
+
+export function remapCollapsedTopics(collapsed: ReadonlySet<number>, removedIndex: number): Set<number> {
+  return new Set(Array.from(collapsed).filter((index) => index !== removedIndex)
+    .map((index) => index > removedIndex ? index - 1 : index));
 }
 
 export function addNoteItem(notes: Notes, item: NoteItem): Notes {

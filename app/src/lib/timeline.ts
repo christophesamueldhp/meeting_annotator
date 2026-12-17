@@ -75,11 +75,31 @@ export function markerRows(positions: readonly number[]): { rows: number[]; coun
   return { rows, count: availableFrom.length };
 }
 
-export function currentIndex(segments: { start: number }[], t: number): number {
-  for (let i = segments.length - 1; i >= 0; i--) {
-    if (segments[i].start <= t) return i;
+export function currentIndex(segments: readonly { start: number }[], t: number): number {
+  let low = 0;
+  let high = segments.length;
+  while (low < high) {
+    const mid = low + Math.floor((high - low) / 2);
+    if (segments[mid].start <= t) low = mid + 1;
+    else high = mid;
   }
-  return -1;
+  return low - 1;
+}
+
+export function segmentAtTime<T extends { start: number; end: number }>(segments: readonly T[]) {
+  let latestEnd = -Infinity;
+  const endThrough = segments.map((segment) => latestEnd = Math.max(latestEnd, segment.end));
+  return (time: number): T | undefined => {
+    let low = 0;
+    let high = currentIndex(segments, time) + 1;
+    const limit = high;
+    while (low < high) {
+      const mid = low + Math.floor((high - low) / 2);
+      if (endThrough[mid] < time) low = mid + 1;
+      else high = mid;
+    }
+    return low < limit ? segments[low] : undefined;
+  };
 }
 
 export function stripRuns(strip: Strip): Run[] {

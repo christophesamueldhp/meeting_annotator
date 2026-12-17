@@ -1,6 +1,7 @@
 import argparse
 import json
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -20,8 +21,17 @@ def within(a: float, b: float, points: float) -> bool:
 
 
 def run_cli(cli: Path, audio: Path, out: Path, *args: str) -> dict:
-    subprocess.run([str(cli), "transcribe", str(audio), "--out", str(out), *args], check=True,
-                   capture_output=True, text=True)
+    try:
+        subprocess.run(
+            [str(cli), "transcribe", str(audio), "--out", str(out), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as e:
+        if e.stderr:
+            print(e.stderr, file=sys.stderr, end="" if e.stderr.endswith("\n") else "\n")
+        raise
     return json.loads((out / f"{audio.stem}.json").read_text(encoding="utf-8"))
 
 
@@ -44,7 +54,8 @@ def main() -> None:
     wer = cer = ErrorCount(0, 0)
     with tempfile.TemporaryDirectory() as tmp:
         for i, rec in enumerate(recs, 1):
-            out = run_cli(args.cli, rec.audio, Path(tmp), "--lang", "id", "--model", "whisper-large-v3-q5_0")
+            out = run_cli(args.cli, rec.audio, Path(tmp), "--engine", "local", "--lang", "id",
+                          "--model", "whisper-large-v3-q5_0")
             hyp = " ".join(s["text"] for s in out["segments"])
             wer += word_errors(rec.reference_text(), hyp)
             cer += char_errors(rec.reference_text(), hyp)
@@ -56,7 +67,7 @@ def main() -> None:
 
         ami = load_set("ami", DATA_DIR)
         meeting = next(r for r in ami.recordings if r.id == "ES2004a")
-        out = run_cli(args.cli, meeting.audio, Path(tmp), "--lang", "en", "--speakers", "4",
+        out = run_cli(args.cli, meeting.audio, Path(tmp), "--engine", "local", "--lang", "en", "--speakers", "4",
                       "--model", "whisper-large-v3-q5_0")
         hyp_turns = [Turn(s["speaker"], s["start"], s["end"]) for s in out["segments"]]
         rust_der = diarization_error(meeting.reference_turns(), hyp_turns)
@@ -70,9 +81,15 @@ def main() -> None:
         ("ES2004a DER (4 speakers)", rust_der.der, h_der.der, DER_TOLERANCE_POINTS),
     ]
     print(f"{'metric':28} {'rust':>7} {'harness':>8}  result")
+    failed = False
     for name, rust, harness_value, tol in rows:
-        verdict = "PASS" if within(rust, harness_value, tol) else f"FAIL (>{tol:g} points)"
+        ok = within(rust, harness_value, tol)
+        if not ok:
+            failed = True
+        verdict = "PASS" if ok else f"FAIL (>{tol:g} points)"
         print(f"{name:28} {rust * 100:6.1f}% {harness_value * 100:7.1f}%  {verdict}")
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

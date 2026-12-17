@@ -1,17 +1,11 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Lowercase and split into words; punctuation becomes a separator, apostrophes are deleted
 /// ("don't" = "dont"), and word-internal hyphens are kept (Indonesian reduplication).
 pub fn normalize_words(text: &str) -> Vec<String> {
-    let mut cleaned = String::with_capacity(text.len());
-    for c in text.to_lowercase().chars() {
-        if c.is_alphanumeric() || c == '-' {
-            cleaned.push(c);
-        } else if !matches!(c, '\'' | '’' | 'ʼ' | '`') {
-            cleaned.push(' ');
-        }
-    }
-    cleaned
+    let normalized = normalized_text(text);
+    normalized
         .split_whitespace()
         .map(|w| w.trim_matches('-'))
         .filter(|w| !w.is_empty())
@@ -19,23 +13,35 @@ pub fn normalize_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-const HALLUCINATIONS: &[&str] = &[
-    "terima kasih telah menonton",
-    "terima kasih sudah menonton",
-    "terima kasih telah menyaksikan",
-    "jangan lupa like dan subscribe",
-    "sampai jumpa di video berikutnya",
-    "thanks for watching",
-    "thank you for watching",
-    "please subscribe",
-    "subscribe to my channel",
+fn normalized_text(text: &str) -> String {
+    let mut cleaned = String::with_capacity(text.len());
+    for c in text.chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() || c == '-' {
+            cleaned.push(c);
+        } else if !matches!(c, '\'' | '’' | 'ʼ' | '`') {
+            cleaned.push(' ');
+        }
+    }
+    cleaned
+}
+
+const HALLUCINATIONS: &[&[&str]] = &[
+    &["terima", "kasih", "telah", "menonton"],
+    &["terima", "kasih", "sudah", "menonton"],
+    &["terima", "kasih", "telah", "menyaksikan"],
+    &["jangan", "lupa", "like", "dan", "subscribe"],
+    &["sampai", "jumpa", "di", "video", "berikutnya"],
+    &["thanks", "for", "watching"],
+    &["thank", "you", "for", "watching"],
+    &["please", "subscribe"],
+    &["subscribe", "to", "my", "channel"],
 ];
-const HALLUCINATION_PREFIXES: &[&str] = &[
-    "subtitle by",
-    "subtitles by",
-    "subtitle oleh",
-    "transcribed by",
-    "captions by",
+const HALLUCINATION_PREFIXES: &[&[&str]] = &[
+    &["subtitle", "by"],
+    &["subtitles", "by"],
+    &["subtitle", "oleh"],
+    &["transcribed", "by"],
+    &["captions", "by"],
 ];
 
 /// True for empty output or a segment made only of known Whisper hallucinations, one after another;
@@ -44,46 +50,122 @@ pub fn is_hallucination(text: &str) -> bool {
     covered(&normalize_words(text))
 }
 
-fn covered(words: &[String]) -> bool {
-    let starts_with = |phrase: &str| {
-        let p: Vec<&str> = phrase.split(' ').collect();
-        words.len() >= p.len() && words.iter().zip(&p).all(|(w, p)| w == p)
-    };
-    words.is_empty()
-        || HALLUCINATION_PREFIXES.iter().any(|p| starts_with(p))
-        || HALLUCINATIONS
-            .iter()
-            .any(|h| starts_with(h) && covered(&words[h.split(' ').count()..]))
+fn covered(mut words: &[String]) -> bool {
+    while !words.is_empty() {
+        let starts_with = |phrase: &[&str]| {
+            words.len() >= phrase.len() && words.iter().zip(phrase).all(|(w, p)| w == p)
+        };
+        if HALLUCINATION_PREFIXES.iter().any(|p| starts_with(p)) {
+            return true;
+        }
+        let Some(phrase) = HALLUCINATIONS.iter().find(|h| starts_with(h)) else {
+            return false;
+        };
+        words = &words[phrase.len()..];
+    }
+    true
 }
 
-fn bigrams(words: &[String]) -> Vec<(String, String)> {
-    words
-        .windows(2)
-        .map(|w| (w[0].clone(), w[1].clone()))
-        .collect()
+/// Trim ASR output, collapse runaway runs, and discard stock hallucinations.
+pub fn clean_transcription(text: &str) -> Option<String> {
+    let text = collapse_repetitions(text.trim());
+    (!is_hallucination(&text)).then(|| text.into_owned())
+}
+
+fn collapse_repetitions(text: &str) -> Cow<'_, str> {
+    let tokens: Vec<_> = text.split_whitespace().collect();
+    if tokens.len() < 5 {
+        return Cow::Borrowed(text);
+    }
+    let words: Vec<_> = tokens.iter().map(|token| normalize_words(token)).collect();
+    let mut output = None::<String>;
+    let mut copied_until = 0;
+    let base = text.as_ptr() as usize;
+    let mut start = 0;
+    while start < words.len() {
+        let rest = &words[start..];
+        let run = (1..=4).find_map(|width| {
+            let minimum = if width == 1 { 5 } else { 4 };
+            if rest.len() < width * minimum {
+                return None;
+            }
+            let phrase = &rest[..width];
+            if phrase.iter().any(|word| word.len() != 1)
+                || width > 1 && phrase.iter().all(|word| word == &phrase[0])
+            {
+                return None;
+            }
+            let count = rest
+                .chunks_exact(width)
+                .take_while(|part| *part == phrase)
+                .count();
+            (count >= minimum).then_some((width, count * width))
+        });
+        let Some((width, consumed)) = run else {
+            start += 1;
+            continue;
+        };
+        let keep = tokens[start + width - 1];
+        let last = tokens[start + consumed - 1];
+        let first_end = keep.as_ptr() as usize - base + keep.len();
+        let last_end = last.as_ptr() as usize - base + last.len();
+        let out = output.get_or_insert_with(String::new);
+        out.push_str(&text[copied_until..first_end]);
+        let trailing_punct = |token: &str| {
+            token
+                .chars()
+                .next_back()
+                .filter(|c| matches!(c, '.' | '?' | '!' | ','))
+        };
+        if let Some(punct) = trailing_punct(last) {
+            match trailing_punct(keep) {
+                None => out.push(punct),
+                Some(',') if punct != ',' => {
+                    out.pop();
+                    out.push(punct);
+                }
+                Some(_) => {}
+            }
+        }
+        copied_until = last_end;
+        start += consumed;
+    }
+    if let Some(mut out) = output {
+        out.push_str(&text[copied_until..]);
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn bigrams(words: &[String]) -> impl ExactSizeIterator<Item = (&str, &str)> {
+    words.windows(2).map(|w| (w[0].as_str(), w[1].as_str()))
 }
 
 /// Share of `a`'s word bigrams that also occur in `b` (multiset containment), i.e. an
 /// order-aware similarity; 0.0 when `a` has fewer than two words.
 pub fn bigram_containment(a: &str, b: &str) -> f64 {
-    let a = bigrams(&normalize_words(a));
-    if a.is_empty() {
+    let a_words = normalize_words(a);
+    let a = bigrams(&a_words);
+    let count = a.len();
+    if count == 0 {
         return 0.0;
     }
-    let mut pool: HashMap<(String, String), usize> = HashMap::new();
-    for bg in bigrams(&normalize_words(b)) {
+    let b_words = normalize_words(b);
+    let mut pool: HashMap<_, usize> = HashMap::new();
+    for bg in bigrams(&b_words) {
         *pool.entry(bg).or_default() += 1;
     }
     let mut hits = 0usize;
-    for bg in &a {
-        if let Some(n) = pool.get_mut(bg)
+    for bg in a {
+        if let Some(n) = pool.get_mut(&bg)
             && *n > 0
         {
             *n -= 1;
             hits += 1;
         }
     }
-    hits as f64 / a.len() as f64
+    hits as f64 / count as f64
 }
 
 #[cfg(test)]
@@ -124,6 +206,58 @@ mod tests {
         assert!(!is_hallucination(
             "Terima kasih telah menonton, sekarang kita bahas anggaran"
         ));
+    }
+
+    #[test]
+    fn transcript_cleaning_collapses_runaway_words_and_phrases() {
+        for (raw, expected) in [
+            ("Ya ya YA, ya ya lanjut.", "Ya lanjut."),
+            (
+                "terima kasih terima kasih terima kasih terima kasih",
+                "terima kasih",
+            ),
+            (
+                "Kita bisa. Kita bisa. Kita bisa. Kita bisa. Oke.",
+                "Kita bisa. Oke.",
+            ),
+            ("I agree I agree I agree I agree", "I agree"),
+            (
+                "Let's start today Let's start today Let's start today Let's start today",
+                "Let's start today",
+            ),
+            (
+                "go ahead with it go ahead with it go ahead with it go ahead with it",
+                "go ahead with it",
+            ),
+            ("stop stop stop stop stop and go go go go go", "stop and go"),
+            ("Ya ya ya ya ya.", "Ya."),
+            ("Ya ya ya ya ya?", "Ya?"),
+            ("Ya ya ya ya ya!", "Ya!"),
+            ("Ya ya ya ya ya, lanjut.", "Ya, lanjut."),
+            ("Ya, ya, ya, ya, ya.", "Ya."),
+            ("I agree I agree I agree I agree.", "I agree."),
+        ] {
+            assert_eq!(clean_transcription(raw).as_deref(), Some(expected), "{raw}");
+        }
+    }
+
+    #[test]
+    fn transcript_cleaning_preserves_natural_repeats_and_reduplication() {
+        for speech in [
+            "sama-sama, hati-hati, jalan-jalan, masing-masing",
+            "ya ya",
+            "ya ya ya ya",
+            "tidak apa-apa, tidak apa-apa",
+            "terima kasih terima kasih terima kasih",
+            "very very unlikely",
+            "No, no, and no again.",
+            "thanks for watching the product demo live.",
+            "we can do it we can win it we can do it we can ship it",
+        ] {
+            assert_eq!(clean_transcription(speech).as_deref(), Some(speech));
+        }
+        assert_eq!(clean_transcription(" thanks for watching "), None);
+        assert_eq!(clean_transcription("  "), None);
     }
 
     #[test]
