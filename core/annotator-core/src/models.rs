@@ -85,13 +85,7 @@ impl ModelStore {
     }
 
     fn new_with_read_timeout(dir: impl Into<PathBuf>, read_timeout: Duration) -> Result<Self> {
-        let builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .read_timeout(read_timeout);
-        #[cfg(not(test))]
-        let builder = builder.https_only(true);
-        let client = builder
-            .build()
+        let client = http::download_client(read_timeout)
             .map_err(|e| Error::Model(e.without_url().to_string()))?;
         Ok(Self {
             dir: dir.into(),

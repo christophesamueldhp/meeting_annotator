@@ -1,8 +1,8 @@
-import { memo, useEffect, useEffectEvent, useRef, useState, type RefObject } from "react";
-import { events, type AnnotationTag, type DraftLine, type MeetingAnnotations, type Meta, type Track } from "../api";
+import { memo, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import { events, type AnnotationTag, type DraftLine, type LiveMarker, type MeetingAnnotations, type Meta, type Track } from "../api";
 import { formatClock, formatTimestamp } from "../format";
 import { activitySpans, addSample, litBars } from "../lib/activity";
-import { ANNOTATION_TAGS, addLiveMarker, appendScratchpadTimestamp, removeLiveMarker, setScratchpad } from "../lib/annotations";
+import { ANNOTATION_TAGS, addLiveMarker, appendScratchpadTimestamp, removeLiveMarker, setScratchpad, type AnnotationStore } from "../lib/annotations";
 import type { CarryOverSources } from "../lib/carryOver";
 import { isEditingTarget } from "../lib/playback";
 import { activeElapsed, type RecordingClock } from "../lib/recordingClock";
@@ -13,9 +13,43 @@ import { Icon } from "./Icon";
 import { BrandMark } from "./BrandMark";
 import { parseRecordingCommand } from "../lib/recordingCommand";
 import { PaneHeader } from "./PaneHeader";
-import { Scratchpad } from "./Scratchpad";
+import { BoundScratchpad } from "./Scratchpad";
 import { SpeakersSelect } from "./SpeakersSelect";
 import { TagEditor } from "./TagEditor";
+
+const EMPTY_MARKERS: LiveMarker[] = [];
+
+interface LevelHub {
+  get: (track: Track) => number;
+  subscribe: (track: Track, listener: () => void) => () => void;
+  push: (track: Track, rms: number) => void;
+  reset: () => void;
+}
+
+function createLevelHub(): LevelHub {
+  const values: Record<Track, number> = { mic: 0, system: 0 };
+  const listeners: Record<Track, Set<() => void>> = { mic: new Set(), system: new Set() };
+  return {
+    get: (track) => values[track],
+    subscribe(track, listener) {
+      listeners[track].add(listener);
+      return () => { listeners[track].delete(listener); };
+    },
+    push(track, rms) {
+      const lit = litBars(rms);
+      if (values[track] === lit) return;
+      values[track] = lit;
+      for (const listener of listeners[track]) listener();
+    },
+    reset() {
+      for (const track of ["mic", "system"] as const) {
+        if (values[track] === 0) continue;
+        values[track] = 0;
+        for (const listener of listeners[track]) listener();
+      }
+    },
+  };
+}
 
 interface Props {
   meeting: Meta;
@@ -23,7 +57,7 @@ interface Props {
   onTagsChange: (tags: string[]) => Promise<void>;
   carryOver: CarryOverSources;
   visible: boolean;
-  annotations: MeetingAnnotations | undefined;
+  annotationStore: AnnotationStore;
   onAnnotationsChange: (id: string, edit: (data: MeetingAnnotations) => MeetingAnnotations) => void;
   device: string;
   systemDevice: string | null;
@@ -66,8 +100,8 @@ const ActivityLane = memo(function ActivityLane({
   buckets,
   elapsed,
   track,
-  clock,
-  visible,
+  levels,
+  active,
 }: {
   name: string;
   device: string;
@@ -75,8 +109,8 @@ const ActivityLane = memo(function ActivityLane({
   buckets: number[];
   elapsed: number;
   track: Track;
-  clock: RecordingClock;
-  visible: boolean;
+  levels: LevelHub;
+  active: boolean;
 }) {
   return (
     <div className="activity-lane">
@@ -87,7 +121,7 @@ const ActivityLane = memo(function ActivityLane({
       <div className="activity-track" aria-hidden="true">
         <ActivitySpans buckets={buckets} elapsed={elapsed} color={color} />
       </div>
-      <LiveMeter track={track} clock={clock} visible={visible} />
+      <LiveMeter track={track} levels={levels} active={active} />
     </div>
   );
 });
@@ -121,18 +155,10 @@ function ElapsedClock({ clock, visible, hud }: { clock: RecordingClock; visible:
   return <p className={hud ? "hud-clock mono" : "timer mono"} aria-label={S.elapsedTime}>{formatClock(elapsed)}</p>;
 }
 
-const LiveMeter = memo(function LiveMeter({ track, clock, visible }: { track: Track; clock: RecordingClock; visible: boolean }) {
-  const latest = useRef<{ clock: RecordingClock; lit: number } | null>(null);
-  const [level, setLevel] = useState<typeof latest.current>(null);
-  useEvent(events.recordingLevel, (sample) => {
-    if (!visible || clock.kind === "paused" || sample.track !== track) return;
-    const lit = litBars(sample.rms);
-    if (latest.current?.clock === clock && latest.current.lit === lit) return;
-    latest.current = { clock, lit };
-    setLevel(latest.current);
-  });
-  return <LevelBars color={speakerColor(TRACK_COLOR[track])}
-    lit={clock.kind === "running" && level?.clock === clock ? level.lit : 0} />;
+const LiveMeter = memo(function LiveMeter({ track, levels, active }: { track: Track; levels: LevelHub; active: boolean }) {
+  const subscribe = useMemo(() => (listener: () => void) => levels.subscribe(track, listener), [levels, track]);
+  const lit = useSyncExternalStore(subscribe, () => (active ? levels.get(track) : 0));
+  return <LevelBars color={speakerColor(TRACK_COLOR[track])} lit={lit} />;
 });
 
 interface ActivitySamples {
@@ -147,17 +173,19 @@ interface RecordingTrack {
   device: string;
 }
 
-function RecordingActivity({ samples, clock, visible, tracks, micSilent, onOpenMicSettings, onOpenSystemSettings }: {
+function RecordingActivity({ samples, clock, visible, tracks, levels, micSilent, onOpenMicSettings, onOpenSystemSettings }: {
   samples: RefObject<ActivitySamples>;
   clock: RecordingClock;
   visible: boolean;
   tracks: RecordingTrack[];
+  levels: LevelHub;
   micSilent: boolean;
   onOpenMicSettings: () => void;
   onOpenSystemSettings: () => void;
 }) {
   const [activity, setActivity] = useState(() => ({ ...samples.current, elapsed: activeElapsed(clock) }));
   const elapsed = clock.kind === "paused" ? activeElapsed(clock) : activity.elapsed;
+  const active = visible && clock.kind === "running";
   useEffect(() => {
     if (!visible) return;
     const sample = () => setActivity({ ...samples.current, elapsed: activeElapsed(clock) });
@@ -173,7 +201,7 @@ function RecordingActivity({ samples, clock, visible, tracks, micSilent, onOpenM
       <section className="activity" aria-label={S.whoIsTalking}>
         {tracks.map(({ track, name, device }) => (
           <ActivityLane key={track} track={track} name={name} device={device} color={speakerColor(TRACK_COLOR[track])}
-            buckets={activity.buckets[track]} elapsed={elapsed} clock={clock} visible={visible} />
+            buckets={activity.buckets[track]} elapsed={elapsed} levels={levels} active={active} />
         ))}
       </section>
       {micSilent && !activity.micHeard && (
@@ -226,7 +254,7 @@ export function RecordingPane({
   onTagsChange,
   carryOver,
   visible,
-  annotations,
+  annotationStore,
   onAnnotationsChange,
   device,
   systemDevice,
@@ -246,6 +274,11 @@ export function RecordingPane({
   onOpenSystemSettings,
 }: Props) {
   const { id: meetingId, title } = meeting;
+  const subscribeAnnotations = useMemo(() => (listener: () => void) => annotationStore.subscribe(meetingId, listener),
+    [annotationStore, meetingId]);
+  const annotationsLoaded = useSyncExternalStore(subscribeAnnotations, () => annotationStore.get(meetingId) !== undefined);
+  const liveMarkers = useSyncExternalStore(subscribeAnnotations, () => annotationStore.get(meetingId)?.liveMarkers ?? EMPTY_MARKERS);
+  const [levels] = useState(createLevelHub);
   const online = systemDevice !== null;
   const paused = clock.kind === "paused";
   const samples = useRef<ActivitySamples>({ buckets: { mic: [], system: [] }, micHeard: false, systemHeard: false });
@@ -258,7 +291,7 @@ export function RecordingPane({
   const scratchpadInput = useRef<HTMLTextAreaElement>(null);
   const hudToggle = useRef<HTMLButtonElement>(null);
   const usedHud = useRef(false);
-  const canAnnotate = annotations !== undefined && !stopping;
+  const canAnnotate = annotationsLoaded && !stopping;
   const canTimestamp = canAnnotate && !togglingPause;
 
   function markMoment(markTag = miniHud ? tag : "key", text = miniHud ? label : "") {
@@ -325,8 +358,12 @@ export function RecordingPane({
     if (miniHud || usedHud.current) hudToggle.current?.focus();
     usedHud.current = miniHud;
   }, [miniHud]);
+  useEffect(() => {
+    if (paused) levels.reset();
+  }, [paused, levels]);
   useEvent(events.recordingLevel, ({ track, rms }) => {
     if (paused) return;
+    if (visible) levels.push(track, rms);
     const previous = samples.current;
     const buckets = addSample(previous.buckets[track], activeElapsed(clock), rms);
     const micHeard = previous.micHeard || (track === "mic" && rms > 0);
@@ -363,7 +400,7 @@ export function RecordingPane({
       {S.draftUnavailable}{draftError && ` ${draftError}`}
     </p>
   );
-  const markCount = S.markCount(annotations?.liveMarkers.length ?? 0);
+  const markCount = S.markCount(liveMarkers.length);
 
   const pauseButton = (
     <button type="button" className="btn btn-secondary compact"
@@ -394,7 +431,7 @@ export function RecordingPane({
               return (
                 <span key={track} className="hud-meter" role="img" aria-label={name} title={name}>
                   <Icon name={track === "mic" ? "mic" : "audio"} size={12} />
-                  <LiveMeter track={track} clock={clock} visible={visible} />
+                  <LiveMeter track={track} levels={levels} active={visible && !paused} />
                 </span>
               );
             })}
@@ -459,7 +496,7 @@ export function RecordingPane({
               {stopButton}
             </div>
           </div>
-          <RecordingActivity samples={samples} clock={clock} visible={visible} tracks={tracks}
+          <RecordingActivity samples={samples} clock={clock} visible={visible} tracks={tracks} levels={levels}
             micSilent={micSilent} onOpenMicSettings={onOpenMicSettings} onOpenSystemSettings={onOpenSystemSettings} />
           <p className="notice">{S.notice}</p>
           <details className="capture-details">
@@ -470,7 +507,7 @@ export function RecordingPane({
         </div>
         {live && !showDraft && draftAlert}
         <div className="recording-workbench" data-live={live && showDraft || undefined}>
-          <Scratchpad meeting={meeting} carryOver={carryOver} value={annotations?.scratchpad ?? ""} disabled={!canAnnotate}
+          <BoundScratchpad store={annotationStore} meetingId={meetingId} meeting={meeting} carryOver={carryOver} disabled={!canAnnotate}
             live={{ inputRef: scratchpadInput, commitCommand, tools: (
               <>
                 <span key={markCount} className="mark-total mono" role="status">{markCount}</span>
@@ -490,7 +527,7 @@ export function RecordingPane({
                   ))}
                 </div>
                 <ul className="capture-list">
-                  {annotations?.liveMarkers.slice().reverse().map((marker) => (
+                  {liveMarkers.slice().reverse().map((marker) => (
                     <li key={marker.id}>
                       <span className="mono">{formatTimestamp(marker.time)}</span>
                       <select aria-label="Marker category" value={marker.tag} disabled={!canAnnotate}

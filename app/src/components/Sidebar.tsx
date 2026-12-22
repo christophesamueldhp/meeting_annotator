@@ -2,7 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "
 import { api, type JobProgress, type Meta, type RecordingMode, type SearchHit } from "../api";
 import { formatDuration, formatTimestamp } from "../format";
 import { groupMeetings, timeLabel } from "../lib/groups";
-import { createMeetingSearch, filterMeetings, highlightSnippet, parseMeetingQuery, type MeetingSearchResult } from "../lib/search";
+import { createMeetingSearch, filterMeetings, highlightSnippet, parseMeetingQuery, searchableMeetingsKey, type MeetingSearchResult } from "../lib/search";
 import { matchesMeetingTags } from "../lib/tags";
 import { speakerColor, stripRuns, type Strip } from "../lib/timeline";
 import { S } from "../strings";
@@ -68,10 +68,11 @@ export const Sidebar = memo(function Sidebar({ open, onClose, meetings, tags, se
   const { tokens } = parseMeetingQuery(term);
   const activeTag = tagFilter && tags.includes(tagFilter) ? tagFilter : null;
   const searchTerm = activeTag ? `tag:${activeTag} ${term}` : term;
+  const meetingsKey = useMemo(() => searchableMeetingsKey(meetings), [meetings]);
 
   useEffect(() => {
     if (searchable) return meetingSearch.run(searchTerm, setSearchResult);
-  }, [meetingSearch, searchable, searchTerm, meetings]);
+  }, [meetingSearch, searchable, searchTerm, meetingsKey]);
 
 
   function updateQuery(next: string) {

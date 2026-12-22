@@ -1,4 +1,4 @@
-use crate::filters::{bigram_containment, normalize_words};
+use crate::filters::{bigram_containment_words, normalize_words};
 use crate::transcript::Segment;
 
 /// A mic segment is echo when at least this share of it overlaps system speech ...
@@ -16,7 +16,11 @@ pub fn remove_echo(mic: Vec<Segment>, system: &[Segment]) -> Vec<Segment> {
 
 fn is_echo(m: &Segment, system: &[Segment]) -> bool {
     let duration = m.end - m.start;
-    if duration <= 0.0 || normalize_words(&m.text).len() < ECHO_MIN_WORDS {
+    if duration <= 0.0 {
+        return false;
+    }
+    let mic_words = normalize_words(&m.text);
+    if mic_words.len() < ECHO_MIN_WORDS {
         return false;
     }
     let mut overlapping: Vec<&Segment> = system
@@ -28,7 +32,7 @@ fn is_echo(m: &Segment, system: &[Segment]) -> bool {
     }
     overlapping.sort_by(|a, b| a.start.total_cmp(&b.start));
     let system_text: Vec<&str> = overlapping.iter().map(|s| s.text.as_str()).collect();
-    bigram_containment(&m.text, &system_text.join(" ")) >= ECHO_MIN_SIMILARITY
+    bigram_containment_words(&mic_words, &system_text.join(" ")) >= ECHO_MIN_SIMILARITY
 }
 
 fn overlap_share(m: &Segment, overlapping: &[&Segment]) -> f64 {

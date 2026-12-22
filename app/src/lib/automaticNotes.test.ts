@@ -38,7 +38,6 @@ test("generation waits for saved edits and flushes the latest scratchpad without
   const saves = createSaveQueue();
   const annotations = createAnnotationStore(async (_, data) => {
     order.push(data.scratchpad);
-    return data;
   });
   annotations.open("new", EMPTY_ANNOTATIONS);
   annotations.edit("new", (data) => setScratchpad(data, "My view"));

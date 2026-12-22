@@ -99,6 +99,7 @@ export function hasAnnotations(data: MeetingAnnotations): boolean {
 interface AnnotationDraft {
   data: MeetingAnnotations;
   saved: MeetingAnnotations;
+  snapshot: MeetingAnnotations;
   migrateLegacy: boolean;
 }
 
@@ -110,14 +111,35 @@ interface DelayedSave {
   finish: (write: boolean) => void;
 }
 
+export type AnnotationStore = ReturnType<typeof createAnnotationStore>;
+
 export function createAnnotationStore(
-  save: (id: string, data: MeetingAnnotations) => Promise<MeetingAnnotations>,
+  save: (id: string, data: MeetingAnnotations) => Promise<void>,
   storage?: AnnotationStorage,
 ) {
   const drafts = new Map<string, AnnotationDraft>();
   const saves = createSaveQueue();
   const pendingActions = new Map<string, Set<string>>();
   const delayed = new Map<string, DelayedSave>();
+  const listeners = new Map<string, Set<() => void>>();
+
+  function computeSnapshot(id: string, data: MeetingAnnotations) {
+    let snapshot = data;
+    const pending = pendingActions.get(id);
+    if (pending) {
+      for (const key of pending) snapshot = toggleActionCompleted(snapshot, key);
+    }
+    return snapshot;
+  }
+
+  function notify(id: string) {
+    const draft = drafts.get(id);
+    if (draft) draft.snapshot = computeSnapshot(id, draft.data);
+    const set = listeners.get(id);
+    if (set) {
+      for (const listener of set) listener();
+    }
+  }
 
   async function writeDraft(id: string, draft: AnnotationDraft) {
     const { data } = draft;
@@ -165,7 +187,8 @@ export function createAnnotationStore(
   function openDraft(id: string, stored: MeetingAnnotations) {
     const legacy = hasAnnotations(stored) ? EMPTY_ANNOTATIONS : readLegacyAnnotations(id, storage);
     const migrateLegacy = hasAnnotations(legacy);
-    const draft = { data: migrateLegacy ? legacy : stored, saved: stored, migrateLegacy };
+    const data = migrateLegacy ? legacy : stored;
+    const draft: AnnotationDraft = { data, saved: stored, snapshot: computeSnapshot(id, data), migrateLegacy };
     drafts.set(id, draft);
     return draft;
   }
@@ -179,12 +202,18 @@ export function createAnnotationStore(
   }
 
   return {
-    get(id: string) {
-      let data = drafts.get(id)?.data;
-      if (data) {
-        for (const key of pendingActions.get(id) ?? []) data = toggleActionCompleted(data, key);
+    get: (id: string) => drafts.get(id)?.snapshot,
+    subscribe(id: string, listener: () => void) {
+      let set = listeners.get(id);
+      if (!set) {
+        set = new Set();
+        listeners.set(id, set);
       }
-      return data;
+      set.add(listener);
+      return () => {
+        set.delete(listener);
+        if (set.size === 0) listeners.delete(id);
+      };
     },
     isActionCompleted(id: string, key: string, fallback: boolean) {
       const completed = drafts.get(id)?.data.completedActions.includes(key) ?? fallback;
@@ -194,6 +223,7 @@ export function createAnnotationStore(
     open(id: string, stored: MeetingAnnotations) {
       if (drafts.has(id)) return;
       const draft = openDraft(id, stored);
+      notify(id);
       if (draft.migrateLegacy) return persist(id, draft);
     },
     edit(id: string, update: (data: MeetingAnnotations) => MeetingAnnotations) {
@@ -203,6 +233,7 @@ export function createAnnotationStore(
       const after = update(before);
       if (before === after) return;
       draft.data = after;
+      notify(id);
       const markerLabelOnly = before.liveMarkers !== after.liveMarkers &&
         before.liveMarkers.length === after.liveMarkers.length &&
         after.liveMarkers.every((marker, index) => {
@@ -227,6 +258,7 @@ export function createAnnotationStore(
       if (pending.has(key)) return;
       pending.add(key);
       pendingActions.set(id, pending);
+      notify(id);
       release(id, true);
       return saves.enqueue(id, async () => {
         try {
@@ -244,17 +276,19 @@ export function createAnnotationStore(
               : { ...current.data, completedActions: stored.completedActions };
             current.saved = stored;
           } else {
-            drafts.set(id, { data: stored, saved: stored, migrateLegacy: false });
+            drafts.set(id, { data: stored, saved: stored, snapshot: stored, migrateLegacy: false });
           }
         } finally {
           pending.delete(key);
           if (!pending.size) pendingActions.delete(id);
+          notify(id);
         }
       });
     },
     replace(id: string, stored: MeetingAnnotations) {
       release(id, false);
-      drafts.set(id, { data: stored, saved: stored, migrateLegacy: false });
+      drafts.set(id, { data: stored, saved: stored, snapshot: computeSnapshot(id, stored), migrateLegacy: false });
+      notify(id);
     },
     flush,
     async flushAll() {
@@ -275,6 +309,7 @@ export function createAnnotationStore(
       release(id, false);
       drafts.delete(id);
       clearLegacyAnnotations(id, storage);
+      notify(id);
     },
   };
 }

@@ -1,4 +1,6 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -12,7 +14,7 @@ pub use crate::openrouter::{DEFAULT_BASE_URL, MAX_ATTEMPTS};
 use crate::pipeline::CancelToken;
 use crate::{Error, Result};
 
-/// Open-weight, audio-capable models on OpenRouter (checked 2026-09-26). Changing this list is a code change.
+/// Audio-capable chat models on OpenRouter that take `input_audio` on `/chat/completions`.
 pub const ALLOWED_MODELS: &[&str] = &[
     "xiaomi/mimo-v2.5",
     "mistralai/voxtral-small-24b-2507",
@@ -69,12 +71,8 @@ impl OpenRouterEngine {
 
     pub fn for_endpoint(model: &str, base_url: &ApiBaseUrl, api_key: &str) -> Result<Self> {
         let model = model.trim();
-        if !ALLOWED_MODELS.contains(&model) && !TRANSCRIPTION_MODELS.contains(&model) {
-            return Err(Error::OpenRouter(format!(
-                "model '{model}' is not on the supported model allowlist: {}, {}",
-                TRANSCRIPTION_MODELS.join(", "),
-                ALLOWED_MODELS.join(", ")
-            )));
+        if model.is_empty() {
+            return Err(Error::OpenRouter("Choose an ASR model.".into()));
         }
         Ok(Self {
             client: Client::new(base_url, api_key, Duration::from_secs(60))?,
@@ -105,7 +103,14 @@ impl OpenRouterEngine {
     }
 
     fn is_transcription(&self) -> bool {
-        TRANSCRIPTION_MODELS.contains(&self.model.as_str())
+        if TRANSCRIPTION_MODELS.contains(&self.model.as_str()) {
+            return true;
+        }
+        if ALLOWED_MODELS.contains(&self.model.as_str()) {
+            return false;
+        }
+        let lower = self.model.to_ascii_lowercase();
+        lower.contains("whisper") || lower.contains("transcribe") || !self.client.is_openrouter()
     }
 }
 
@@ -165,18 +170,23 @@ pub fn transcription_body(model: &str, opts: &AsrOptions, audio: &[u8]) -> Value
     body
 }
 
+fn unique_boundary(prompt: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let hi = RandomState::new().hash_one(seq);
+        let lo = RandomState::new().hash_one(seq.wrapping_add(1));
+        let candidate = format!("----meeting-annotator-{hi:016x}{lo:016x}");
+        if !prompt.contains(&candidate) {
+            return candidate;
+        }
+    }
+}
+
 fn multipart_transcription(model: &str, opts: &AsrOptions, audio: &[u8]) -> (String, Vec<u8>) {
     let format = audio_format(audio);
     let prompt = opts.glossary.join(", ");
-    let boundary = (0..)
-        .map(|n| format!("meeting-annotator-audio-boundary-{n}"))
-        .find(|candidate| {
-            !prompt.contains(candidate)
-                && !audio
-                    .windows(candidate.len())
-                    .any(|w| w == candidate.as_bytes())
-        })
-        .expect("finite audio with an unused boundary");
+    let boundary = unique_boundary(&prompt);
     let mut fields = vec![("model", model), ("temperature", "0")];
     if opts.lang != Lang::Auto {
         fields.push(("language", opts.lang.code()));
@@ -235,9 +245,7 @@ impl AsrEngine for OpenRouterEngine {
                 let (content_type, body) = multipart_transcription(&self.model, opts, &audio);
                 self.client
                     .call_with("audio/transcriptions", "/text", cancel, |request| {
-                        request
-                            .header("Content-Type", &content_type)
-                            .body(body.clone())
+                        request.header("Content-Type", &content_type).body(body)
                     })?
             };
             text.trim().to_owned()
@@ -280,18 +288,49 @@ mod tests {
     }
 
     #[test]
-    fn only_allowlisted_models_and_a_key_are_accepted() {
+    fn any_nonempty_model_is_accepted_and_empty_model_or_missing_key_is_rejected() {
         assert!(matches!(
-            OpenRouterEngine::new("google/gemini-2.5-flash", "k"),
+            OpenRouterEngine::new("  ", "k"),
             Err(Error::OpenRouter(_))
         ));
         assert!(matches!(
             OpenRouterEngine::new(MODEL, "  "),
             Err(Error::OpenRouter(_))
         ));
+        assert!(OpenRouterEngine::new("google/gemini-2.5-flash", "k").is_ok());
         assert!(OpenRouterEngine::new(MODEL, "k").is_ok());
         assert!(OpenRouterEngine::new(FINAL_MODEL, "k").is_ok());
         assert!(OpenRouterEngine::new(LIVE_MODEL, "k").is_ok());
+    }
+
+    #[test]
+    fn endpoint_routing_matches_model_and_provider() {
+        let openai_custom =
+            OpenRouterEngine::for_endpoint("custom-stt-v2", &ApiBaseUrl::openai(), "sk-key")
+                .unwrap();
+        assert!(openai_custom.is_transcription());
+
+        let openrouter_whisper =
+            OpenRouterEngine::new("distil-whisper/distil-large-v3", "or-key").unwrap();
+        assert!(openrouter_whisper.is_transcription());
+
+        let openrouter_transcribe =
+            OpenRouterEngine::new("vendor/fast-transcribe-v1", "or-key").unwrap();
+        assert!(openrouter_transcribe.is_transcription());
+
+        let openrouter_chat = OpenRouterEngine::new("google/gemini-2.5-flash", "or-key").unwrap();
+        assert!(!openrouter_chat.is_transcription());
+
+        let openrouter_known_chat = OpenRouterEngine::new(MODEL, "or-key").unwrap();
+        assert!(!openrouter_known_chat.is_transcription());
+
+        let custom_base = ApiBaseUrl::parse("http://127.0.0.1:8000/v1").unwrap();
+        let custom_server =
+            OpenRouterEngine::for_endpoint("faster-whisper-large-v3", &custom_base, "").unwrap();
+        assert!(custom_server.is_transcription());
+        let custom_unlisted =
+            OpenRouterEngine::for_endpoint("my-local-stt", &custom_base, "").unwrap();
+        assert!(custom_unlisted.is_transcription());
     }
 
     #[test]
@@ -376,7 +415,8 @@ mod tests {
             "Hello"
         );
         assert_eq!(engine.name(), format!("self-hosted:{FINAL_MODEL}"));
-        assert!(OpenRouterEngine::for_endpoint("unlisted-model", &base, "").is_err());
+        assert!(OpenRouterEngine::for_endpoint("unlisted-model", &base, "").is_ok());
+        assert!(OpenRouterEngine::for_endpoint(" ", &base, "").is_err());
         assert!(OpenRouterEngine::for_endpoint(FINAL_MODEL, &ApiBaseUrl::default(), "").is_err());
         request.assert();
     }

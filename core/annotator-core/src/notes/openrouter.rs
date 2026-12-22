@@ -8,13 +8,6 @@ use crate::openrouter::{ApiBaseUrl, Client, StreamOutcome};
 use crate::pipeline::CancelToken;
 use crate::{Error, Result};
 
-/// Remote chat models allowed for notes and Ask meetings.
-pub const NOTES_MODELS: &[&str] = &[
-    "gpt-6-luna",
-    "gpt-5.6-luna",
-    "deepseek/deepseek-v3.2",
-    "google/gemma-4-31b-it",
-];
 pub const OPENAI_NOTES_MODEL: &str = "gpt-6-luna";
 pub const NOTES_MODEL: &str = "deepseek/deepseek-v3.2";
 pub const NOTES_REASONING: bool = true;
@@ -64,12 +57,6 @@ impl OpenRouterLlm {
         let model = model.trim();
         if model.is_empty() {
             return Err(Error::OpenRouter("Choose a notes model.".into()));
-        }
-        if !base_url.is_loopback() && !NOTES_MODELS.contains(&model) {
-            return Err(Error::OpenRouter(format!(
-                "model '{model}' is not on the supported model allowlist: {}",
-                NOTES_MODELS.join(", ")
-            )));
         }
         Ok(Self {
             client: Client::new(base_url, api_key, TIMEOUT)?.without_timeout_retries(),
@@ -222,17 +209,22 @@ mod tests {
     use httpmock::prelude::*;
 
     #[test]
-    fn only_allowlisted_models_and_a_key_are_accepted() {
+    fn any_nonempty_model_is_accepted_and_empty_model_or_missing_key_is_rejected() {
         assert!(matches!(
-            OpenRouterLlm::new("openai/gpt-4o", "k"),
+            OpenRouterLlm::new("  ", "k"),
             Err(Error::OpenRouter(_))
         ));
         assert!(matches!(
             OpenRouterLlm::new(NOTES_MODEL, " "),
             Err(Error::OpenRouter(_))
         ));
-        assert!(NOTES_MODELS.contains(&NOTES_MODEL));
+        assert!(OpenRouterLlm::new("openai/gpt-4o", "k").is_ok());
         assert!(OpenRouterLlm::new(NOTES_MODEL, "k").is_ok());
+        assert!(OpenRouterLlm::for_endpoint("gpt-4o", &ApiBaseUrl::openai(), "sk-test").is_ok());
+        assert!(matches!(
+            OpenRouterLlm::for_endpoint("gpt-4o", &ApiBaseUrl::openai(), " "),
+            Err(Error::OpenRouter(_))
+        ));
     }
 
     #[test]
@@ -293,14 +285,15 @@ mod tests {
     }
 
     #[test]
-    fn only_loopback_accepts_arbitrary_nonempty_model_tags() {
+    fn loopback_and_custom_remote_endpoints_accept_any_nonempty_model_tag() {
         let local = ApiBaseUrl::parse("http://[::1]:1234/v1").unwrap();
         let remote = ApiBaseUrl::parse("https://models.internal:8000/v1").unwrap();
         let llm = OpenRouterLlm::for_endpoint(" gemma3:27b ", &local, "").unwrap();
         assert_eq!(llm.name(), "self-hosted:gemma3:27b");
         assert!(OpenRouterLlm::for_endpoint(" ", &local, "").is_err());
-        assert!(OpenRouterLlm::for_endpoint("gemma3:27b", &remote, "").is_err());
-        assert!(OpenRouterLlm::for_endpoint(NOTES_MODEL, &remote, "").is_ok());
+        let remote_llm = OpenRouterLlm::for_endpoint("gemma3:27b", &remote, "").unwrap();
+        assert_eq!(remote_llm.name(), "self-hosted:gemma3:27b");
+        assert!(OpenRouterLlm::for_endpoint("", &remote, "").is_err());
     }
 
     #[test]

@@ -1,12 +1,13 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use annotator_core::notes::ActionItem;
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::library::Library;
+use crate::library::{Library, Meta};
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct InboxActionItem {
     pub meeting_id: String,
     pub meeting_title: String,
@@ -40,32 +41,32 @@ pub(crate) fn action_items_for(lib: &Library, id: &str) -> Result<Vec<InboxActio
     action_items(lib, [lib.load(id)?])
 }
 
-fn action_items(
-    lib: &Library,
-    meetings: impl IntoIterator<Item = crate::library::Meta>,
-) -> Result<Vec<InboxActionItem>> {
-    let mut items = Vec::new();
-    for meta in meetings {
+fn action_items_for_meta(lib: &Library, meta: &Meta) -> Result<Arc<Vec<InboxActionItem>>> {
+    lib.cached_inbox_items(&meta.id, || {
         let id = &meta.id;
         let Some(stored) = lib
-            .load_notes(id)
+            .load_notes_cached(id)
             .ok()
             .flatten()
             .filter(|stored| !stored.outdated && !stored.notes.action_items.is_empty())
         else {
-            continue;
+            return Ok(Arc::new(Vec::new()));
         };
-        let annotations = lib.load_annotations(id).unwrap_or_default();
+        let annotations = lib.load_annotations_cached(id).ok();
+        let completed_actions = annotations
+            .as_deref()
+            .map_or(&[][..], |a| a.completed_actions.as_slice());
         let transcript = stored
             .notes
             .action_items
             .iter()
             .any(|item| !item.sources.is_empty())
-            .then(|| lib.load_transcript(id).ok().flatten())
+            .then(|| lib.load_transcript_cached(id).ok().flatten())
             .flatten();
         let segments = transcript
-            .as_ref()
+            .as_deref()
             .map_or(&[][..], |t| t.segments.as_slice());
+        let mut items = Vec::with_capacity(stored.notes.action_items.len());
         for item in keyed_actions(&stored.notes.action_items) {
             let (item, action_key) = item?;
             let citation = item
@@ -76,7 +77,7 @@ fn action_items(
                 meeting_id: id.clone(),
                 meeting_title: meta.title.clone(),
                 created_at: meta.created_at,
-                completed: annotations.completed_actions.contains(&action_key),
+                completed: completed_actions.contains(&action_key),
                 action_key,
                 task: item.task.clone(),
                 assignee: item.assignee.clone(),
@@ -85,6 +86,18 @@ fn action_items(
                 segment_index: citation.map(|(index, _)| index),
             });
         }
+        Ok(Arc::new(items))
+    })
+}
+
+fn action_items(
+    lib: &Library,
+    meetings: impl IntoIterator<Item = Meta>,
+) -> Result<Vec<InboxActionItem>> {
+    let mut items = Vec::new();
+    for meta in meetings {
+        let cached = action_items_for_meta(lib, &meta)?;
+        items.extend(cached.iter().cloned());
     }
     items.sort_by_key(|item| item.completed);
     Ok(items)
@@ -258,5 +271,61 @@ mod tests {
             (keys[0], false)
         );
         assert_eq!((&*items[1].action_key, items[1].completed), (keys[1], true));
+    }
+
+    #[test]
+    fn inbox_cache_hits_on_unchanged_files_and_invalidates_on_disk_edits_and_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path());
+        let meta = meeting(&lib, "Sprint", &["Ship build"], false);
+        let mut t = transcript(&["spk0", "spk1"]);
+        t.segments[1].start = 12.5;
+        lib.save_transcript(&meta.id, &t).unwrap();
+
+        let items = list_action_items(&lib).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].timestamp_s, Some(12.5));
+        assert!(!items[0].completed);
+
+        let cached = lib
+            .cached_inbox_items(&meta.id, || panic!("unchanged inbox items were rebuilt"))
+            .unwrap();
+        assert_eq!(cached.len(), 1);
+
+        let folder = dir.path().join(&meta.id);
+        t.segments[1].start = 77.25;
+        fs::write(folder.join("transcript.json"), serde_json::to_vec(&t).unwrap()).unwrap();
+        let updated = list_action_items(&lib).unwrap();
+        assert_eq!(updated[0].timestamp_s, Some(77.25));
+
+        let annotations = MeetingAnnotations {
+            completed_actions: vec![r#"["Ship build",0]"#.into()],
+            ..Default::default()
+        };
+        fs::write(
+            folder.join("annotations.json"),
+            serde_json::to_vec(&annotations).unwrap(),
+        )
+        .unwrap();
+        assert!(list_action_items(&lib).unwrap()[0].completed);
+
+        let mut notes = lib.load_notes(&meta.id).unwrap().unwrap();
+        notes.notes.action_items[0].task = "Ship patched build".into();
+        fs::write(folder.join("notes.json"), serde_json::to_vec(&notes).unwrap()).unwrap();
+        let renamed = list_action_items(&lib).unwrap();
+        assert_eq!(renamed[0].task, "Ship patched build");
+        assert!(!renamed[0].completed);
+
+        let mut updated_meta = lib.load(&meta.id).unwrap();
+        updated_meta.title = "Release Sprint".into();
+        fs::write(
+            folder.join("meta.json"),
+            serde_json::to_vec(&updated_meta).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_action_items(&lib).unwrap()[0].meeting_title, "Release Sprint");
+
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(list_action_items(&lib).unwrap().is_empty());
     }
 }

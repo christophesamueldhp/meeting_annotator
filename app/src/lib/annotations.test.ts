@@ -133,9 +133,8 @@ test("legacy annotations survive a failed migration and clear after the next suc
   const marked = toggleSegmentBookmark(EMPTY_ANNOTATIONS, 1, 20);
   storage.setItem(storeKey, JSON.stringify({ old: { bookmarks: marked.bookmarks } }));
   let available = false;
-  const store = createAnnotationStore(async (_id, data) => {
+  const store = createAnnotationStore(async () => {
     if (!available) throw new Error("disk full");
-    return data;
   }, storage);
 
   const migration = store.open("old", EMPTY_ANNOTATIONS);
@@ -167,7 +166,6 @@ test("rapid edits serialize and flush the latest snapshot without replacing it o
       await release.promise;
     }
     written.push(data.scratchpad);
-    return data;
   }, memoryStorage());
   store.open("A", EMPTY_ANNOTATIONS);
   const first = store.edit("A", (data) => setScratchpad(data, "first"));
@@ -187,7 +185,7 @@ test("an optimistic action toggle stays in a scratchpad edit queued while it sav
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   let disk = EMPTY_ANNOTATIONS;
-  const store = createAnnotationStore(async (_id, data) => disk = data, memoryStorage());
+  const store = createAnnotationStore(async (_id, data) => { disk = data; }, memoryStorage());
   const key = '["Send report",0]';
   store.open("pilot", disk);
   const action = store.toggleAction({
@@ -233,7 +231,6 @@ test("scratchpad and margin-note edits share a trailing save", async (t) => {
   const written: string[][] = [];
   const store = createAnnotationStore(async (_id, data) => {
     written.push([data.scratchpad, data.bookmarks[0].note]);
-    return data;
   }, memoryStorage());
   store.open("meeting", toggleSegmentBookmark(EMPTY_ANNOTATIONS, 0, 0));
 
@@ -257,7 +254,6 @@ test("flush writes a pending draft immediately and reports a disk failure", asyn
   const store = createAnnotationStore(async (_id, data) => {
     if (!available) throw new Error("disk full");
     written.push(data.scratchpad);
-    return data;
   }, memoryStorage());
   store.open("meeting", EMPTY_ANNOTATIONS);
   const pending = store.edit("meeting", (data) => setScratchpad(data, "Carry forward"));
@@ -278,7 +274,6 @@ test("live marker label edits debounce while marker tag changes save immediately
   const store = createAnnotationStore(async (_id, data) => {
     const marker = data.liveMarkers[0];
     written.push({ tag: marker.tag, label: marker.label });
-    return data;
   }, memoryStorage());
   const seeded = addLiveMarker(EMPTY_ANNOTATIONS, 42, "key", "");
   const markerId = seeded.liveMarkers[0].id;
@@ -316,7 +311,6 @@ test("flushAll persists pending debounced edits across all meetings immediately"
   const written: [string, string][] = [];
   const store = createAnnotationStore(async (id, data) => {
     written.push([id, data.scratchpad]);
-    return data;
   }, memoryStorage());
   store.open("first", EMPTY_ANNOTATIONS);
   store.open("second", EMPTY_ANNOTATIONS);
@@ -328,4 +322,34 @@ test("flushAll persists pending debounced edits across all meetings immediately"
   await store.flushAll();
   await Promise.all([p1, p2]);
   assert.deepEqual(written, [["first", "Alpha"], ["second", "Beta"]]);
+});
+
+test("subscribe notifies only the edited meeting and keeps snapshots referentially stable", async () => {
+  const store = createAnnotationStore(async () => {}, memoryStorage());
+  store.open("a", EMPTY_ANNOTATIONS);
+  store.open("b", EMPTY_ANNOTATIONS);
+  let callsA = 0;
+  let callsB = 0;
+  const unsubA = store.subscribe("a", () => { callsA += 1; });
+  const unsubB = store.subscribe("b", () => { callsB += 1; });
+
+  const initialA = store.get("a");
+  assert.equal(store.get("a"), initialA);
+  const save = store.edit("a", (data) => setScratchpad(data, "hello"));
+  assert.equal(callsA, 1);
+  assert.equal(callsB, 0);
+  const updatedA = store.get("a");
+  assert.equal(updatedA?.scratchpad, "hello");
+  assert.equal(updatedA?.bookmarks, initialA?.bookmarks);
+  assert.equal(store.get("a"), updatedA);
+
+  store.edit("a", (data) => data);
+  assert.equal(callsA, 1);
+
+  unsubA();
+  unsubB();
+  const save2 = store.edit("a", (data) => setScratchpad(data, "world"));
+  assert.equal(callsA, 1);
+  await store.flushAll();
+  await Promise.all([save, save2]);
 });

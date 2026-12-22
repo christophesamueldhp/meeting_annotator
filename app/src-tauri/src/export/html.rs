@@ -287,14 +287,47 @@ fn citation(segment: Option<usize>, time: &str) -> String {
 }
 
 fn nearest_segment(segments: &[Segment], time: f64) -> Option<usize> {
-    segments
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            let distance = |s: &Segment| (s.start - time).max(time - s.end).max(0.0);
-            distance(a).total_cmp(&distance(b))
-        })
-        .map(|(index, _)| index)
+    if segments.is_empty() {
+        return None;
+    }
+    let distance = |s: &Segment| (s.start - time).max(time - s.end).max(0.0);
+    let idx = segments.partition_point(|s| s.start < time);
+    let mut best = match (idx.checked_sub(1), (idx < segments.len()).then_some(idx)) {
+        (Some(prev), Some(next)) => {
+            if distance(&segments[prev])
+                .total_cmp(&distance(&segments[next]))
+                .is_le()
+            {
+                prev
+            } else {
+                next
+            }
+        }
+        (Some(prev), None) => prev,
+        (None, Some(next)) => next,
+        (None, None) => return None,
+    };
+    let mut best_dist = distance(&segments[best]);
+    if best_dist == 0.0 {
+        return Some(best);
+    }
+    let mut back = idx.saturating_sub(1);
+    while back > 0 {
+        back -= 1;
+        let seg = &segments[back];
+        if time - seg.start > 30.0 {
+            break;
+        }
+        let d = distance(seg);
+        if d.total_cmp(&best_dist).is_le() {
+            best = back;
+            best_dist = d;
+            if best_dist == 0.0 {
+                break;
+            }
+        }
+    }
+    Some(best)
 }
 
 fn cited_text(mut text: &str, segments: &[Segment]) -> String {

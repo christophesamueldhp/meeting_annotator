@@ -3,7 +3,7 @@ import { api, type InboxActionItem, type JobProgress, type Meta } from "../api";
 import { formatDuration } from "../format";
 import { groupMeetings, timeLabel } from "../lib/groups";
 import { shortcutLabel } from "../lib/playback";
-import { createMeetingSearch, filterMeetings, parseMeetingQuery, type MeetingSearchResult } from "../lib/search";
+import { createMeetingSearch, filterMeetings, parseMeetingQuery, searchableMeetingsKey, type MeetingSearchResult } from "../lib/search";
 import { S } from "../strings";
 import { Icon, type IconName } from "./Icon";
 import { SearchHighlight, SearchResult, StatusText, type Selection } from "./Sidebar";
@@ -51,18 +51,27 @@ export function MeetingFinder(props: FinderProps) {
   const [result, setResult] = useState<MeetingSearchResult | null>(null);
   const term = query.trim();
   const deep = Array.from(term).length >= 2 || term.startsWith("#");
+  const meetingsKey = useMemo(() => searchableMeetingsKey(meetings), [meetings]);
   useEffect(() => {
     if (deep) return search.run(term, setResult);
-  }, [deep, term, meetings, search]);
-  const { tokens } = parseMeetingQuery(term);
-  const now = new Date();
-  const groups = groupMeetings(filterMeetings(meetings, term), now);
-  const hits = result?.kind === "matches" ? result.hits.filter(hit => hit.kind !== "title" && hit.kind !== "speaker") : [];
-  const words = term.toLowerCase().split(/[\s-]+/);
-  const commands = palette ? props.commands.filter(command => {
-    const text = [command.label, command.keywords].join(" ").toLowerCase();
-    return words.every(word => text.includes(word));
-  }) : [];
+  }, [deep, term, meetingsKey, search]);
+  const { tokens } = useMemo(() => parseMeetingQuery(term), [term]);
+  const today = new Date().setHours(0, 0, 0, 0);
+  const now = useMemo(() => new Date(today), [today]);
+  const groups = useMemo(() => groupMeetings(filterMeetings(meetings, term), now), [meetings, term, now]);
+  const hits = useMemo(
+    () => result?.kind === "matches" ? result.hits.filter(hit => hit.kind !== "title" && hit.kind !== "speaker") : [],
+    [result],
+  );
+  const paletteCommands = palette ? props.commands : undefined;
+  const commands = useMemo(() => {
+    if (!paletteCommands) return [];
+    const words = term.toLowerCase().split(/[\s-]+/);
+    return paletteCommands.filter(command => {
+      const text = [command.label, command.keywords].join(" ").toLowerCase();
+      return words.every(word => text.includes(word));
+    });
+  }, [paletteCommands, term]);
   const tasks = palette ? null : props.tasks;
   const counts = useMemo(() => {
     const map = new Map<string, number>();

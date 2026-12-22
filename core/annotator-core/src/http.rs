@@ -1,10 +1,60 @@
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use tokio::runtime::{Builder, Runtime};
 
 use crate::pipeline::CancelToken;
 use crate::{Error, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ClientPolicy {
+    pub follow_redirects: bool,
+    pub no_proxy: bool,
+}
+
+pub(crate) fn client(policy: ClientPolicy) -> std::result::Result<reqwest::Client, reqwest::Error> {
+    static CLIENTS: OnceLock<Mutex<HashMap<ClientPolicy, reqwest::Client>>> = OnceLock::new();
+    let mut clients = CLIENTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = clients.get(&policy) {
+        return Ok(client.clone());
+    }
+    let mut builder = reqwest::Client::builder();
+    if policy.no_proxy {
+        builder = builder.no_proxy();
+    }
+    if !policy.follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    let client = builder.build()?;
+    clients.insert(policy, client.clone());
+    Ok(client)
+}
+
+pub(crate) fn download_client(
+    read_timeout: Duration,
+) -> std::result::Result<reqwest::Client, reqwest::Error> {
+    static CLIENTS: OnceLock<Mutex<HashMap<Duration, reqwest::Client>>> = OnceLock::new();
+    let mut clients = CLIENTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = clients.get(&read_timeout) {
+        return Ok(client.clone());
+    }
+    let builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(read_timeout);
+    #[cfg(not(test))]
+    let builder = builder.https_only(true);
+    let client = builder.build()?;
+    clients.insert(read_timeout, client.clone());
+    Ok(client)
+}
 
 pub(crate) fn run<T>(future: impl Future<Output = T>) -> T {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();

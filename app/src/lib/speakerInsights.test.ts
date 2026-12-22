@@ -191,3 +191,15 @@ test("quotes retain the cue when it occurs late in a long segment", () => {
   assert.ok(hint.quote.length <= 120);
   assert.equal(hint.start, 52);
 });
+
+test("skips text normalization when neither speaker nor reply speaker is unnamed", () => {
+  const named = [{ label: "a", name: "Dina" }, { label: "b", name: "Rafi" }];
+  assert.deepEqual(detectSpeakerNameHints(named, [
+    segment(named[0], "Halo, saya Dina Putri. Silakan Rafi."),
+    segment(named[1], "Nama saya Rafi Pratama."),
+  ]), []);
+  assert.deepEqual(detectSpeakerNameHints([...named, first], [
+    segment(named[0], "Silakan Budi."),
+    segment(first, "Okay."),
+  ]).map((hint) => [hint.label, hint.suggestedName]), [[first.label, "Budi"]]);
+});

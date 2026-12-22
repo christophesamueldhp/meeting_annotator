@@ -94,10 +94,6 @@ impl ApiBaseUrl {
         self.as_str() == OPENAI_BASE_URL
     }
 
-    pub fn same_origin(&self, other: &Self) -> bool {
-        self.0.origin() == other.0.origin()
-    }
-
     pub fn is_loopback(&self) -> bool {
         let Some(host) = self.0.host_str() else {
             return false;
@@ -139,11 +135,10 @@ impl ApiBaseUrl {
 
 pub(crate) struct Client {
     http: reqwest::Client,
+    timeout: Duration,
     base_url: String,
     is_openrouter: bool,
     is_openai: bool,
-    #[cfg(test)]
-    is_loopback: bool,
     api_key: String,
     backoff: Duration,
     retry_timeouts: bool,
@@ -166,13 +161,17 @@ impl Client {
                 "OPENAI_API_KEY is not set (see .env.example)".into(),
             ));
         }
+        let http = http::client(http::ClientPolicy {
+            follow_redirects: is_openrouter || is_openai,
+            no_proxy: is_loopback,
+        })
+        .map_err(|e| Error::OpenRouter(e.without_url().to_string()))?;
         Ok(Self {
-            http: http_client(timeout, is_openrouter || is_openai, is_loopback)?,
+            http,
+            timeout,
             base_url: base_url.as_str().into(),
             is_openrouter,
             is_openai,
-            #[cfg(test)]
-            is_loopback,
             api_key: api_key.trim().into(),
             backoff: Duration::from_secs(2),
             retry_timeouts: true,
@@ -183,12 +182,7 @@ impl Client {
 
     #[cfg(test)]
     pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.http = http_client(
-            timeout,
-            self.is_openrouter || self.is_openai,
-            self.is_loopback,
-        )
-        .unwrap();
+        self.timeout = timeout;
         self
     }
 
@@ -245,7 +239,11 @@ impl Client {
     pub(crate) fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
         http::run(async {
             let response = self
-                .authenticate(self.http.get(format!("{}/{path}", self.base_url)))
+                .authenticate(
+                    self.http
+                        .get(format!("{}/{path}", self.base_url))
+                        .timeout(self.timeout),
+                )
                 .send()
                 .await
                 .map_err(|e| {
@@ -328,8 +326,10 @@ impl Client {
         path: &str,
         text_at: &str,
         cancel: &CancelToken,
-        body: impl Fn(RequestBuilder) -> RequestBuilder,
+        body: impl FnOnce(RequestBuilder) -> RequestBuilder,
     ) -> Result<String> {
+        cancel.check()?;
+        let mut template = Some(body(self.post_request(path)));
         let mut last = String::new();
         let mut wait = None;
         for attempt in 0..MAX_ATTEMPTS {
@@ -337,11 +337,15 @@ impl Client {
             if attempt > 0 {
                 cancel.sleep(wait.take().unwrap_or(self.backoff * 2u32.pow(attempt - 1)))?;
             }
-            let request = self.post_request(path);
-            match http::run(http::cancellable(
-                cancel,
-                self.attempt(body(request), text_at),
-            ))? {
+            let request = if attempt + 1 == MAX_ATTEMPTS {
+                template.take().expect("request template available")
+            } else {
+                template
+                    .as_ref()
+                    .and_then(RequestBuilder::try_clone)
+                    .expect("request body is reusable")
+            };
+            match http::run(http::cancellable(cancel, self.attempt(request, text_at)))? {
                 Attempt::Done {
                     text,
                     prompt_tokens,
@@ -368,7 +372,10 @@ impl Client {
     }
 
     fn post_request(&self, path: &str) -> RequestBuilder {
-        let request = self.http.post(format!("{}/{path}", self.base_url));
+        let request = self
+            .http
+            .post(format!("{}/{path}", self.base_url))
+            .timeout(self.timeout);
         let request = self.authenticate(request);
         if self.is_openrouter {
             request.header("X-Title", "meeting-annotator")
@@ -699,27 +706,6 @@ impl Client {
         }
         Err(Error::OpenRouter(e.to_string()))
     }
-}
-
-fn http_client(
-    timeout: Duration,
-    is_openrouter: bool,
-    is_loopback: bool,
-) -> Result<reqwest::Client> {
-    let builder = reqwest::Client::builder().timeout(timeout);
-    let builder = if is_loopback {
-        builder.no_proxy()
-    } else {
-        builder
-    };
-    let builder = if is_openrouter {
-        builder
-    } else {
-        builder.redirect(reqwest::redirect::Policy::none())
-    };
-    builder
-        .build()
-        .map_err(|e| Error::OpenRouter(e.without_url().to_string()))
 }
 
 fn oversize_response() -> Error {

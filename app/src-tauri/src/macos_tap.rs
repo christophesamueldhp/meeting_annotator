@@ -583,14 +583,23 @@ impl Pcm {
         Some((format as u32, pcm))
     }
 
+    #[cfg(test)]
     unsafe fn downmix(self, buffers: &[AudioBuffer]) -> Vec<f32> {
+        let mut out = Vec::new();
+        unsafe { self.downmix_into(buffers, &mut out) };
+        out
+    }
+
+    unsafe fn downmix_into(self, buffers: &[AudioBuffer], out: &mut Vec<f32>) {
         unsafe {
             match self {
-                Self::Float32 => mono_audio(buffers, |sample: f32| sample),
-                Self::Signed16 => mono_audio(buffers, |sample: i16| f32::from(sample) / 32_768.0),
-                Self::Signed32 => {
-                    mono_audio(buffers, |sample: i32| sample as f32 / 2_147_483_648.0)
+                Self::Float32 => mono_audio_into(buffers, out, |sample: f32| sample),
+                Self::Signed16 => {
+                    mono_audio_into(buffers, out, |sample: i16| f32::from(sample) / 32_768.0)
                 }
+                Self::Signed32 => mono_audio_into(buffers, out, |sample: i32| {
+                    sample as f32 / 2_147_483_648.0
+                }),
             }
         }
     }
@@ -634,11 +643,11 @@ unsafe extern "C-unwind" fn receive_audio(
         if let Some((sample_rate, pcm)) = Pcm::unpack(callback.format.load(Ordering::Relaxed))
             && let Some(sender) = callback.sender.upgrade()
         {
-            sender.send(sample_rate, || unsafe {
+            sender.send(sample_rate, |buf| unsafe {
                 let count = (*input.as_ptr()).mNumberBuffers as usize;
                 let first = std::ptr::addr_of!((*input.as_ptr()).mBuffers).cast::<AudioBuffer>();
                 let buffers = std::slice::from_raw_parts(first, count);
-                pcm.downmix(buffers)
+                pcm.downmix_into(buffers, buf);
             });
         }
         0
@@ -646,8 +655,19 @@ unsafe extern "C-unwind" fn receive_audio(
     .unwrap_or(-1)
 }
 
+#[cfg(test)]
 unsafe fn mono_audio<T: Copy>(buffers: &[AudioBuffer], convert: impl Fn(T) -> f32) -> Vec<f32> {
     let mut mono = Vec::new();
+    unsafe { mono_audio_into(buffers, &mut mono, convert) };
+    mono
+}
+
+unsafe fn mono_audio_into<T: Copy>(
+    buffers: &[AudioBuffer],
+    mono: &mut Vec<f32>,
+    convert: impl Fn(T) -> f32,
+) {
+    mono.clear();
     let mut channels = 0;
     for buffer in buffers {
         let width = buffer.mNumberChannels as usize;
@@ -658,6 +678,11 @@ unsafe fn mono_audio<T: Copy>(buffers: &[AudioBuffer], convert: impl Fn(T) -> f3
         }
         let samples = unsafe { std::slice::from_raw_parts(data, len) };
         let frames = samples.len() / width;
+        if channels == 0 && width == 1 {
+            mono.extend(samples.iter().copied().map(&convert));
+            channels = 1;
+            continue;
+        }
         if channels == 0 {
             mono.resize(frames, 0.0);
         } else {
@@ -669,11 +694,10 @@ unsafe fn mono_audio<T: Copy>(buffers: &[AudioBuffer], convert: impl Fn(T) -> f3
         channels += width;
     }
     if channels > 1 {
-        for sample in &mut mono {
+        for sample in mono.iter_mut() {
             *sample /= channels as f32;
         }
     }
-    mono
 }
 
 fn check(status: i32, operation: &str) -> Result<()> {

@@ -1,9 +1,20 @@
 const ESTIMATED_HEIGHT = 100;
 const BUFFER_PX = 500;
 
-export function transcriptOffsets(rows: readonly { index: number }[], measured: ReadonlyMap<number, number>) {
+export interface MeasuredRow {
+  index: number;
+  segment: { start: number; end: number; text: string };
+}
+
+export function segmentHeightKey(segment: { start: number; end: number; text: string }): string {
+  return `${segment.start}:${segment.end}:${segment.text}`;
+}
+
+export function transcriptOffsets(rows: readonly MeasuredRow[], measured: ReadonlyMap<string, number>) {
   const offsets = [0];
-  for (const row of rows) offsets.push(offsets[offsets.length - 1] + (measured.get(row.index) ?? ESTIMATED_HEIGHT));
+  for (const row of rows) {
+    offsets.push(offsets[offsets.length - 1] + (measured.get(segmentHeightKey(row.segment)) ?? ESTIMATED_HEIGHT));
+  }
   return offsets;
 }
 
@@ -18,28 +29,18 @@ function rowAtOffset(offsets: readonly number[], y: number) {
   return start;
 }
 
-export interface MeasuredRow {
-  index: number;
-  segment: { start: number; end: number; text: string };
-}
-
 export function reconcileHeights(
-  previousHeights: ReadonlyMap<number, number>,
+  previousHeights: ReadonlyMap<string, number>,
   previousRows: readonly MeasuredRow[],
   nextRows: readonly MeasuredRow[],
-): ReadonlyMap<number, number> {
+): ReadonlyMap<string, number> {
   if (previousRows === nextRows || previousHeights.size === 0) return previousHeights;
-  if (previousRows.length !== nextRows.length) return new Map();
-  let next: Map<number, number> | undefined;
-  for (let i = 0; i < nextRows.length; i += 1) {
-    const prev = previousRows[i];
-    const curr = nextRows[i];
-    if (prev.index !== curr.index || prev.segment.start !== curr.segment.start || prev.segment.end !== curr.segment.end) {
-      return new Map();
-    }
-    if (prev.segment.text !== curr.segment.text && previousHeights.has(curr.index)) {
+  const activeKeys = new Set(nextRows.map((row) => segmentHeightKey(row.segment)));
+  let next: Map<string, number> | undefined;
+  for (const key of previousHeights.keys()) {
+    if (!activeKeys.has(key)) {
       next ??= new Map(previousHeights);
-      next.delete(curr.index);
+      next.delete(key);
     }
   }
   return next ?? previousHeights;

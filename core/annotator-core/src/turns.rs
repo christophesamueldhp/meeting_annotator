@@ -110,7 +110,15 @@ fn pad_clip(clip: Clip, total_s: f64, pad_s: f64) -> Clip {
 
 /// Seconds of VAD speech inside `[start, end]`.
 pub fn speech_within(speech: &[Speech], start: f64, end: f64) -> f64 {
-    speech
+    if end <= start {
+        return 0.0;
+    }
+    let first = speech.partition_point(|s| s.end <= start);
+    let last = speech.partition_point(|s| s.start < end);
+    if first >= last {
+        return 0.0;
+    }
+    speech[first..last]
         .iter()
         .map(|s| (s.end.min(end) - s.start.max(start)).max(0.0))
         .sum()
@@ -120,10 +128,13 @@ fn split_long(clip: Clip, speech: &[Speech], max_len: f64) -> Vec<Clip> {
     if clip.end - clip.start <= max_len + 1e-6 {
         return vec![clip];
     }
-    let inside: Vec<&Speech> = speech
-        .iter()
-        .filter(|s| s.end > clip.start && s.start < clip.end)
-        .collect();
+    let first = speech.partition_point(|s| s.end <= clip.start);
+    let last = speech.partition_point(|s| s.start < clip.end);
+    let inside = if first < last {
+        &speech[first..last]
+    } else {
+        &[]
+    };
     let mut best: Option<(f64, f64)> = None;
     let midpoint = (clip.start + clip.end) / 2.0;
     let min_piece = (clip.end - clip.start).min(max_len) / 4.0;

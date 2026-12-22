@@ -1,8 +1,40 @@
-import { memo, useEffect, useId, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
 import type { Meta } from "../api";
+import type { AnnotationStore } from "../lib/annotations";
 import { appendCarryOverChecklist, buildCarryOverChecklist, type CarryOverSources } from "../lib/carryOver";
 import { S } from "../strings";
 import { Icon } from "./Icon";
+
+export const BoundScratchpad = memo(function BoundScratchpad({
+  store,
+  meetingId,
+  requireLoaded,
+  onUpdate,
+  disabled,
+  reveal,
+  live,
+  meeting,
+  carryOver,
+}: {
+  store: AnnotationStore;
+  meetingId: string;
+  requireLoaded?: boolean;
+  onUpdate: (update: (value: string) => string) => void;
+  disabled?: boolean;
+  reveal?: number;
+  live?: { inputRef: Ref<HTMLTextAreaElement>; tools: ReactNode; markers: ReactNode; commitCommand: (input: HTMLTextAreaElement) => boolean };
+  meeting: Pick<Meta, "id" | "tags">;
+  carryOver: CarryOverSources;
+}) {
+  const subscribe = useMemo(() => (listener: () => void) => store.subscribe(meetingId, listener), [store, meetingId]);
+  const loaded = useSyncExternalStore(subscribe, () => store.get(meetingId) !== undefined);
+  const value = useSyncExternalStore(subscribe, () => store.get(meetingId)?.scratchpad ?? "");
+  if (requireLoaded && !loaded) return null;
+  return (
+    <Scratchpad value={value} onUpdate={onUpdate} disabled={disabled} reveal={reveal} live={live}
+      meeting={meeting} carryOver={carryOver} />
+  );
+});
 
 export const Scratchpad = memo(function Scratchpad({ value, onUpdate, disabled, reveal, live, meeting, carryOver }: {
   value: string;

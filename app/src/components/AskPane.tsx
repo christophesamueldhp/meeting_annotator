@@ -1,25 +1,27 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { api, errorText, type Meta, type QaAnswer, type QaCitation } from "../api";
 import { formatTimestamp } from "../format";
 import { S } from "../strings";
 import { Icon } from "./Icon";
 
-interface Props {
-  docked: boolean;
-  expanded: boolean;
-  onExpand: (open: boolean) => void;
-  currentMeeting: Pick<Meta, "id" | "title"> | undefined;
-  onInsert: (id: string, answer: string) => boolean;
-  onCitation: (citation: QaCitation) => void;
-}
-
-interface Turn {
+export interface AskTurn {
   id: number;
   meetingId: string | null;
   sourceTitle: string;
   inserted: boolean;
   question: string;
   response: QaAnswer;
+}
+
+interface Props {
+  docked: boolean;
+  expanded: boolean;
+  onExpand: (open: boolean) => void;
+  currentMeeting: Pick<Meta, "id" | "title"> | undefined;
+  turns: readonly AskTurn[];
+  onTurnsChange: Dispatch<SetStateAction<AskTurn[]>>;
+  onInsert: (id: string, answer: string) => boolean;
+  onCitation: (citation: QaCitation) => void;
 }
 
 type RequestState =
@@ -31,14 +33,19 @@ interface PendingAsk {
   cancellation: Promise<void> | null;
 }
 
-export function AskPane({ docked, expanded, onExpand, currentMeeting, onInsert, onCitation }: Props) {
+let nextTurnId = 0;
+
+export function AskPane({ docked, expanded, onExpand, currentMeeting, turns, onTurnsChange, onInsert, onCitation }: Props) {
   const [scope, setScope] = useState<"all" | "current">("all");
   const [draft, setDraft] = useState("");
-  const [turns, setTurns] = useState<Turn[]>([]);
   const [request, setRequest] = useState<RequestState>({ kind: "idle" });
   const [error, setError] = useState("");
   const active = useRef<PendingAsk | null>(null);
-  const turnId = useRef(0);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const busy = request.kind !== "idle";
   const meetingId = scope === "current" ? currentMeeting?.id ?? null : null;
 
@@ -67,26 +74,26 @@ export function AskPane({ docked, expanded, onExpand, currentMeeting, onInsert, 
     setDraft("");
     try {
       const response = await api.askMeetings(question, meetingId, (answerDraft: string) => {
-        if (active.current !== pending || pending.cancellation) return;
+        if (!mounted.current || active.current !== pending || pending.cancellation) return;
         setRequest({ kind: "asking", question, answerDraft, source: meetingId, sourceTitle });
       });
       if (!pending.cancellation) {
-        const id = ++turnId.current;
-        setTurns((previous) => [{ id, meetingId, question, response, inserted: false,
+        const id = ++nextTurnId;
+        onTurnsChange((previous) => [{ id, meetingId, question, response, inserted: false,
           sourceTitle }, ...previous]);
       }
     } catch (failure) {
-      if (!pending.cancellation) {
+      if (!pending.cancellation && mounted.current) {
         setError(errorText(failure));
         setDraft(question);
       }
     } finally {
       if (pending.cancellation) {
         await pending.cancellation;
-        setDraft(input);
+        if (mounted.current) setDraft(input);
       }
       active.current = null;
-      setRequest({ kind: "idle" });
+      if (mounted.current) setRequest({ kind: "idle" });
     }
   }
 
@@ -127,7 +134,7 @@ export function AskPane({ docked, expanded, onExpand, currentMeeting, onInsert, 
           </select>
           {turns.length > 0 && (
             <button className="btn btn-secondary" type="button" disabled={busy} onClick={() => {
-              setTurns([]);
+              onTurnsChange([]);
               setError("");
               setDraft("");
             }}>{S.askClear}</button>
@@ -198,7 +205,7 @@ export function AskPane({ docked, expanded, onExpand, currentMeeting, onInsert, 
             <AnswerTools answer={response.answer} inserted={inserted} insert={docked && source && source === currentMeeting?.id
               ? () => {
                 if (onInsert(source, response.answer)) {
-                  setTurns(previous => previous.map(turn => turn.id === id ? { ...turn, inserted: true } : turn));
+                  onTurnsChange(previous => previous.map(turn => turn.id === id ? { ...turn, inserted: true } : turn));
                 }
               } : undefined} />
             <div className="ask-meta">

@@ -1,6 +1,27 @@
-import { useEffect, useState } from "react";
-import { api, errorText, type AsrLang, type AudioDeviceInfo, type AudioDevices, type MissingModel, type ProcessingInfo, type Retention, type Settings } from "../api";
-import { audioDeviceChoices, settingsForSave } from "../lib/settings";
+import { useEffect, useId, useState } from "react";
+import {
+  api,
+  errorText,
+  type AsrLang,
+  type AudioDeviceInfo,
+  type AudioDevices,
+  type EnvProviderStatus,
+  type MissingModel,
+  type ProcessingInfo,
+  type Retention,
+  type Settings,
+} from "../api";
+import {
+  ASR_MODEL_PRESETS,
+  ASR_PROVIDERS,
+  audioDeviceChoices,
+  defaultAsrModelPlaceholder,
+  defaultNotesModelPlaceholder,
+  NOTES_MODEL_PRESETS,
+  NOTES_PROVIDERS,
+  settingsForSave,
+  visibleCredentialFields,
+} from "../lib/settings";
 import { S } from "../strings";
 import { Confirm } from "./Confirm";
 import { SetupScreen } from "./SetupScreen";
@@ -31,11 +52,15 @@ export function SettingsDialog({
   const [draft, setDraft] = useState(settings);
   const [redactionTerms, setRedactionTerms] = useState(settings.redaction_terms.join("\n"));
   const [destination, setDestination] = useState<DestinationState>({ kind: "loading" });
+  const [envStatus, setEnvStatus] = useState<EnvProviderStatus | null>(null);
   const [devices, setDevices] = useState<AudioDevices>({ inputs: [], outputs: [] });
   const [deviceStatus, setDeviceStatus] = useState<"loading" | "ready" | "failed">("loading");
   const [busy, setBusy] = useState(false);
   const [downloadingModels, setDownloadingModels] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const asrModelsListId = useId();
+  const notesModelsListId = useId();
+  const credentials = visibleCredentialFields(draft);
 
   async function change(action: () => Promise<void>) {
     setBusy(true);
@@ -54,6 +79,10 @@ export function SettingsDialog({
     void api.notesDestination().then(
       (value) => { if (active) setDestination({ kind: "ready", value }); },
       (e) => { if (active) setDestination({ kind: "failed", error: errorText(e) }); },
+    );
+    void api.envProviderStatus().then(
+      (status) => { if (active) setEnvStatus(status); },
+      () => {},
     );
     api.listAudioDevices().then(
       (devices) => {
@@ -101,7 +130,7 @@ export function SettingsDialog({
           />
           {deviceStatus === "failed" && <p className="hint" role="status">{S.audioDevicesUnavailable}</p>}
         </div>
-        {processing?.provider === "Local" && (
+        {(processing?.provider === "Local" || draft.asr_provider === "local") && (
           <>
             <label className="settings-toggle">
               <input
@@ -119,15 +148,57 @@ export function SettingsDialog({
       <section className="settings-section">
         <h3>Transcription</h3>
         {processingError && <p className="error-text" role="alert">{processingError}</p>}
-        <label className="stacked-label">
-          {S.transcriptionLanguage}
-          <select value={draft.asr_lang} onChange={(e) => {
-            const asr_lang = LANGUAGES.find((lang) => lang === e.target.value);
-            if (asr_lang) setDraft((current) => ({ ...current, asr_lang }));
-          }}>
-            {LANGUAGES.map((lang) => <option key={lang} value={lang}>{S.transcriptionLanguages[lang]}</option>)}
-          </select>
-        </label>
+        <div className="settings-grid">
+          <label className="stacked-label">
+            {S.transcriptionProvider}
+            <select
+              value={draft.asr_provider}
+              disabled={busy}
+              onChange={(e) => {
+                const asr_provider = ASR_PROVIDERS.find((provider) => provider === e.target.value);
+                if (asr_provider) setDraft((current) => ({ ...current, asr_provider }));
+              }}
+            >
+              {ASR_PROVIDERS.map((provider) => (
+                <option key={provider} value={provider}>{S.transcriptionProviders[provider]}</option>
+              ))}
+            </select>
+          </label>
+          <label className="stacked-label">
+            {S.transcriptionLanguage}
+            <select
+              value={draft.asr_lang}
+              disabled={busy}
+              onChange={(e) => {
+                const asr_lang = LANGUAGES.find((lang) => lang === e.target.value);
+                if (asr_lang) setDraft((current) => ({ ...current, asr_lang }));
+              }}
+            >
+              {LANGUAGES.map((lang) => <option key={lang} value={lang}>{S.transcriptionLanguages[lang]}</option>)}
+            </select>
+          </label>
+        </div>
+        {draft.asr_provider !== "local" && (
+          <label className="stacked-label">
+            {S.transcriptionModel}
+            <input
+              type="text"
+              list={asrModelsListId}
+              value={draft.asr_model ?? ""}
+              disabled={busy}
+              placeholder={defaultAsrModelPlaceholder(draft.asr_provider)}
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => {
+                const asr_model = e.target.value || null;
+                setDraft((current) => ({ ...current, asr_model }));
+              }}
+            />
+            <datalist id={asrModelsListId}>
+              {ASR_MODEL_PRESETS.map((model) => <option key={model} value={model} />)}
+            </datalist>
+          </label>
+        )}
         {missingModels.length > 0 && (
           <SetupScreen embedded missing={missingModels} onDone={onModelsDownloaded} onBusyChange={setDownloadingModels} />
         )}
@@ -141,20 +212,49 @@ export function SettingsDialog({
           }} />
           Generate automatically after transcription
         </label>
+        <div className="settings-grid">
+          <label className="stacked-label">
+            {S.notesProvider}
+            <select
+              value={draft.notes_provider}
+              disabled={busy}
+              onChange={(e) => {
+                const notes_provider = NOTES_PROVIDERS.find((provider) => provider === e.target.value);
+                if (notes_provider) setDraft((current) => ({ ...current, notes_provider }));
+              }}
+            >
+              {NOTES_PROVIDERS.map((provider) => (
+                <option key={provider} value={provider}>{S.notesProviders[provider]}</option>
+              ))}
+            </select>
+          </label>
+          <label className="stacked-label">
+            {S.notesModel}
+            <input
+              type="text"
+              list={notesModelsListId}
+              value={draft.notes_model ?? ""}
+              disabled={busy}
+              placeholder={defaultNotesModelPlaceholder(draft.notes_provider)}
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => {
+                const notes_model = e.target.value || null;
+                setDraft((current) => ({ ...current, notes_model }));
+              }}
+            />
+            <datalist id={notesModelsListId}>
+              {NOTES_MODEL_PRESETS.map((model) => <option key={model} value={model} />)}
+            </datalist>
+          </label>
+        </div>
+        <p className="hint">{S.modelOverrideHint}</p>
         {destination.kind === "failed" ? (
           <p className="error-text" role="alert">{destination.error}</p>
         ) : destination.kind === "ready" && (
-          <>
-            <p className="hint">{destination.value
-              ? `New recordings use ${destination.value} after you confirm consent. Turn this off to generate notes manually.`
-              : "Notes generation is unavailable. Configure a provider in .env and restart the app."}</p>
-            {!destination.value && <div className="hint">
-              <p>To keep transcription on this device, set <code>ANNOTATOR_PROVIDER=local</code> and add
-                {" "}<code>OPENAI_API_KEY</code> or <code>OPENROUTER_API_KEY</code>. Generating notes sends the transcript and annotations to that provider.</p>
-              <p>To use a local server for both transcription and notes, leave <code>ANNOTATOR_PROVIDER</code> unset
-                and set <code>ANNOTATOR_API_BASE_URL</code> and <code>ANNOTATOR_NOTES_MODEL</code> for that server.</p>
-            </div>}
-          </>
+          <p className="hint">{destination.value
+            ? `Currently configured destination: ${destination.value}. New recordings use it after you confirm consent.`
+            : S.notesUnavailableHint}</p>
         )}
         <div className="settings-privacy" role="group" aria-labelledby="notes-privacy-title">
           <h3 id="notes-privacy-title">{S.notesPrivacy}</h3>
@@ -179,18 +279,71 @@ export function SettingsDialog({
               value={redactionTerms}
               disabled={busy}
               aria-describedby="redaction-terms-hint"
-              onChange={(e) => setRedactionTerms(e.currentTarget.value)}
+              onChange={(e) => setRedactionTerms(e.target.value)}
             />
           </label>
           <p id="redaction-terms-hint" className="hint">{S.redactionTermsHint}</p>
         </div>
       </section>
+      {(credentials.showOpenAi || credentials.showOpenRouter || credentials.showCustom) && (
+        <section className="settings-section">
+          <h3>{S.apiCredentials}</h3>
+          {credentials.showOpenAi && (
+            <SecretField
+              label={S.openaiApiKey}
+              value={draft.openai_api_key ?? ""}
+              disabled={busy}
+              placeholder={!draft.openai_api_key && envStatus?.openai_key ? S.envKeyActivePlaceholder : S.apiKeyPlaceholder}
+              onChange={(value) => setDraft((current) => ({ ...current, openai_api_key: value || null }))}
+            />
+          )}
+          {credentials.showOpenRouter && (
+            <SecretField
+              label={S.openrouterApiKey}
+              value={draft.openrouter_api_key ?? ""}
+              disabled={busy}
+              placeholder={!draft.openrouter_api_key && envStatus?.openrouter_key ? S.envKeyActivePlaceholder : S.apiKeyPlaceholder}
+              onChange={(value) => setDraft((current) => ({ ...current, openrouter_api_key: value || null }))}
+            />
+          )}
+          {credentials.showCustom && (
+            <>
+              <label className="stacked-label">
+                {S.customBaseUrl}
+                <input
+                  type="url"
+                  value={draft.custom_base_url ?? ""}
+                  disabled={busy}
+                  placeholder={S.customBaseUrlPlaceholder}
+                  autoComplete="off"
+                  spellCheck={false}
+                  onChange={(e) => {
+                    const custom_base_url = e.target.value || null;
+                    setDraft((current) => ({ ...current, custom_base_url }));
+                  }}
+                />
+              </label>
+              {!draft.custom_base_url && envStatus?.custom_base_url && (
+                <p className="hint">{S.customBaseUrlEnvHint(envStatus.custom_base_url)}</p>
+              )}
+              <SecretField
+                label={S.customApiKey}
+                value={draft.custom_api_key ?? ""}
+                disabled={busy}
+                placeholder={!draft.custom_api_key && envStatus?.custom_key ? S.envKeyActivePlaceholder : S.customApiKeyPlaceholder}
+                onChange={(value) => setDraft((current) => ({ ...current, custom_api_key: value || null }))}
+              />
+            </>
+          )}
+          <p className="hint">{S.apiKeysPrivacyNote}</p>
+        </section>
+      )}
       <section className="settings-section">
         <h3>Storage &amp; logs</h3>
         <label className="stacked-label">
           {S.retentionLabel}
           <select value={draft.retention} onChange={(e) => {
-            const retention = RETENTIONS.find((r) => r === e.currentTarget.value);
+            const retention = RETENTIONS.find((r) => r === e.target.value);
             if (retention) setDraft((current) => ({ ...current, retention }));
           }}>
             {RETENTIONS.map((r) => <option key={r} value={r}>{S.retentions[r]}</option>)}
@@ -201,6 +354,46 @@ export function SettingsDialog({
       </section>
       {error && <p className="error-text" role="alert">{error}</p>}
     </Confirm>
+  );
+}
+
+interface SecretFieldProps {
+  label: string;
+  value: string;
+  disabled: boolean;
+  placeholder: string;
+  onChange: (value: string) => void;
+}
+
+function SecretField({ label, value, disabled, placeholder, onChange }: SecretFieldProps) {
+  const [revealed, setRevealed] = useState(false);
+  const inputId = useId();
+  return (
+    <div className="stacked-label">
+      <label htmlFor={inputId}>{label}</label>
+      <div className="settings-secret">
+        <input
+          id={inputId}
+          type={revealed ? "text" : "password"}
+          value={value}
+          disabled={disabled}
+          placeholder={placeholder}
+          autoComplete="off"
+          spellCheck={false}
+          onChange={(e) => onChange(e.target.value)}
+        />
+        <button
+          type="button"
+          className="btn btn-secondary"
+          disabled={disabled}
+          aria-pressed={revealed}
+          aria-label={`${revealed ? S.hideSecret : S.showSecret} ${label}`}
+          onClick={() => setRevealed((current) => !current)}
+        >
+          {revealed ? S.hideSecret : S.showSecret}
+        </button>
+      </div>
+    </div>
   );
 }
 

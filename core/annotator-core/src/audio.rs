@@ -8,9 +8,10 @@ use rubato::{Fft, FixedSync, Indexing, Resampler};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, TrackType};
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::units::{Time, TimeBase, Timestamp};
 
 use crate::{Error, Result};
 
@@ -32,12 +33,17 @@ pub fn decode_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
     Ok((mono, rate))
 }
 
-/// Decode only a time range to mono at the native rate, skipping earlier samples in place.
+/// Decode only a time range to mono at the native rate, seeking when supported and falling back to sequential decode.
 pub fn decode_range_mono(path: &Path, start: f64, end: f64) -> Result<(Vec<f32>, u32)> {
     if !start.is_finite() || !end.is_finite() || end <= start || end <= 0.0 {
         return Ok((Vec::new(), SAMPLE_RATE));
     }
     let start = start.max(0.0);
+    if start > 0.0
+        && let Some(result) = decode_range_seek(path, start, end)?
+    {
+        return Ok(result);
+    }
     let mut out = Vec::new();
     let mut offset = 0usize;
     let rate = decode_packets(path, |rate, _, samples| {
@@ -52,6 +58,150 @@ pub fn decode_range_mono(path: &Path, start: f64, end: f64) -> Result<(Vec<f32>,
         Ok(offset < end)
     })?;
     Ok((out, rate))
+}
+
+fn pts_to_sample(
+    pts: Timestamp,
+    start_ts: Timestamp,
+    time_base: TimeBase,
+    rate: u32,
+) -> Option<usize> {
+    let rel = pts.get().checked_sub(start_ts.get())?;
+    if rel < 0 {
+        return Some(0);
+    }
+    let numer = u128::from(time_base.numer.get());
+    let denom = u128::from(time_base.denom.get());
+    let sample = (rel as u128)
+        .checked_mul(numer)?
+        .checked_mul(u128::from(rate))?
+        .checked_add(denom / 2)?
+        / denom;
+    usize::try_from(sample).ok()
+}
+
+fn decode_range_seek(path: &Path, start: f64, end: f64) -> Result<Option<(Vec<f32>, u32)>> {
+    let Some(seek_time) = Time::try_from_secs_f64(start) else {
+        return Ok(None);
+    };
+    let file = File::open(path).map_err(|e| audio_err(path, e))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let mut format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|e| audio_err(path, e))?;
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or_else(|| audio_err(path, "no audio track"))?;
+    let track_id = track.id;
+    let Some(time_base) = track.time_base else {
+        return Ok(None);
+    };
+    let start_ts = track.start_ts;
+    let params = track
+        .codec_params
+        .as_ref()
+        .ok_or_else(|| audio_err(path, "no codec parameters"))?
+        .audio()
+        .ok_or_else(|| audio_err(path, "not an audio track"))?;
+    let params_rate = params.sample_rate;
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(params, &AudioDecoderOptions::default())
+        .map_err(|e| audio_err(path, e))?;
+
+    let target = SeekTo::Time {
+        time: seek_time,
+        track_id: Some(track_id),
+    };
+    let seeked = match format.seek(SeekMode::Coarse, target) {
+        Ok(seeked) if seeked.actual_ts <= seeked.required_ts => seeked,
+        Ok(_) => match format.seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time: seek_time,
+                track_id: Some(track_id),
+            },
+        ) {
+            Ok(seeked) if seeked.actual_ts <= seeked.required_ts => seeked,
+            _ => return Ok(None),
+        },
+        Err(_) => return Ok(None),
+    };
+    let _ = seeked;
+    decoder.reset();
+
+    let mut out = Vec::new();
+    let mut mono = Vec::new();
+    let mut rate = 0u32;
+    let mut interleaved: Vec<f32> = Vec::new();
+    let mut offset: Option<usize> = None;
+    while let Some(packet) = format.next_packet().map_err(|e| audio_err(path, e))? {
+        if packet.track_id != track_id {
+            continue;
+        }
+        let buf = match decoder.decode(&packet) {
+            Ok(b) => b,
+            Err(SymError::DecodeError(_)) => continue,
+            Err(e) => return Err(audio_err(path, e)),
+        };
+        let packet_rate = buf.spec().rate();
+        if packet_rate == 0 || (rate != 0 && rate != packet_rate) {
+            return Err(audio_err(path, "invalid or changing audio sample rate"));
+        }
+        rate = packet_rate;
+        let channels = buf.spec().channels().count();
+        if channels == 0 {
+            return Err(audio_err(path, "audio has no channels"));
+        }
+        let start_sample = (start * f64::from(rate)) as usize;
+        let end_sample = (end * f64::from(rate)).ceil() as usize;
+        let current_offset = match offset {
+            Some(off) => off,
+            None => {
+                let Some(pos) = pts_to_sample(packet.pts, start_ts, time_base, rate) else {
+                    return Ok(None);
+                };
+                if pos > start_sample {
+                    return Ok(None);
+                }
+                pos
+            }
+        };
+        buf.copy_to_vec_interleaved(&mut interleaved);
+        let samples = if channels == 1 {
+            &interleaved
+        } else {
+            mono.clear();
+            mono.extend(
+                interleaved
+                    .chunks_exact(channels)
+                    .map(|f| f.iter().sum::<f32>() / channels as f32),
+            );
+            &mono
+        };
+        let first = start_sample.saturating_sub(current_offset).min(samples.len());
+        let last = end_sample.saturating_sub(current_offset).min(samples.len());
+        if first < last {
+            out.extend_from_slice(&samples[first..last]);
+        }
+        let next_offset = current_offset.saturating_add(samples.len());
+        offset = Some(next_offset);
+        if next_offset >= end_sample {
+            break;
+        }
+    }
+    if rate == 0 {
+        return Ok(params_rate.filter(|&r| r > 0).map(|r| (out, r)));
+    }
+    Ok(Some((out, rate)))
 }
 
 fn decode_packets(
@@ -600,6 +750,39 @@ mod tests {
             let (samples, rate) = decode_range_mono(missing, start, end).unwrap();
             assert!(samples.is_empty(), "{start}..{end}");
             assert_eq!(rate, SAMPLE_RATE);
+        }
+    }
+
+    #[test]
+    fn decode_range_mono_seeks_accurately_across_multi_second_flac_and_wav() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcm = sine(SAMPLE_RATE, 5.0);
+        let flac_path = dir.path().join("multi.flac");
+        let wav_path = dir.path().join("multi.wav");
+        std::fs::write(&flac_path, flac_bytes_16k(&pcm).unwrap()).unwrap();
+        std::fs::write(&wav_path, wav_bytes(&pcm, SAMPLE_RATE)).unwrap();
+
+        for path in [&flac_path, &wav_path] {
+            let (full, full_rate) = decode_mono(path).unwrap();
+            assert_eq!(full_rate, SAMPLE_RATE);
+            for (start, end) in [
+                (0.0, 1.0),
+                (1.25, 2.75),
+                (3.5, 4.8),
+                (4.5, 6.0),
+                (5.5, 6.5),
+            ] {
+                let (slice_pcm, rate) = decode_range_mono(path, start, end).unwrap();
+                assert_eq!(rate, full_rate, "{}: {start}..{end}", path.display());
+                let start_idx = ((start * f64::from(full_rate)) as usize).min(full.len());
+                let end_idx = ((end * f64::from(full_rate)).ceil() as usize).min(full.len());
+                assert_eq!(
+                    slice_pcm,
+                    &full[start_idx..end_idx],
+                    "{}: {start}..{end}",
+                    path.display()
+                );
+            }
         }
     }
 

@@ -232,8 +232,8 @@ impl MeetingAnnotations {
     }
 }
 
-#[derive(PartialEq, Eq)]
-enum FileStamp {
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum FileStamp {
     Missing,
     Present {
         modified: SystemTime,
@@ -244,7 +244,7 @@ enum FileStamp {
 }
 
 impl FileStamp {
-    fn read(path: &Path) -> std::io::Result<Self> {
+    pub(crate) fn read(path: &Path) -> std::io::Result<Self> {
         let meta = match fs::metadata(path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::Missing),
@@ -261,31 +261,47 @@ impl FileStamp {
     }
 }
 
-struct CachedFile<T> {
-    stamp: FileStamp,
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct MeetingFilesStamp {
+    meta: FileStamp,
+    transcript: FileStamp,
+    notes: FileStamp,
+    annotations: FileStamp,
+}
+
+struct CachedEntry<S, T> {
+    stamp: S,
     value: T,
 }
 
-fn read_cached<T: Clone>(
-    cache: &mut HashMap<String, CachedFile<T>>,
+type CachedFile<T> = CachedEntry<FileStamp, T>;
+
+fn read_cached_with<C, S: PartialEq, T: Clone>(
+    cache: &Mutex<C>,
+    map: impl Fn(&mut C) -> &mut HashMap<String, CachedEntry<S, T>>,
     id: &str,
-    path: &Path,
+    read_stamp: impl Fn() -> Option<S>,
     read: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    let stamp = FileStamp::read(path).ok();
-    if let Some(cached) = cache.get(id)
-        && stamp.as_ref() == Some(&cached.stamp)
+    let stamp = read_stamp();
     {
-        return Ok(cached.value.clone());
+        let mut guard = crate::lock(cache);
+        let entries = map(&mut guard);
+        if let Some(cached) = entries.get(id) {
+            if stamp.as_ref() == Some(&cached.stamp) {
+                return Ok(cached.value.clone());
+            }
+            entries.remove(id);
+        }
     }
-    cache.remove(id);
     let value = read()?;
     if let Some(stamp) = stamp
-        && FileStamp::read(path).is_ok_and(|current| current == stamp)
+        && read_stamp().as_ref() == Some(&stamp)
     {
-        cache.insert(
+        let mut guard = crate::lock(cache);
+        map(&mut guard).insert(
             id.to_owned(),
-            CachedFile {
+            CachedEntry {
                 stamp,
                 value: value.clone(),
             },
@@ -294,17 +310,91 @@ fn read_cached<T: Clone>(
     Ok(value)
 }
 
+fn read_cached<C, T: Clone>(
+    cache: &Mutex<C>,
+    map: impl Fn(&mut C) -> &mut HashMap<String, CachedFile<T>>,
+    id: &str,
+    path: &Path,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    read_cached_with(cache, map, id, || FileStamp::read(path).ok(), read)
+}
+
 #[derive(Default)]
-struct ListCache {
+struct LibraryCache {
     metadata: HashMap<String, CachedFile<Meta>>,
     annotation_counts: HashMap<String, CachedFile<Option<usize>>>,
+    annotations: HashMap<String, CachedFile<Arc<MeetingAnnotations>>>,
+    notes: HashMap<String, CachedFile<Option<Arc<StoredNotes>>>>,
+    transcripts: HashMap<String, CachedFile<Option<Arc<Transcript>>>>,
+    transcript_valid: HashMap<String, CachedFile<bool>>,
+    search_docs: HashMap<String, CachedEntry<MeetingFilesStamp, Arc<crate::search::SearchDoc>>>,
+    inbox_items:
+        HashMap<String, CachedEntry<MeetingFilesStamp, Arc<Vec<crate::inbox::InboxActionItem>>>>,
+}
+
+impl LibraryCache {
+    fn retain_ids(&mut self, ids: &HashSet<String>) {
+        self.metadata.retain(|id, _| ids.contains(id));
+        self.annotation_counts.retain(|id, _| ids.contains(id));
+        self.annotations.retain(|id, _| ids.contains(id));
+        self.notes.retain(|id, _| ids.contains(id));
+        self.transcripts.retain(|id, _| ids.contains(id));
+        self.transcript_valid.retain(|id, _| ids.contains(id));
+        self.search_docs.retain(|id, _| ids.contains(id));
+        self.inbox_items.retain(|id, _| ids.contains(id));
+    }
+
+    fn remove_all(&mut self, id: &str) {
+        self.metadata.remove(id);
+        self.annotation_counts.remove(id);
+        self.annotations.remove(id);
+        self.notes.remove(id);
+        self.transcripts.remove(id);
+        self.transcript_valid.remove(id);
+        self.search_docs.remove(id);
+        self.inbox_items.remove(id);
+    }
+
+    fn invalidate_meta(&mut self, id: &str) {
+        self.metadata.remove(id);
+        self.search_docs.remove(id);
+        self.inbox_items.remove(id);
+    }
+
+    fn invalidate_transcript(&mut self, id: &str) {
+        self.transcripts.remove(id);
+        self.transcript_valid.remove(id);
+        self.search_docs.remove(id);
+        self.inbox_items.remove(id);
+    }
+
+    fn invalidate_notes(&mut self, id: &str) {
+        self.notes.remove(id);
+        self.search_docs.remove(id);
+        self.inbox_items.remove(id);
+    }
+
+    fn invalidate_annotations(&mut self, id: &str) {
+        self.annotations.remove(id);
+        self.annotation_counts.remove(id);
+        self.search_docs.remove(id);
+        self.inbox_items.remove(id);
+    }
+}
+
+pub(crate) struct TranscriptEdit {
+    pub meta: Meta,
+    pub transcript: Transcript,
+    pub notes: Option<StoredNotes>,
+    pub annotations: Option<MeetingAnnotations>,
 }
 
 #[derive(Clone)]
 pub struct Library {
     root: PathBuf,
     lock: Arc<Mutex<()>>,
-    cache: Arc<Mutex<ListCache>>,
+    cache: Arc<Mutex<LibraryCache>>,
 }
 
 impl Library {
@@ -407,7 +497,7 @@ impl Library {
                 meta.speaker_strip = Some(speaker_strip(transcript, STRIP_BUCKETS));
                 write_atomic(
                     &self.dir(&meta.id)?.join(TRANSCRIPT),
-                    transcript.to_json().as_bytes(),
+                    &serde_json::to_vec(transcript)?,
                 )
             },
         )
@@ -488,26 +578,55 @@ impl Library {
             .flatten()
             .filter_map(|entry| entry.file_name().into_string().ok())
             .collect();
-        let mut cache = crate::lock(&self.cache);
-        cache.metadata.retain(|id, _| ids.contains(id));
-        cache.annotation_counts.retain(|id, _| ids.contains(id));
-        let mut out: Vec<Meta> = ids
-            .iter()
-            .filter_map(|id| self.load_cached(id, &mut cache).ok())
-            .collect();
+        crate::lock(&self.cache).retain_ids(&ids);
+        let mut out: Vec<Meta> = ids.iter().filter_map(|id| self.load(id).ok()).collect();
         out.sort_by_key(|m| std::cmp::Reverse(m.id.parse::<u64>().unwrap_or(0)));
         Ok(out)
     }
 
     pub fn load(&self, id: &str) -> Result<Meta> {
-        self.load_cached(id, &mut crate::lock(&self.cache))
-    }
-
-    fn load_cached(&self, id: &str, cache: &mut ListCache) -> Result<Meta> {
         let path = self.dir(id)?.join(META);
-        read_cached(&mut cache.metadata, id, &path, || {
+        read_cached(&self.cache, |c| &mut c.metadata, id, &path, || {
             Self::read_meta(id, &path)
         })
+    }
+
+    fn meeting_files_stamp(&self, id: &str) -> Option<MeetingFilesStamp> {
+        let dir = self.dir(id).ok()?;
+        Some(MeetingFilesStamp {
+            meta: FileStamp::read(&dir.join(META)).ok()?,
+            transcript: FileStamp::read(&dir.join(TRANSCRIPT)).ok()?,
+            notes: FileStamp::read(&dir.join(NOTES)).ok()?,
+            annotations: FileStamp::read(&dir.join(ANNOTATIONS)).ok()?,
+        })
+    }
+
+    pub(crate) fn cached_search_doc(
+        &self,
+        id: &str,
+        build: impl FnOnce() -> Result<Arc<crate::search::SearchDoc>>,
+    ) -> Result<Arc<crate::search::SearchDoc>> {
+        read_cached_with(
+            &self.cache,
+            |c| &mut c.search_docs,
+            id,
+            || self.meeting_files_stamp(id),
+            build,
+        )
+    }
+
+    pub(crate) fn cached_inbox_items(
+        &self,
+        id: &str,
+        build: impl FnOnce() -> Result<Arc<Vec<crate::inbox::InboxActionItem>>>,
+    ) -> Result<Arc<Vec<crate::inbox::InboxActionItem>>> {
+        read_cached_with(
+            &self.cache,
+            |c| &mut c.inbox_items,
+            id,
+            || self.meeting_files_stamp(id),
+            build,
+        )
     }
 
     fn read_meta(id: &str, path: &Path) -> Result<Meta> {
@@ -537,7 +656,7 @@ impl Library {
             &self.dir(&meta.id)?.join(META),
             serde_json::to_string_pretty(meta)?.as_bytes(),
         )?;
-        crate::lock(&self.cache).metadata.remove(&meta.id);
+        crate::lock(&self.cache).invalidate_meta(&meta.id);
         Ok(())
     }
 
@@ -637,14 +756,79 @@ impl Library {
     }
 
     pub fn load_transcript(&self, id: &str) -> Result<Option<Transcript>> {
+        Ok(self.load_transcript_cached(id)?.map(|t| (*t).clone()))
+    }
+
+    pub(crate) fn load_transcript_cached(&self, id: &str) -> Result<Option<Arc<Transcript>>> {
         let path = self.dir(id)?.join(TRANSCRIPT);
-        if !path.exists() {
-            return Ok(None);
+        read_cached(&self.cache, |c| &mut c.transcripts, id, &path, || {
+            let text = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+            };
+            let transcript: Transcript =
+                serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+            Ok(Some(Arc::new(transcript)))
+        })
+    }
+
+    pub(crate) fn has_valid_transcript(&self, id: &str) -> bool {
+        let Ok(dir) = self.dir(id) else {
+            return false;
+        };
+        let path = dir.join(TRANSCRIPT);
+        let stamp = FileStamp::read(&path).ok();
+        if matches!(stamp, Some(FileStamp::Missing)) {
+            crate::lock(&self.cache).transcript_valid.insert(
+                id.to_owned(),
+                CachedEntry {
+                    stamp: FileStamp::Missing,
+                    value: false,
+                },
+            );
+            return false;
         }
-        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        Ok(Some(
-            serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?,
-        ))
+        {
+            let mut cache = crate::lock(&self.cache);
+            if let Some(cached) = cache.transcript_valid.get(id) {
+                if stamp.as_ref() == Some(&cached.stamp) {
+                    return cached.value;
+                }
+                cache.transcript_valid.remove(id);
+            }
+            if let Some(cached) = cache.transcripts.get(id)
+                && stamp.as_ref() == Some(&cached.stamp)
+            {
+                let valid = cached.value.is_some();
+                if let Some(s) = stamp {
+                    cache.transcript_valid.insert(
+                        id.to_owned(),
+                        CachedEntry {
+                            stamp: s,
+                            value: valid,
+                        },
+                    );
+                }
+                return valid;
+            }
+        }
+        let valid = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Transcript>(&text).ok())
+            .is_some();
+        if let Some(stamp) = stamp
+            && FileStamp::read(&path).is_ok_and(|current| current == stamp)
+        {
+            crate::lock(&self.cache).transcript_valid.insert(
+                id.to_owned(),
+                CachedEntry {
+                    stamp,
+                    value: valid,
+                },
+            );
+        }
+        valid
     }
 
     pub fn save_transcript(&self, id: &str, t: &Transcript) -> Result<()> {
@@ -655,26 +839,34 @@ impl Library {
     pub(crate) fn save_final_transcript(&self, id: &str, t: &Transcript) -> Result<()> {
         let _guard = crate::lock(&self.lock);
         let mut meta = self.load(id)?;
-        let staged = stage_atomic(&self.dir(id)?.join(TRANSCRIPT), t.to_json().as_bytes())?;
+        let bytes = serde_json::to_vec(t)?;
+        let staged = stage_atomic(&self.dir(id)?.join(TRANSCRIPT), &bytes)?;
         self.mark_notes_outdated_locked(id)?;
         meta.speaker_strip = None;
         meta.speaker_names.clear();
         self.save_locked(&meta)?;
         staged.commit()?;
+        crate::lock(&self.cache).invalidate_transcript(id);
         self.cache_strip(&mut meta, &speaker_strip(t, STRIP_BUCKETS));
         Ok(())
     }
 
     fn save_transcript_locked(&self, id: &str, t: &Transcript) -> Result<()> {
         let mut meta = self.load(id)?;
+        self.save_transcript_for_meta(&mut meta, t)
+    }
+
+    fn save_transcript_for_meta(&self, meta: &mut Meta, t: &Transcript) -> Result<()> {
         let strip = speaker_strip(t, STRIP_BUCKETS);
         let changed = meta.speaker_strip.as_ref() != Some(&strip);
         if changed && meta.speaker_strip.take().is_some() {
-            self.save_locked(&meta)?;
+            self.save_locked(meta)?;
         }
-        write_atomic(&self.dir(id)?.join(TRANSCRIPT), t.to_json().as_bytes())?;
+        let bytes = serde_json::to_vec(t)?;
+        write_atomic(&self.dir(&meta.id)?.join(TRANSCRIPT), &bytes)?;
+        crate::lock(&self.cache).invalidate_transcript(&meta.id);
         if changed {
-            self.cache_strip(&mut meta, &strip);
+            self.cache_strip(meta, &strip);
         }
         Ok(())
     }
@@ -688,7 +880,7 @@ impl Library {
         if meta.speaker_strip.is_some() {
             return Ok(meta.speaker_strip);
         }
-        let Some(transcript) = self.load_transcript(id)? else {
+        let Some(transcript) = self.load_transcript_cached(id)? else {
             return Ok(None);
         };
         let strip = speaker_strip(&transcript, STRIP_BUCKETS);
@@ -699,6 +891,7 @@ impl Library {
     fn cache_strip(&self, meta: &mut Meta, strip: &[Option<u8>]) {
         meta.speaker_strip = Some(strip.to_vec());
         if self.save_locked(meta).is_err() {
+            meta.speaker_strip = None;
             crate::log::warn(&format!(
                 "meeting {}: failed to cache speaker strip",
                 meta.id
@@ -707,14 +900,21 @@ impl Library {
     }
 
     pub fn load_notes(&self, id: &str) -> Result<Option<StoredNotes>> {
+        Ok(self.load_notes_cached(id)?.map(|n| (*n).clone()))
+    }
+
+    pub(crate) fn load_notes_cached(&self, id: &str) -> Result<Option<Arc<StoredNotes>>> {
         let path = self.dir(id)?.join(NOTES);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        Ok(Some(
-            serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?,
-        ))
+        read_cached(&self.cache, |c| &mut c.notes, id, &path, || {
+            let text = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+            };
+            let notes: StoredNotes =
+                serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+            Ok(Some(Arc::new(notes)))
+        })
     }
 
     pub fn save_notes(&self, id: &str, notes: &StoredNotes) -> Result<()> {
@@ -724,7 +924,9 @@ impl Library {
 
     fn save_notes_locked(&self, id: &str, notes: &StoredNotes) -> Result<()> {
         let json = serde_json::to_string_pretty(notes)?;
-        write_atomic(&self.dir(id)?.join(NOTES), json.as_bytes())
+        write_atomic(&self.dir(id)?.join(NOTES), json.as_bytes())?;
+        crate::lock(&self.cache).invalidate_notes(id);
+        Ok(())
     }
 
     pub fn edit_notes(&self, id: &str, notes: annotator_core::notes::Notes) -> Result<StoredNotes> {
@@ -755,9 +957,9 @@ impl Library {
         Ok(stored)
     }
 
-    fn mark_notes_outdated_locked(&self, id: &str) -> Result<()> {
+    fn mark_notes_outdated_locked(&self, id: &str) -> Result<Option<StoredNotes>> {
         let Some(mut stored) = self.load_notes(id)? else {
-            return Ok(());
+            return Ok(None);
         };
         stored.outdated = true;
         for sources in &mut stored.notes.decision_sources {
@@ -769,32 +971,42 @@ impl Library {
         for topic in &mut stored.notes.topics {
             topic.sources.clear();
         }
-        self.save_notes_locked(id, &stored)
+        self.save_notes_locked(id, &stored)?;
+        Ok(Some(stored))
     }
 
     pub(crate) fn annotation_mark_count(&self, id: &str) -> Result<Option<usize>> {
         let path = self.dir(id)?.join(ANNOTATIONS);
         read_cached(
-            &mut crate::lock(&self.cache).annotation_counts,
+            &self.cache,
+            |c| &mut c.annotation_counts,
             id,
             &path,
             || {
-                let annotations = self.load_annotations(id)?;
+                let annotations = self.load_annotations_cached(id)?;
                 Ok((!annotations.is_empty()).then(|| annotations.mark_count()))
             },
         )
     }
 
     pub fn load_annotations(&self, id: &str) -> Result<MeetingAnnotations> {
+        Ok((*self.load_annotations_cached(id)?).clone())
+    }
+
+    pub(crate) fn load_annotations_cached(&self, id: &str) -> Result<Arc<MeetingAnnotations>> {
         let path = self.dir(id)?.join(ANNOTATIONS);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(MeetingAnnotations::default());
-            }
-            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-        };
-        serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
+        read_cached(&self.cache, |c| &mut c.annotations, id, &path, || {
+            let text = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Arc::new(MeetingAnnotations::default()));
+                }
+                Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+            };
+            let annotations: MeetingAnnotations =
+                serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+            Ok(Arc::new(annotations))
+        })
     }
 
     pub fn save_annotations(
@@ -836,28 +1048,26 @@ impl Library {
     fn save_annotations_locked(&self, id: &str, annotations: &MeetingAnnotations) -> Result<()> {
         let json = serde_json::to_string_pretty(annotations)?;
         write_atomic(&self.dir(id)?.join(ANNOTATIONS), json.as_bytes())?;
-        crate::lock(&self.cache).annotation_counts.remove(id);
+        crate::lock(&self.cache).invalidate_annotations(id);
         Ok(())
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
         let _guard = crate::lock(&self.lock);
         fs::remove_dir_all(self.dir(id)?)?;
-        let mut cache = crate::lock(&self.cache);
-        cache.metadata.remove(id);
-        cache.annotation_counts.remove(id);
+        crate::lock(&self.cache).remove_all(id);
         Ok(())
     }
 
     pub(crate) fn discard_empty_recording(&self, id: &str) -> Result<bool> {
         let _guard = crate::lock(&self.lock);
         let empty = self.load(id)?.tags.is_empty()
-            && self.load_annotations(id).is_ok_and(|data| data.is_empty());
+            && self
+                .load_annotations_cached(id)
+                .is_ok_and(|data| data.is_empty());
         if empty {
             fs::remove_dir_all(self.dir(id)?)?;
-            let mut cache = crate::lock(&self.cache);
-            cache.metadata.remove(id);
-            cache.annotation_counts.remove(id);
+            crate::lock(&self.cache).remove_all(id);
         }
         Ok(empty)
     }
@@ -895,7 +1105,7 @@ impl Library {
         due.retain(|m| {
             audio_due_at(m, retention).is_some_and(|at| now >= at)
                 && !audio_in_use(m.status)
-                && matches!(self.load_transcript(&m.id), Ok(Some(_)))
+                && self.has_valid_transcript(&m.id)
         });
         due
     }
@@ -934,7 +1144,7 @@ impl Library {
             (Retention::Never, 0),
         ]);
         for meta in self.list().unwrap_or_default() {
-            if audio_in_use(meta.status) || !matches!(self.load_transcript(&meta.id), Ok(Some(_))) {
+            if audio_in_use(meta.status) || !self.has_valid_transcript(&meta.id) {
                 continue;
             }
             for (retention, count) in &mut counts {
@@ -1019,10 +1229,19 @@ impl Library {
         index: usize,
         label: Option<&str>,
     ) -> Result<()> {
+        self.move_transcript_segment_detail(id, index, label)?;
+        Ok(())
+    }
+
+    pub(crate) fn move_transcript_segment_detail(
+        &self,
+        id: &str,
+        index: usize,
+        label: Option<&str>,
+    ) -> Result<TranscriptEdit> {
         self.edit_transcript_with(id, |meta, transcript| {
             move_segment(transcript, index, label, &meta.speaker_names)
-        })?;
-        Ok(())
+        })
     }
 
     pub fn edit_transcript(
@@ -1030,6 +1249,14 @@ impl Library {
         id: &str,
         edit: impl FnOnce(&mut Transcript) -> Result<()>,
     ) -> Result<Transcript> {
+        Ok(self.edit_transcript_detail(id, edit)?.transcript)
+    }
+
+    pub(crate) fn edit_transcript_detail(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut Transcript) -> Result<()>,
+    ) -> Result<TranscriptEdit> {
         self.edit_transcript_with(id, |_, transcript| edit(transcript))
     }
 
@@ -1037,19 +1264,34 @@ impl Library {
         &self,
         id: &str,
         edit: impl FnOnce(&Meta, &mut Transcript) -> Result<()>,
-    ) -> Result<Transcript> {
+    ) -> Result<TranscriptEdit> {
         let _guard = crate::lock(&self.lock);
-        let meta = self.load(id)?;
+        let mut meta = self.load(id)?;
         let mut t = self
             .load_transcript(id)?
             .context("this meeting has no transcript yet")?;
         edit(&meta, &mut t)?;
-        self.mark_notes_outdated_locked(id)?;
-        self.save_transcript_locked(id, &t)?;
-        Ok(t)
+        let notes = self.mark_notes_outdated_locked(id)?;
+        self.save_transcript_for_meta(&mut meta, &t)?;
+        Ok(TranscriptEdit {
+            meta,
+            transcript: t,
+            notes,
+            annotations: None,
+        })
     }
 
     pub fn split_segment(&self, id: &str, index: usize, split_at_chars: usize) -> Result<()> {
+        self.split_segment_detail(id, index, split_at_chars)?;
+        Ok(())
+    }
+
+    pub(crate) fn split_segment_detail(
+        &self,
+        id: &str,
+        index: usize,
+        split_at_chars: usize,
+    ) -> Result<TranscriptEdit> {
         self.restructure_transcript(id, SegmentIndexEdit::Split(index), |segments| {
             let segment = segments.get_mut(index).context("Segment not found.")?;
             let (byte, _) = segment
@@ -1082,6 +1324,11 @@ impl Library {
     }
 
     pub fn merge_segment(&self, id: &str, index: usize) -> Result<()> {
+        self.merge_segment_detail(id, index)?;
+        Ok(())
+    }
+
+    pub(crate) fn merge_segment_detail(&self, id: &str, index: usize) -> Result<TranscriptEdit> {
         self.restructure_transcript(id, SegmentIndexEdit::Merge(index), |segments| {
             ensure!(
                 index < segments.len().saturating_sub(1),
@@ -1110,7 +1357,7 @@ impl Library {
         id: &str,
         indices: SegmentIndexEdit,
         edit: impl FnOnce(&mut Vec<Segment>) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<TranscriptEdit> {
         let _guard = crate::lock(&self.lock);
         let mut transcript = self
             .load_transcript(id)?
@@ -1129,15 +1376,25 @@ impl Library {
             })
             .transpose()?;
         let notes_write = self.stage_outdated_notes(id, Some(indices))?;
-        self.save_transcript_locked(id, &transcript)?;
+        let mut meta = self.load(id)?;
+        self.save_transcript_for_meta(&mut meta, &transcript)?;
         if let Some(write) = annotations_write {
             write.commit()?;
-            crate::lock(&self.cache).annotation_counts.remove(id);
+            crate::lock(&self.cache).invalidate_annotations(id);
         }
-        if let Some(write) = notes_write {
+        let notes = if let Some((write, stored)) = notes_write {
             write.commit()?;
-        }
-        Ok(())
+            crate::lock(&self.cache).invalidate_notes(id);
+            Some(stored)
+        } else {
+            None
+        };
+        Ok(TranscriptEdit {
+            meta,
+            transcript,
+            notes,
+            annotations: Some(annotations),
+        })
     }
 
     pub(crate) fn save_retried_segment(
@@ -1148,7 +1405,7 @@ impl Library {
         text: &str,
     ) -> Result<()> {
         let _guard = crate::lock(&self.lock);
-        let meta = self.load(id)?;
+        let mut meta = self.load(id)?;
         ensure!(!meta.audio_file.is_empty(), NO_IMPORTED_AUDIO);
         ensure!(meta.can_transcribe(), "The meeting audio was deleted.");
         ensure!(!audio_in_use(meta.status), "The meeting audio is in use.");
@@ -1161,9 +1418,10 @@ impl Library {
         );
         set_text(&mut transcript, index, text)?;
         let notes_write = self.stage_outdated_notes(id, None)?;
-        self.save_transcript_locked(id, &transcript)?;
-        if let Some(write) = notes_write {
+        self.save_transcript_for_meta(&mut meta, &transcript)?;
+        if let Some((write, _)) = notes_write {
             write.commit()?;
+            crate::lock(&self.cache).invalidate_notes(id);
         }
         Ok(())
     }
@@ -1172,7 +1430,7 @@ impl Library {
         &self,
         id: &str,
         edit: Option<SegmentIndexEdit>,
-    ) -> Result<Option<AtomicWrite>> {
+    ) -> Result<Option<(AtomicWrite, StoredNotes)>> {
         let Some(mut stored) = self.load_notes(id)? else {
             return Ok(None);
         };
@@ -1194,10 +1452,11 @@ impl Library {
                 }
             }
         }
-        Ok(Some(stage_atomic(
+        let write = stage_atomic(
             &self.dir(id)?.join(NOTES),
             &serde_json::to_vec_pretty(&stored)?,
-        )?))
+        )?;
+        Ok(Some((write, stored)))
     }
 }
 
@@ -1300,6 +1559,9 @@ pub fn speakers(meta: &Meta, t: &Transcript) -> Vec<Speaker> {
 }
 
 pub fn speaker_strip(t: &Transcript, buckets: usize) -> Vec<Option<u8>> {
+    if buckets == 0 {
+        return Vec::new();
+    }
     let duration = if t.audio.duration_s > 0.0 {
         t.audio.duration_s
     } else {
@@ -1308,31 +1570,50 @@ pub fn speaker_strip(t: &Transcript, buckets: usize) -> Vec<Option<u8>> {
     if duration <= 0.0 {
         return vec![None; buckets];
     }
-    let mut order = HashMap::new();
-    let segments: Vec<_> = t
-        .segments
-        .iter()
-        .map(|segment| {
-            let next = order.len();
-            let index = *order.entry(segment.speaker.as_str()).or_insert(next);
-            (segment, index)
-        })
-        .collect();
     let width = duration / buckets as f64;
+    let last_hi = buckets as f64 * width;
+    let mut order = HashMap::new();
+    let mut talk = Vec::new();
+    for seg in &t.segments {
+        let speaker = match order.get(seg.speaker.as_str()) {
+            Some(&index) => index,
+            None => {
+                let index = order.len();
+                order.insert(seg.speaker.as_str(), index);
+                talk.resize((index + 1) * buckets, 0.0);
+                index
+            }
+        };
+        if seg.end.partial_cmp(&seg.start) != Some(std::cmp::Ordering::Greater)
+            || seg.end <= 0.0
+            || seg.start >= last_hi
+        {
+            continue;
+        }
+        let first = ((seg.start.max(0.0) / width).floor() as usize)
+            .saturating_sub(1)
+            .min(buckets - 1);
+        let last = ((seg.end.min(last_hi) / width).floor() as usize)
+            .saturating_add(1)
+            .min(buckets - 1);
+        let row = &mut talk[speaker * buckets..(speaker + 1) * buckets];
+        for (b, slot) in row.iter_mut().enumerate().take(last + 1).skip(first) {
+            let (lo, hi) = (b as f64 * width, (b + 1) as f64 * width);
+            let overlap = seg.end.min(hi) - seg.start.max(lo);
+            if overlap > 0.0 {
+                *slot += overlap;
+            }
+        }
+    }
+    let speakers = order.len();
     (0..buckets)
         .map(|b| {
-            let (lo, hi) = (b as f64 * width, (b + 1) as f64 * width);
-            let mut talk = vec![0.0_f64; order.len()];
-            for (seg, index) in &segments {
-                let overlap = seg.end.min(hi) - seg.start.max(lo);
-                if overlap > 0.0 {
-                    talk[*index] += overlap;
-                }
-            }
-            talk.iter()
-                .enumerate()
-                .filter(|(_, talk_s)| **talk_s > 0.0)
-                .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
+            (0..speakers)
+                .filter_map(|i| {
+                    let talk_s = talk[i * buckets + b];
+                    (talk_s > 0.0).then_some((i, talk_s))
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
                 .map(|(i, _)| u8::try_from(i).unwrap_or(u8::MAX))
         })
         .collect()
@@ -1349,6 +1630,10 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     stage_atomic(path, bytes)?.commit()
 }
 
+pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    stage_atomic_with_mode(path, bytes, true)?.commit()
+}
+
 pub(crate) struct AtomicWrite {
     temp: PathBuf,
     target: PathBuf,
@@ -1356,6 +1641,10 @@ pub(crate) struct AtomicWrite {
 
 impl AtomicWrite {
     pub(crate) fn create(path: &Path) -> Result<(Self, File)> {
+        Self::create_with_mode(path, false)
+    }
+
+    fn create_with_mode(path: &Path, private: bool) -> Result<(Self, File)> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = path.file_name().context("missing output filename")?;
@@ -1364,12 +1653,22 @@ impl AtomicWrite {
             let next = NEXT.fetch_add(1, Ordering::Relaxed);
             temp_name.push(format!(".{}.{next}.tmp", std::process::id()));
             let temp = path.with_file_name(temp_name);
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
-            {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            if private {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            #[cfg(not(unix))]
+            let _ = private;
+            match options.open(&temp) {
                 Ok(file) => {
+                    #[cfg(unix)]
+                    if private {
+                        use std::os::unix::fs::PermissionsExt;
+                        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                    }
                     return Ok((
                         Self {
                             temp,
@@ -1402,11 +1701,15 @@ thread_local! {
 }
 
 fn stage_atomic(path: &Path, bytes: &[u8]) -> Result<AtomicWrite> {
+    stage_atomic_with_mode(path, bytes, false)
+}
+
+fn stage_atomic_with_mode(path: &Path, bytes: &[u8], private: bool) -> Result<AtomicWrite> {
     #[cfg(test)]
     if FAIL_STAGE.with(|fail| fail.borrow().as_deref() == Some(path)) {
         bail!("write failed for {}", path.display());
     }
-    let (write, mut file) = AtomicWrite::create(path)?;
+    let (write, mut file) = AtomicWrite::create_with_mode(path, private)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(write)
@@ -1754,14 +2057,27 @@ pub(crate) mod tests {
         let (dir, _) = lib();
         let path = dir.path().join("cached.json");
         fs::write(&path, "value").unwrap();
-        let mut cache = HashMap::new();
-        assert_eq!(read_cached(&mut cache, "1", &path, || Ok(23)).unwrap(), 23);
+        let cache: Mutex<HashMap<String, CachedFile<i32>>> = Mutex::new(HashMap::new());
         assert_eq!(
-            read_cached(&mut cache, "1", &path, || panic!("unchanged file was read")).unwrap(),
+            read_cached(&cache, |m| m, "1", &path, || {
+                assert!(cache.try_lock().is_ok(), "cache mutex held during disk I/O");
+                Ok(23)
+            })
+            .unwrap(),
+            23
+        );
+        assert_eq!(
+            read_cached(&cache, |m| m, "1", &path, || panic!(
+                "unchanged file was read"
+            ))
+            .unwrap(),
             23
         );
         fs::write(&path, "longer value").unwrap();
-        assert_eq!(read_cached(&mut cache, "1", &path, || Ok(24)).unwrap(), 24);
+        assert_eq!(
+            read_cached(&cache, |m| m, "1", &path, || Ok(24)).unwrap(),
+            24
+        );
     }
 
     #[test]
@@ -3137,5 +3453,185 @@ pub(crate) mod tests {
         let recovered = lib.load(&m.id).unwrap();
         assert_eq!(recovered.status, Status::Recovered);
         assert_eq!(recovered.duration_s, 9.5);
+    }
+
+    #[test]
+    fn transcripts_are_persisted_as_compact_valid_json() {
+        let (_d, lib) = lib();
+        let t = transcript(&["spk0", "spk1"]);
+
+        let saved = lib
+            .create("Saved", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        lib.save_transcript(&saved.id, &t).unwrap();
+        let raw = fs::read_to_string(lib.root().join(&saved.id).join(TRANSCRIPT)).unwrap();
+        assert!(!raw.contains('\n'));
+        assert_eq!(serde_json::from_str::<Transcript>(&raw).unwrap(), t);
+
+        let final_pass = lib
+            .create("Final", Source::Recorded, "wav", None, Status::Transcribing)
+            .unwrap();
+        lib.save_final_transcript(&final_pass.id, &t).unwrap();
+        let raw = fs::read_to_string(lib.root().join(&final_pass.id).join(TRANSCRIPT)).unwrap();
+        assert!(!raw.contains('\n'));
+        assert_eq!(serde_json::from_str::<Transcript>(&raw).unwrap(), t);
+
+        let imported = lib
+            .import_transcript("Imported", None, &t, BTreeMap::new())
+            .unwrap();
+        let raw = fs::read_to_string(lib.root().join(&imported.id).join(TRANSCRIPT)).unwrap();
+        assert!(!raw.contains('\n'));
+        assert_eq!(serde_json::from_str::<Transcript>(&raw).unwrap(), t);
+    }
+
+    #[test]
+    fn retention_validity_cache_hits_and_invalidates_on_disk_changes_and_deletion() {
+        let (_d, lib) = lib();
+        let due = aged(&lib, Status::Ready, 40, true);
+        let missing = aged(&lib, Status::Ready, 40, false);
+
+        assert_eq!(
+            due_ids(&lib, Retention::Days30),
+            std::slice::from_ref(&due.id)
+        );
+        assert_eq!(lib.audio_due_counts(NOW)[&Retention::Days30], 1);
+        {
+            let cache = crate::lock(&lib.cache);
+            assert!(cache.transcript_valid[&due.id].value);
+            assert!(!cache.transcript_valid[&missing.id].value);
+        }
+
+        let due_transcript = lib.root().join(&due.id).join(TRANSCRIPT);
+        write_atomic(&due_transcript, b"{").unwrap();
+        assert!(due_ids(&lib, Retention::Days30).is_empty());
+        assert_eq!(lib.audio_due_counts(NOW)[&Retention::Days30], 0);
+        assert!(!crate::lock(&lib.cache).transcript_valid[&due.id].value);
+
+        let repaired = serde_json::to_vec(&transcript(&["spk0"])).unwrap();
+        write_atomic(&due_transcript, &repaired).unwrap();
+        assert_eq!(
+            due_ids(&lib, Retention::Days30),
+            std::slice::from_ref(&due.id)
+        );
+        assert!(crate::lock(&lib.cache).transcript_valid[&due.id].value);
+
+        fs::remove_file(&due_transcript).unwrap();
+        assert!(due_ids(&lib, Retention::Days30).is_empty());
+        assert!(!crate::lock(&lib.cache).transcript_valid[&due.id].value);
+
+        let missing_transcript = lib.root().join(&missing.id).join(TRANSCRIPT);
+        write_atomic(&missing_transcript, &repaired).unwrap();
+        assert_eq!(
+            due_ids(&lib, Retention::Days30),
+            std::slice::from_ref(&missing.id)
+        );
+
+        lib.delete(&missing.id).unwrap();
+        assert!(due_ids(&lib, Retention::Days30).is_empty());
+        assert!(!crate::lock(&lib.cache).transcript_valid.contains_key(&missing.id));
+    }
+
+    #[test]
+    fn single_pass_speaker_strip_matches_reference_bucket_semantics() {
+        fn reference_strip(t: &Transcript, buckets: usize) -> Vec<Option<u8>> {
+            let duration = if t.audio.duration_s > 0.0 {
+                t.audio.duration_s
+            } else {
+                t.segments.iter().map(|s| s.end).fold(0.0, f64::max)
+            };
+            if duration <= 0.0 {
+                return vec![None; buckets];
+            }
+            let mut order = HashMap::new();
+            let segments: Vec<_> = t
+                .segments
+                .iter()
+                .map(|segment| {
+                    let next = order.len();
+                    let index = *order.entry(segment.speaker.as_str()).or_insert(next);
+                    (segment, index)
+                })
+                .collect();
+            let width = duration / buckets as f64;
+            (0..buckets)
+                .map(|b| {
+                    let (lo, hi) = (b as f64 * width, (b + 1) as f64 * width);
+                    let mut talk = vec![0.0_f64; order.len()];
+                    for (seg, index) in &segments {
+                        let overlap = seg.end.min(hi) - seg.start.max(lo);
+                        if overlap > 0.0 {
+                            talk[*index] += overlap;
+                        }
+                    }
+                    talk.iter()
+                        .enumerate()
+                        .filter(|(_, talk_s)| **talk_s > 0.0)
+                        .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
+                        .map(|(i, _)| u8::try_from(i).unwrap_or(u8::MAX))
+                })
+                .collect()
+        }
+
+        let mut t = transcript(&[]);
+        t.audio.duration_s = 100.0;
+        t.segments = vec![
+            Segment {
+                speaker: "spk_silent".into(),
+                start: 5.0,
+                end: 5.0,
+                text: String::new(),
+                failed: false,
+            },
+            Segment {
+                speaker: "spk_b".into(),
+                start: -2.0,
+                end: 3.5,
+                text: "a".into(),
+                failed: false,
+            },
+            Segment {
+                speaker: "spk_a".into(),
+                start: 1.0,
+                end: 4.5,
+                text: "b".into(),
+                failed: false,
+            },
+            Segment {
+                speaker: "spk_c".into(),
+                start: 25.0,
+                end: 50.0,
+                text: "c".into(),
+                failed: false,
+            },
+            Segment {
+                speaker: "spk_b".into(),
+                start: 49.5,
+                end: 50.5,
+                text: "d".into(),
+                failed: false,
+            },
+            Segment {
+                speaker: "spk_a".into(),
+                start: 98.0,
+                end: 105.0,
+                text: "e".into(),
+                failed: false,
+            },
+            Segment {
+                speaker: "spk_reversed".into(),
+                start: 80.0,
+                end: 70.0,
+                text: "f".into(),
+                failed: false,
+            },
+        ];
+
+        for buckets in [0, 1, 3, 17, STRIP_BUCKETS, 96] {
+            assert_eq!(
+                speaker_strip(&t, buckets),
+                reference_strip(&t, buckets),
+                "buckets={buckets}"
+            );
+        }
     }
 }

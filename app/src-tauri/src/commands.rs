@@ -11,12 +11,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use annotator_core::asr::AsrEngine;
 use annotator_core::models::ModelStore;
-use annotator_core::notes::openrouter::{
-    NOTES_MODELS, NOTES_REASONING, OpenRouterLlm, default_notes_model,
-};
+use annotator_core::notes::openrouter::{NOTES_REASONING, OpenRouterLlm, default_notes_model};
 use annotator_core::notes::{self, LlmEngine, NoteTemplate, Notes, NotesLang};
 use annotator_core::openrouter::{
-    ApiBaseUrl, NOTES_MODEL_ENV, OPENAI_API_KEY_ENV, OPENROUTER_API_KEY_ENV,
+    ANNOTATOR_API_KEY_ENV, API_BASE_URL_ENV, ApiBaseUrl, NOTES_MODEL_ENV, OPENAI_API_KEY_ENV,
+    OPENROUTER_API_KEY_ENV,
 };
 use annotator_core::pipeline::{CancelToken, OWNER_LABEL};
 use annotator_core::qa::{QaAnswer, QaRequest, answer_question_streaming};
@@ -43,7 +42,7 @@ use crate::qa;
 use crate::recorder::{self, AudioDevices, Problem, Recorder, RecordingTrack, Track};
 use crate::search::{self, SearchHit};
 use crate::session::{Capture, RecordingPause, Session};
-use crate::settings::{Retention, Settings};
+use crate::settings::{NotesProviderChoice, Retention, Settings};
 use crate::setup::{self, MissingModel};
 use crate::{lock, log};
 
@@ -293,6 +292,7 @@ pub struct FileFilter {
 #[derive(Clone)]
 pub struct AppState {
     pub library: Library,
+    pub(crate) settings: Arc<crate::SettingsCache>,
     pub store: Arc<ModelStore>,
     pub asr: Arc<Mutex<setup::Asr>>,
     pub jobs: Arc<Jobs>,
@@ -414,17 +414,27 @@ pub struct RecordingStarted {
     pub elapsed_s: f64,
 }
 
-pub fn detail(
+struct DetailParts {
+    meta: Meta,
+    transcript: Option<Transcript>,
+    transcript_error: Option<String>,
+    notes: Option<StoredNotes>,
+    annotations: MeetingAnnotations,
+}
+
+fn build_detail(
     lib: &Library,
     jobs: &Jobs,
     settings: &Settings,
-    id: &str,
-) -> anyhow::Result<MeetingDetail> {
-    let meta = lib.load(id)?;
-    let (transcript, transcript_error) = match lib.load_transcript(id) {
-        Ok(t) => (t, None),
-        Err(e) => (None, Some(err(e))),
-    };
+    parts: DetailParts,
+) -> MeetingDetail {
+    let DetailParts {
+        meta,
+        transcript,
+        transcript_error,
+        notes,
+        annotations,
+    } = parts;
     let speakers = transcript
         .as_ref()
         .map(|t| library::speakers(&meta, t))
@@ -434,21 +444,85 @@ pub fn detail(
     } else {
         lib.playback_path(&meta).to_string_lossy().into_owned()
     };
-    let notes = readable_notes(lib, id);
     let audio_deletion_at = (settings.retention_notice_answered && transcript.is_some())
         .then(|| library::audio_due_at(&meta, settings.retention))
         .flatten();
-    Ok(MeetingDetail {
+    let notes_busy = jobs.notes_busy(&meta.id);
+    MeetingDetail {
         meta: meta.into(),
         transcript,
         transcript_error,
         speakers,
         audio_path,
         notes,
-        notes_busy: jobs.notes_busy(id),
-        annotations: readable_annotations(lib, id),
+        notes_busy,
+        annotations,
         audio_deletion_at,
-    })
+    }
+}
+
+fn detail_with_meta(
+    lib: &Library,
+    jobs: &Jobs,
+    settings: &Settings,
+    meta: Meta,
+) -> MeetingDetail {
+    let (transcript, transcript_error) = match lib.load_transcript(&meta.id) {
+        Ok(t) => (t, None),
+        Err(e) => (None, Some(err(e))),
+    };
+    let notes = readable_notes(lib, &meta.id);
+    let annotations = readable_annotations(lib, &meta.id);
+    build_detail(
+        lib,
+        jobs,
+        settings,
+        DetailParts {
+            meta,
+            transcript,
+            transcript_error,
+            notes,
+            annotations,
+        },
+    )
+}
+
+fn detail_from_edit(
+    lib: &Library,
+    jobs: &Jobs,
+    settings: &Settings,
+    edited: library::TranscriptEdit,
+) -> MeetingDetail {
+    let annotations = edited
+        .annotations
+        .unwrap_or_else(|| readable_annotations(lib, &edited.meta.id));
+    build_detail(
+        lib,
+        jobs,
+        settings,
+        DetailParts {
+            meta: edited.meta,
+            transcript: Some(edited.transcript),
+            transcript_error: None,
+            notes: edited.notes,
+            annotations,
+        },
+    )
+}
+
+pub fn detail(
+    lib: &Library,
+    jobs: &Jobs,
+    settings: &Settings,
+    id: &str,
+) -> anyhow::Result<MeetingDetail> {
+    let meta = lib.load(id)?;
+    Ok(detail_with_meta(lib, jobs, settings, meta))
+}
+
+pub fn load_meeting_annotations(lib: &Library, id: &str) -> anyhow::Result<MeetingAnnotations> {
+    lib.load(id)?;
+    lib.load_annotations(id)
 }
 
 fn readable_notes(lib: &Library, id: &str) -> Option<StoredNotes> {
@@ -654,8 +728,14 @@ pub async fn toggle_meeting_action(
 #[tauri::command]
 pub async fn get_meeting(state: State<'_, AppState>, id: String) -> Res<MeetingDetail> {
     let state = state.inner().clone();
-    blocking(move || detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err))
+    blocking(move || detail(&state.library, &state.jobs, &state.settings.get(), &id).map_err(err))
         .await
+}
+
+#[tauri::command]
+pub async fn get_annotations(state: State<'_, AppState>, id: String) -> Res<MeetingAnnotations> {
+    let library = state.library.clone();
+    blocking(move || load_meeting_annotations(&library, &id).map_err(err)).await
 }
 
 #[tauri::command]
@@ -718,7 +798,7 @@ pub async fn start_recording(
         }
         let claim = StartingRecording::claim(&state.recording)?;
         let asr = lock(&state.asr).clone();
-        let settings = current_settings();
+        let settings = state.settings.get();
         if let setup::Asr::Unavailable(error) = &asr {
             return Err(Problem::from_message(error));
         }
@@ -1157,7 +1237,12 @@ pub async fn rename_speaker(
     blocking(move || {
         let meta = state.jobs.rename_speaker(&id, &label, &name).map_err(err)?;
         emit_updated(&app, &meta);
-        detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)
+        Ok(detail_with_meta(
+            &state.library,
+            &state.jobs,
+            &state.settings.get(),
+            meta,
+        ))
     })
     .await
 }
@@ -1173,11 +1258,11 @@ pub async fn move_segment(
     let state = state.inner().clone();
     blocking(move || {
         let _claim = state.jobs.begin_transcript_edit(&id).map_err(err)?;
-        state
+        let edited = state
             .library
-            .move_transcript_segment(&id, index, label.as_deref())
+            .move_transcript_segment_detail(&id, index, label.as_deref())
             .map_err(err)?;
-        let updated = detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)?;
+        let updated = detail_from_edit(&state.library, &state.jobs, &state.settings.get(), edited);
         let _ = app.emit(MEETING_UPDATED, &updated.meta);
         Ok(updated)
     })
@@ -1195,15 +1280,20 @@ pub async fn edit_segment_text(
     let state = state.inner().clone();
     blocking(move || {
         let _claim = state.jobs.begin_transcript_edit(&id).map_err(err)?;
-        state
+        let edited = state
             .library
-            .edit_transcript(&id, |t| {
+            .edit_transcript_detail(&id, |t| {
                 library::set_text(t, index, &text)?;
                 t.segments[index].failed = restore_failed.unwrap_or(false);
                 Ok(())
             })
             .map_err(err)?;
-        detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)
+        Ok(detail_from_edit(
+            &state.library,
+            &state.jobs,
+            &state.settings.get(),
+            edited,
+        ))
     })
     .await
 }
@@ -1219,11 +1309,11 @@ pub async fn split_segment(
     let state = state.inner().clone();
     blocking(move || {
         let _claim = state.jobs.begin_transcript_edit(&id).map_err(err)?;
-        state
+        let edited = state
             .library
-            .split_segment(&id, index, split_at)
+            .split_segment_detail(&id, index, split_at)
             .map_err(err)?;
-        let updated = detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)?;
+        let updated = detail_from_edit(&state.library, &state.jobs, &state.settings.get(), edited);
         let _ = app.emit(MEETING_UPDATED, &updated.meta);
         Ok(updated)
     })
@@ -1240,8 +1330,8 @@ pub async fn merge_segment(
     let state = state.inner().clone();
     blocking(move || {
         let _claim = state.jobs.begin_transcript_edit(&id).map_err(err)?;
-        state.library.merge_segment(&id, index).map_err(err)?;
-        let updated = detail(&state.library, &state.jobs, &current_settings(), &id).map_err(err)?;
+        let edited = state.library.merge_segment_detail(&id, index).map_err(err)?;
+        let updated = detail_from_edit(&state.library, &state.jobs, &state.settings.get(), edited);
         let _ = app.emit(MEETING_UPDATED, &updated.meta);
         Ok(updated)
     })
@@ -1264,7 +1354,7 @@ pub async fn retry_segment(
     blocking(move || {
         let _claim = claim;
         let lease = state.engines.acquire();
-        let settings = current_settings();
+        let settings = state.settings.get();
         retranscribe_clip(
             &state.library,
             &id,
@@ -1368,35 +1458,44 @@ pub async fn delete_audio(state: State<'_, AppState>, id: String) -> Res<Meeting
     .await
 }
 
-fn current_settings() -> Settings {
-    Settings::load(&Settings::default_path())
+#[tauri::command]
+pub async fn get_settings(state: State<'_, AppState>) -> Res<Settings> {
+    let settings = state.settings.clone();
+    blocking(move || Ok(settings.get())).await
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct EnvProviderStatus {
+    pub openai_key: bool,
+    pub openrouter_key: bool,
+    pub custom_key: bool,
+    pub custom_base_url: Option<String>,
+}
+
+fn env_provider_status_from(read_env: impl Fn(&str) -> Option<String>) -> EnvProviderStatus {
+    EnvProviderStatus {
+        openai_key: env_trimmed(&read_env, OPENAI_API_KEY_ENV).is_some(),
+        openrouter_key: env_trimmed(&read_env, OPENROUTER_API_KEY_ENV).is_some(),
+        custom_key: env_trimmed(&read_env, ANNOTATOR_API_KEY_ENV).is_some(),
+        custom_base_url: env_trimmed(&read_env, API_BASE_URL_ENV)
+            .and_then(|url| ApiBaseUrl::parse(&url).ok())
+            .map(|url| url.as_str().to_owned()),
+    }
 }
 
 #[tauri::command]
-pub async fn get_settings() -> Settings {
-    tauri::async_runtime::spawn_blocking(current_settings)
-        .await
-        .unwrap_or_default()
+pub fn env_provider_status() -> EnvProviderStatus {
+    env_provider_status_from(|name| std::env::var(name).ok())
 }
 
-/// Changes only the retention period; the next daily deletion run uses it.
 #[tauri::command]
-pub async fn set_retention(retention: Retention) -> Res<Settings> {
+pub async fn save_settings(state: State<'_, AppState>, settings: Settings) -> Res<Settings> {
+    let cache = state.settings.clone();
+    let asr = state.asr.clone();
     blocking(move || {
-        Settings::update(&Settings::default_path(), |settings| {
-            settings.retention = retention;
-        })
-        .map_err(err)
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn save_settings(settings: Settings) -> Res<Settings> {
-    blocking(move || {
-        settings
-            .save_preferences(&Settings::default_path())
-            .map_err(err)
+        let saved = cache.save_preferences(settings).map_err(err)?;
+        *lock(&asr) = setup::Asr::from_settings(&saved);
+        Ok(saved)
     })
     .await
 }
@@ -1412,36 +1511,83 @@ fn env_trimmed(read_env: &impl Fn(&str) -> Option<String>, name: &str) -> Option
         .filter(|value| !value.is_empty())
 }
 
+fn resolve_custom_notes_endpoint(
+    url: &str,
+    settings: &Settings,
+    read_env: &impl Fn(&str) -> Option<String>,
+    pick_model: impl Fn(&ApiBaseUrl) -> String,
+) -> anyhow::Result<(ApiBaseUrl, String, String)> {
+    let base_url = ApiBaseUrl::parse(url)?;
+    let api_key = setup::api_key_for_url(&base_url, settings, read_env);
+    if (base_url.is_openai() || base_url.is_openrouter()) && api_key.is_empty() {
+        anyhow::bail!(
+            "{} is not set. Add it in Settings or .env.",
+            base_url.key_env()
+        );
+    }
+    let model = pick_model(&base_url);
+    Ok((base_url, api_key, model))
+}
+
 fn resolve_notes_endpoint(
     asr: &setup::Asr,
+    settings: &Settings,
     read_env: impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<(ApiBaseUrl, String, String)> {
-    let override_model = env_trimmed(&read_env, NOTES_MODEL_ENV);
+    let override_model = setup::clean_str(settings.notes_model.as_deref())
+        .or_else(|| env_trimmed(&read_env, NOTES_MODEL_ENV));
     let pick_model = |base_url: &ApiBaseUrl| {
         override_model
-            .as_deref()
-            .filter(|model| base_url.is_loopback() || NOTES_MODELS.contains(model))
-            .unwrap_or_else(|| default_notes_model(base_url))
-            .to_owned()
+            .clone()
+            .unwrap_or_else(|| default_notes_model(base_url).to_owned())
     };
-    match asr {
-        setup::Asr::Remote { base_url, api_key } => {
-            Ok((base_url.clone(), api_key.clone(), pick_model(base_url)))
+    match settings.notes_provider {
+        NotesProviderChoice::Openai => {
+            let Some(api_key) = setup::openai_api_key(settings, &read_env) else {
+                anyhow::bail!("OPENAI_API_KEY is not set. Add it in Settings or .env.");
+            };
+            let base_url = ApiBaseUrl::openai();
+            let model = pick_model(&base_url);
+            Ok((base_url, api_key, model))
         }
-        setup::Asr::Local => {
-            if let Some(api_key) = env_trimmed(&read_env, OPENAI_API_KEY_ENV) {
-                let base_url = ApiBaseUrl::openai();
-                let model = pick_model(&base_url);
-                return Ok((base_url, api_key, model));
-            }
-            if let Some(api_key) = env_trimmed(&read_env, OPENROUTER_API_KEY_ENV) {
-                let base_url = ApiBaseUrl::default();
-                let model = pick_model(&base_url);
-                return Ok((base_url, api_key, model));
-            }
-            anyhow::bail!("Notes require OPENAI_API_KEY or OPENROUTER_API_KEY in .env.")
+        NotesProviderChoice::Openrouter => {
+            let Some(api_key) = setup::openrouter_api_key(settings, &read_env) else {
+                anyhow::bail!("OPENROUTER_API_KEY is not set. Add it in Settings or .env.");
+            };
+            let base_url = ApiBaseUrl::default();
+            let model = pick_model(&base_url);
+            Ok((base_url, api_key, model))
         }
-        setup::Asr::Unavailable(error) => anyhow::bail!("{error}"),
+        NotesProviderChoice::Custom => {
+            let Some(url) = setup::custom_base_url(settings, &read_env) else {
+                anyhow::bail!(
+                    "Custom API base URL is not set. Add it in Settings or set ANNOTATOR_API_BASE_URL."
+                );
+            };
+            resolve_custom_notes_endpoint(&url, settings, &read_env, pick_model)
+        }
+        NotesProviderChoice::Auto => match asr {
+            setup::Asr::Remote {
+                base_url, api_key, ..
+            } => Ok((base_url.clone(), api_key.clone(), pick_model(base_url))),
+            setup::Asr::Local => {
+                if let Some(api_key) = setup::openai_api_key(settings, &read_env) {
+                    let base_url = ApiBaseUrl::openai();
+                    let model = pick_model(&base_url);
+                    return Ok((base_url, api_key, model));
+                }
+                if let Some(api_key) = setup::openrouter_api_key(settings, &read_env) {
+                    let base_url = ApiBaseUrl::default();
+                    let model = pick_model(&base_url);
+                    return Ok((base_url, api_key, model));
+                }
+                if let Some(url) = setup::custom_base_url(settings, &read_env) {
+                    return resolve_custom_notes_endpoint(&url, settings, &read_env, pick_model);
+                }
+                anyhow::bail!("Notes require an API provider configured in Settings or .env.")
+            }
+            setup::Asr::Unavailable(error) => anyhow::bail!("{error}"),
+        },
     }
 }
 
@@ -1473,11 +1619,13 @@ pub async fn answer_retention_notice(
 ) -> Res<Settings> {
     let state = state.inner().clone();
     blocking(move || {
-        let settings = Settings::update(&Settings::default_path(), |settings| {
-            settings.retention = retention;
-            settings.retention_notice_answered = true;
-        })
-        .map_err(err)?;
+        let settings = state
+            .settings
+            .update(|settings| {
+                settings.retention = retention;
+                settings.retention_notice_answered = true;
+            })
+            .map_err(err)?;
         let deleted = state.jobs.delete_due_audio(&settings, unix_now());
         for meta in deleted {
             emit_updated(&app, &meta);
@@ -1738,9 +1886,11 @@ fn destination(base: &ApiBaseUrl) -> String {
 
 #[tauri::command]
 pub fn notes_destination(state: State<AppState>) -> Option<String> {
-    resolve_notes_endpoint(&lock(&state.asr), |name| std::env::var(name).ok())
-        .ok()
-        .map(|(base, _, _)| destination(&base))
+    resolve_notes_endpoint(&lock(&state.asr), &state.settings.get(), |name| {
+        std::env::var(name).ok()
+    })
+    .ok()
+    .map(|(base, _, _)| destination(&base))
 }
 
 #[derive(Deserialize)]
@@ -1802,12 +1952,13 @@ pub async fn generate_notes(
 ) -> Res<StoredNotes> {
     let asr = lock(&state.asr).clone();
     let claim = state.jobs.begin_notes(&id).map_err(err)?;
-    let (library, job_id) = (state.library.clone(), id.clone());
+    let (library, settings_cache, job_id) =
+        (state.library.clone(), state.settings.clone(), id.clone());
     // The HTTP client is blocking; on an async worker it panics in debug builds.
     let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<StoredNotes> {
-        let settings = current_settings();
+        let settings = settings_cache.get();
         let (base_url, api_key, model) =
-            resolve_notes_endpoint(&asr, |name| std::env::var(name).ok())?;
+            resolve_notes_endpoint(&asr, &settings, |name| std::env::var(name).ok())?;
         request
             .generation
             .check(&library, &job_id, &settings, &base_url, &request.consent)?;
@@ -1853,9 +2004,10 @@ pub async fn ask_meetings(
     let cancel = operation.cancel.clone();
     let worker_cancel = cancel.clone();
     let library = state.library.clone();
+    let settings_cache = state.settings.clone();
     let asr = lock(&state.asr).clone();
     let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<QaAnswer> {
-        let settings = current_settings();
+        let settings = settings_cache.get();
         let _operation = operation;
         let cancel = worker_cancel;
         let (sources, searched_meetings) =
@@ -1868,7 +2020,7 @@ pub async fn ask_meetings(
             "No searchable meeting content was found."
         );
         let (base_url, api_key, model) =
-            resolve_notes_endpoint(&asr, |name| std::env::var(name).ok())?;
+            resolve_notes_endpoint(&asr, &settings, |name| std::env::var(name).ok())?;
         let llm = OpenRouterLlm::for_endpoint(&model, &base_url, &api_key)?
             .with_reasoning(NOTES_REASONING);
         let terms = should_redact_notes(&settings, &base_url)
@@ -1915,9 +2067,16 @@ pub async fn save_annotations(
     state: State<'_, AppState>,
     id: String,
     annotations: MeetingAnnotations,
-) -> Res<MeetingAnnotations> {
+) -> Res<()> {
     let state = state.inner().clone();
-    blocking(move || state.jobs.save_annotations(&id, &annotations).map_err(err)).await
+    blocking(move || {
+        state
+            .jobs
+            .save_annotations(&id, &annotations)
+            .map(|_| ())
+            .map_err(err)
+    })
+    .await
 }
 
 #[cfg(target_os = "macos")]
@@ -2601,6 +2760,7 @@ mod tests {
             describe(setup::Asr::Remote {
                 base_url: ApiBaseUrl::openai(),
                 api_key: "sk-test".into(),
+                model_override: None,
             }),
             json!({"provider": "OpenAI"}),
         );
@@ -2608,6 +2768,7 @@ mod tests {
             describe(setup::Asr::Remote {
                 base_url: ApiBaseUrl::default(),
                 api_key: "unused-test-key".into(),
+                model_override: None,
             }),
             json!({"provider": "OpenRouter"}),
         );
@@ -2615,6 +2776,7 @@ mod tests {
             describe(setup::Asr::Remote {
                 base_url: ApiBaseUrl::parse("https://model.internal:8080/private/v1").unwrap(),
                 api_key: "unused-test-key".into(),
+                model_override: None,
             }),
             json!({"provider": "Self-hosted", "host": "model.internal:8080"}),
         );
@@ -2622,22 +2784,51 @@ mod tests {
     }
 
     #[test]
-    fn notes_endpoint_uses_developer_provider_and_defaults_to_gpt_6_luna_on_openai() {
+    fn env_provider_status_reports_presence_without_exposing_secrets() {
+        let status = env_provider_status_from(|name| match name {
+            OPENAI_API_KEY_ENV => Some(" sk-secret ".into()),
+            OPENROUTER_API_KEY_ENV => Some("   ".into()),
+            ANNOTATOR_API_KEY_ENV => Some("custom-secret".into()),
+            API_BASE_URL_ENV => Some(" http://localhost:11434/v1/ ".into()),
+            _ => None,
+        });
+        assert_eq!(
+            status,
+            EnvProviderStatus {
+                openai_key: true,
+                openrouter_key: false,
+                custom_key: true,
+                custom_base_url: Some("http://localhost:11434/v1".into()),
+            }
+        );
+
+        let credentialed = env_provider_status_from(|name| match name {
+            API_BASE_URL_ENV => Some("https://user:secret@models.internal/v1".into()),
+            _ => None,
+        });
+        assert_eq!(credentialed.custom_base_url, None);
+    }
+
+    #[test]
+    fn notes_endpoint_supports_settings_providers_custom_models_and_auto_fallback() {
+        let defaults = Settings::default();
         let openai_asr = setup::Asr::Remote {
             base_url: ApiBaseUrl::openai(),
             api_key: "sk-test".into(),
+            model_override: None,
         };
         assert_eq!(
-            resolve_notes_endpoint(&openai_asr, |_| None).unwrap(),
+            resolve_notes_endpoint(&openai_asr, &defaults, |_| None).unwrap(),
             (ApiBaseUrl::openai(), "sk-test".into(), "gpt-6-luna".into())
         );
 
         let openrouter_asr = setup::Asr::Remote {
             base_url: ApiBaseUrl::default(),
             api_key: "or-test".into(),
+            model_override: None,
         };
         assert_eq!(
-            resolve_notes_endpoint(&openrouter_asr, |_| None).unwrap(),
+            resolve_notes_endpoint(&openrouter_asr, &defaults, |_| None).unwrap(),
             (
                 ApiBaseUrl::default(),
                 "or-test".into(),
@@ -2645,24 +2836,75 @@ mod tests {
             )
         );
         assert_eq!(
-            resolve_notes_endpoint(&openai_asr, |name| {
-                (name == NOTES_MODEL_ENV).then(|| "gpt-5.6-luna".into())
+            resolve_notes_endpoint(&openai_asr, &defaults, |name| {
+                (name == NOTES_MODEL_ENV).then(|| "gpt-4o-mini".into())
             })
             .unwrap(),
-            (
-                ApiBaseUrl::openai(),
-                "sk-test".into(),
-                "gpt-5.6-luna".into()
-            )
+            (ApiBaseUrl::openai(), "sk-test".into(), "gpt-4o-mini".into())
         );
         assert_eq!(
-            resolve_notes_endpoint(&setup::Asr::Local, |name| {
+            resolve_notes_endpoint(&setup::Asr::Local, &defaults, |name| {
                 (name == OPENAI_API_KEY_ENV).then(|| "sk-notes".into())
             })
             .unwrap(),
             (ApiBaseUrl::openai(), "sk-notes".into(), "gpt-6-luna".into())
         );
-        assert!(resolve_notes_endpoint(&setup::Asr::Local, |_| None).is_err());
+        assert_eq!(
+            resolve_notes_endpoint(&setup::Asr::Local, &defaults, |name| {
+                (name == API_BASE_URL_ENV).then(|| "http://localhost:11434/v1".into())
+            })
+            .unwrap(),
+            (
+                ApiBaseUrl::parse("http://localhost:11434/v1").unwrap(),
+                String::new(),
+                annotator_core::notes::openrouter::NOTES_MODEL.into(),
+            )
+        );
+        assert!(resolve_notes_endpoint(&setup::Asr::Local, &defaults, |_| None).is_err());
+
+        let explicit_openrouter = Settings {
+            notes_provider: NotesProviderChoice::Openrouter,
+            notes_model: Some("anthropic/claude-sonnet-4".into()),
+            openrouter_api_key: Some("or-settings".into()),
+            ..Settings::default()
+        };
+        assert_eq!(
+            resolve_notes_endpoint(
+                &setup::Asr::Unavailable("asr missing".into()),
+                &explicit_openrouter,
+                |_| None
+            )
+            .unwrap(),
+            (
+                ApiBaseUrl::default(),
+                "or-settings".into(),
+                "anthropic/claude-sonnet-4".into(),
+            )
+        );
+
+        let explicit_custom = Settings {
+            notes_provider: NotesProviderChoice::Custom,
+            notes_model: Some("qwen3:32b".into()),
+            custom_base_url: Some("http://localhost:11434/v1".into()),
+            custom_api_key: Some("local-token".into()),
+            ..Settings::default()
+        };
+        assert_eq!(
+            resolve_notes_endpoint(&openai_asr, &explicit_custom, |_| None).unwrap(),
+            (
+                ApiBaseUrl::parse("http://localhost:11434/v1").unwrap(),
+                "local-token".into(),
+                "qwen3:32b".into(),
+            )
+        );
+
+        let explicit_openai_missing_key = Settings {
+            notes_provider: NotesProviderChoice::Openai,
+            ..Settings::default()
+        };
+        assert!(
+            resolve_notes_endpoint(&openrouter_asr, &explicit_openai_missing_key, |_| None).is_err()
+        );
     }
 
     #[test]
@@ -3148,5 +3390,86 @@ mod tests {
         assert!(panicked.is_err());
         assert!(lock(&slot).is_idle());
         assert!(StartingRecording::claim(&slot).is_ok());
+    }
+
+    #[test]
+    fn load_meeting_annotations_returns_stored_or_default_and_rejects_missing_meeting() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("meetings"));
+        let meta = lib.create_recording("Standup", false, true).unwrap();
+
+        assert_eq!(
+            load_meeting_annotations(&lib, &meta.id).unwrap(),
+            MeetingAnnotations::default()
+        );
+        let annotations = MeetingAnnotations {
+            scratchpad: "Check rollout".into(),
+            ..Default::default()
+        };
+        let jobs = idle_jobs(&lib);
+        jobs.save_annotations(&meta.id, &annotations).unwrap();
+        assert_eq!(
+            load_meeting_annotations(&lib, &meta.id).unwrap(),
+            annotations
+        );
+
+        lib.delete(&meta.id).unwrap();
+        assert!(load_meeting_annotations(&lib, &meta.id).is_err());
+        assert!(load_meeting_annotations(&lib, "../bad").is_err());
+    }
+
+    #[test]
+    fn detail_from_edit_matches_full_detail_for_all_segment_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("meetings"));
+        let jobs = idle_jobs(&lib);
+        let settings = Settings {
+            retention: Retention::Days7,
+            retention_notice_answered: true,
+            ..Settings::default()
+        };
+        let meta = lib
+            .create("Edit check", Source::Recorded, "wav", None, Status::Ready)
+            .unwrap();
+        let mut t = library::tests::transcript(&["spk0", "spk1", "spk0"]);
+        t.segments[0].text = "Alpha Beta".into();
+        lib.save_transcript(&meta.id, &t).unwrap();
+        lib.edit_notes(&meta.id, library::tests::sample_notes())
+            .unwrap();
+        lib.save_annotations(
+            &meta.id,
+            &MeetingAnnotations {
+                scratchpad: "Notes".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let assert_same = |built: MeetingDetail| {
+            let full = detail(&lib, &jobs, &settings, &meta.id).unwrap();
+            assert_eq!(
+                serde_json::to_value(&built).unwrap(),
+                serde_json::to_value(&full).unwrap()
+            );
+        };
+
+        let renamed = jobs.rename_speaker(&meta.id, "spk0", "Rina").unwrap();
+        assert_same(detail_with_meta(&lib, &jobs, &settings, renamed));
+
+        let moved = lib
+            .move_transcript_segment_detail(&meta.id, 1, Some("spk0"))
+            .unwrap();
+        assert_same(detail_from_edit(&lib, &jobs, &settings, moved));
+
+        let edited = lib
+            .edit_transcript_detail(&meta.id, |t| library::set_text(t, 2, "Gamma"))
+            .unwrap();
+        assert_same(detail_from_edit(&lib, &jobs, &settings, edited));
+
+        let split = lib.split_segment_detail(&meta.id, 0, 5).unwrap();
+        assert_same(detail_from_edit(&lib, &jobs, &settings, split));
+
+        let merged = lib.merge_segment_detail(&meta.id, 0).unwrap();
+        assert_same(detail_from_edit(&lib, &jobs, &settings, merged));
     }
 }

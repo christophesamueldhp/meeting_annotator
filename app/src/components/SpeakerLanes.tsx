@@ -1,20 +1,22 @@
-import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
 import type { Segment, Speaker } from "../api";
 import { formatTimestamp } from "../format";
 import type { AnnotationTime } from "../lib/annotations";
-import { PLAYBACK_RATES, SEEK_STEP_S, type PlaybackRate } from "../lib/playback";
+import { PLAYBACK_RATES, SEEK_STEP_S, type PlaybackRate, type PlaybackStore } from "../lib/playback";
 import { computeSpeakerAnalytics, detectSpeakerNameHints } from "../lib/speakerInsights";
 import { lanes, MARK_SPACING_PX, markerRows, meetingLength, segmentAtTime, speakerColor, ticks, type Lane } from "../lib/timeline";
 import { S } from "../strings";
 import { Icon } from "./Icon";
 import { InlineInput } from "./InlineInput";
 
+const NOOP_SUBSCRIBE = () => () => {};
+
 interface Props {
   markerControl: ReactNode;
   speakers: Speaker[];
   segments: Segment[];
   duration: number;
-  current: number;
+  playbackClock: PlaybackStore;
   playing: boolean;
   rate: PlaybackRate;
   speakerFilter: string | null;
@@ -38,8 +40,8 @@ function markTitle(mark: AnnotationTime) {
   return [formatTimestamp(mark.time), S.annotationTags[mark.tag], about].filter(Boolean).join(" · ");
 }
 
-export function SpeakerLanes({
-  markerControl, speakers, segments, duration, current, playing, rate, speakerFilter, autoFollow, marks, markIndex,
+export const SpeakerLanes = memo(function SpeakerLanes({
+  markerControl, speakers, segments, duration, playbackClock, playing, rate, speakerFilter, autoFollow, marks, markIndex,
   onJump, onJumpToSegment, onToggle, onSeek, onRateChange, onSpeakerFilter, onFollowChange, onRename, renamePending, playback,
 }: Props) {
   const [editing, setEditing] = useState<string | null>(null);
@@ -59,20 +61,27 @@ export function SpeakerLanes({
   const rows = useMemo(() => lanes(segments, speakers.map((speaker) => speaker.label), total), [segments, speakers, total]);
   const analytics = useMemo(() => computeSpeakerAnalytics(speakers, segments), [speakers, segments]);
   const nameHints = useMemo(() => detectSpeakerNameHints(speakers, segments), [speakers, segments]);
-  const visibleHints = nameHints.filter((hint) => !dismissed.has(hint.label));
-  const clamp = (t: number) => Math.min(total, Math.max(0, t));
-  const percent = (t: number) => total > 0 ? (100 * clamp(t)) / total : 0;
+  const visibleHints = useMemo(() => nameHints.filter((hint) => !dismissed.has(hint.label)), [nameHints, dismissed]);
+  const clamp = useCallback((t: number) => Math.min(total, Math.max(0, t)), [total]);
+  const percent = useCallback((t: number) => total > 0 ? (100 * clamp(t)) / total : 0, [clamp, total]);
   const markPositions = useMemo(() => marks.map((mark) => positionPercent(mark.time, total)), [marks, total]);
   const { rows: markRows, count: markRowCount } = useMemo(() =>
     markerRows(markPositions.map((position) => position * trackWidth / 100)), [markPositions, trackWidth]);
   const markerHeight = total > 0 ? markRowCount * MARK_SPACING_PX : 0;
-  const ruler = total > 0 && total < 60 ? [0, total / 2, total] : ticks(total);
-  const previousMark = markIndex >= 0
-    ? marks[(markIndex - 1 + marks.length) % marks.length]
-    : marks.findLast((mark) => mark.time < current) ?? marks.at(-1);
-  const nextMark = markIndex >= 0
-    ? marks[(markIndex + 1) % marks.length]
-    : marks.find((mark) => mark.time >= current) ?? marks[0];
+  const ruler = useMemo(() => total > 0 && total < 60 ? [0, total / 2, total] : ticks(total), [total]);
+
+  function jumpRelative(direction: -1 | 1) {
+    if (marks.length === 0) return;
+    if (markIndex >= 0) {
+      onJump(marks[(markIndex + direction + marks.length) % marks.length]);
+      return;
+    }
+    const current = playbackClock.getTime();
+    const target = direction < 0
+      ? marks.findLast((mark) => mark.time < current) ?? marks.at(-1)
+      : marks.find((mark) => mark.time >= current) ?? marks[0];
+    if (target) onJump(target);
+  }
 
   useLayoutEffect(() => {
     const track = trackArea.current;
@@ -84,6 +93,18 @@ export function SpeakerLanes({
     return () => observer.disconnect();
   }, []);
 
+  useEffect(() => {
+    const element = scrubTrack.current;
+    if (!element || transcriptOnly) return;
+    const sync = () => {
+      const clamped = clamp(playbackClock.getTime());
+      element.setAttribute("aria-valuenow", String(Math.round(clamped)));
+      element.setAttribute("aria-valuetext", S.timeOf(formatTimestamp(clamped), formatTimestamp(total)));
+    };
+    sync();
+    return playbackClock.subscribe(sync);
+  }, [playbackClock, clamp, total, transcriptOnly]);
+
   function pointerTime(e: PointerEvent<HTMLDivElement>) {
     const box = e.currentTarget.getBoundingClientRect();
     return box.width > 0 ? clamp(((e.clientX - box.left) / box.width) * total) : 0;
@@ -91,6 +112,7 @@ export function SpeakerLanes({
 
   function seekByKey(e: KeyboardEvent<HTMLDivElement>) {
     if (off || e.metaKey || e.altKey || e.ctrlKey) return;
+    const current = playbackClock.getTime();
     const targets: Record<string, number> = {
       ArrowLeft: current - SEEK_STEP_S,
       ArrowRight: current + SEEK_STEP_S,
@@ -114,8 +136,8 @@ export function SpeakerLanes({
             <div className="mark-nav" role="group" aria-label="Jump between annotations">
               <Icon name="mark" size={14} />
               <span className="mark-nav-count mono">{S.markCount(marks.length)}</span>
-              <button className="icon-btn small" aria-label={S.previousMark} title={S.previousMark} onClick={() => previousMark && onJump(previousMark)}><Icon name="left" size={14} /></button>
-              <button className="icon-btn small" aria-label={S.nextMark} title={S.nextMark} onClick={() => nextMark && onJump(nextMark)}><Icon name="right" size={14} /></button>
+              <button className="icon-btn small" aria-label={S.previousMark} title={S.previousMark} onClick={() => jumpRelative(-1)}><Icon name="left" size={14} /></button>
+              <button className="icon-btn small" aria-label={S.nextMark} title={S.nextMark} onClick={() => jumpRelative(1)}><Icon name="right" size={14} /></button>
             </div>
           )}
           <button type="button" className="btn btn-secondary compact" aria-expanded={showBreakdown}
@@ -131,23 +153,21 @@ export function SpeakerLanes({
           <button className="play-btn" aria-label={playing ? S.pause : S.play} onClick={onToggle} disabled={off}>
             <Icon name={playing ? "pause" : "play"} size={16} />
           </button>
-          <button className="btn btn-quiet skip-btn" aria-label={S.playbackBack} title={S.playbackBack} disabled={off} onClick={() => onSeek(clamp(current - SEEK_STEP_S))}>
+          <button className="btn btn-quiet skip-btn" aria-label={S.playbackBack} title={S.playbackBack} disabled={off} onClick={() => onSeek(clamp(playbackClock.getTime() - SEEK_STEP_S))}>
             <Icon name="back" size={14} /><span className="mono">−5s</span>
           </button>
-          <button className="btn btn-quiet skip-btn" aria-label={S.playbackForward} title={S.playbackForward} disabled={off} onClick={() => onSeek(clamp(current + SEEK_STEP_S))}>
+          <button className="btn btn-quiet skip-btn" aria-label={S.playbackForward} title={S.playbackForward} disabled={off} onClick={() => onSeek(clamp(playbackClock.getTime() + SEEK_STEP_S))}>
             <Icon name="forward" size={14} /><span className="mono">+5s</span>
           </button>
           {playback.kind === "deleted" ? <span className="muted">{playback.message}</span> : (
             <span className="transport-time mono">
-              <strong>{formatTimestamp(current)}</strong> <span className="muted">/ {formatTimestamp(total)}</span>
+              <PlaybackClock playbackClock={playbackClock} /> <span className="muted">/ {formatTimestamp(total)}</span>
             </span>
           )}
         </div>
         {!off && !timeline && <div className="compact-scrub">
-          <input ref={compactTrack} type="range" className="playback-position" aria-label="Playback position"
-          min={0} max={total} step={0.1} value={current} onChange={(event) => onSeek(event.currentTarget.valueAsNumber)}
-          aria-valuetext={S.timeOf(formatTimestamp(current), formatTimestamp(total))} />
-          <ScrubPreview track={compactTrack} current={current} total={total} speakers={speakers} segments={segments} />
+          <CompactScrubInput inputRef={compactTrack} playbackClock={playbackClock} total={total} onSeek={onSeek} />
+          <ScrubPreview track={compactTrack} playbackClock={playbackClock} total={total} speakers={speakers} segments={segments} />
         </div>}
         {!off && (
           <div className="transport-settings">
@@ -208,8 +228,8 @@ export function SpeakerLanes({
               aria-label={transcriptOnly ? undefined : S.playbackPosition}
               aria-valuemin={transcriptOnly ? undefined : 0}
               aria-valuemax={transcriptOnly ? undefined : Math.round(total)}
-              aria-valuenow={transcriptOnly ? undefined : Math.round(clamp(current))}
-              aria-valuetext={transcriptOnly ? undefined : S.timeOf(formatTimestamp(clamp(current)), formatTimestamp(total))}
+              aria-valuenow={transcriptOnly ? undefined : Math.round(clamp(playbackClock.getTime()))}
+              aria-valuetext={transcriptOnly ? undefined : S.timeOf(formatTimestamp(clamp(playbackClock.getTime())), formatTimestamp(total))}
               onPointerDown={(e) => {
                 if (off || !e.isPrimary || e.button !== 0) return;
                 const target = e.currentTarget;
@@ -241,8 +261,8 @@ export function SpeakerLanes({
                 ))}
               </div>
             )}
-            {!off && total > 0 && <span className="playhead" style={{ left: `${percent(current)}%` }} aria-hidden="true" />}
-            <ScrubPreview track={scrubTrack} current={current} total={total} speakers={speakers} segments={segments} />
+            {!off && total > 0 && <Playhead playbackClock={playbackClock} percent={percent} />}
+            <ScrubPreview track={scrubTrack} playbackClock={playbackClock} total={total} speakers={speakers} segments={segments} />
           </div>
         </div>
         <div className="ticks mono" aria-hidden="true">
@@ -325,11 +345,64 @@ export function SpeakerLanes({
       </section>
     </section>
   );
-}
+});
 
 function positionPercent(time: number, total: number) {
   return total > 0 ? Math.min(100, Math.max(0, 100 * time / total)) : 0;
 }
+
+const PlaybackClock = memo(function PlaybackClock({ playbackClock }: { playbackClock: PlaybackStore }) {
+  const wholeSeconds = useSyncExternalStore(playbackClock.subscribe, () => Math.floor(playbackClock.getTime()));
+  return <strong>{formatTimestamp(wholeSeconds)}</strong>;
+});
+
+const CompactScrubInput = memo(function CompactScrubInput({
+  inputRef,
+  playbackClock,
+  total,
+  onSeek,
+}: {
+  inputRef: RefObject<HTMLInputElement | null>;
+  playbackClock: PlaybackStore;
+  total: number;
+  onSeek: (t: number) => void;
+}) {
+  useEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    const sync = () => {
+      const value = Math.min(total, Math.max(0, playbackClock.getTime()));
+      input.value = String(value);
+      input.setAttribute("aria-valuetext", S.timeOf(formatTimestamp(value), formatTimestamp(total)));
+    };
+    sync();
+    return playbackClock.subscribe(sync);
+  }, [inputRef, playbackClock, total]);
+
+  const initial = Math.min(total, Math.max(0, playbackClock.getTime()));
+  return (
+    <input ref={inputRef} type="range" className="playback-position" aria-label="Playback position"
+      min={0} max={total} step={0.1} defaultValue={initial} onChange={(event) => onSeek(event.currentTarget.valueAsNumber)}
+      aria-valuetext={S.timeOf(formatTimestamp(initial), formatTimestamp(total))} />
+  );
+});
+
+const Playhead = memo(function Playhead({ playbackClock, percent }: {
+  playbackClock: PlaybackStore;
+  percent: (t: number) => number;
+}) {
+  const ref = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    const sync = () => {
+      element.style.setProperty("--playhead", `${percent(playbackClock.getTime())}%`);
+    };
+    sync();
+    return playbackClock.subscribe(sync);
+  }, [playbackClock, percent]);
+  return <span ref={ref} className="playhead" aria-hidden="true" />;
+});
 
 const LaneSpans = memo(function LaneSpans({ rows, speakerFilter }: { rows: Lane[]; speakerFilter: string | null }) {
   return rows.map((lane) => (
@@ -341,9 +414,9 @@ const LaneSpans = memo(function LaneSpans({ rows, speakerFilter }: { rows: Lane[
   ));
 });
 
-const ScrubPreview = memo(function ScrubPreview({ track, current, total, speakers, segments }: {
+const ScrubPreview = memo(function ScrubPreview({ track, playbackClock, total, speakers, segments }: {
   track: RefObject<HTMLElement | null>;
-  current: number;
+  playbackClock: PlaybackStore;
   total: number;
   speakers: Speaker[];
   segments: Segment[];
@@ -352,6 +425,11 @@ const ScrubPreview = memo(function ScrubPreview({ track, current, total, speaker
   const [hover, setHover] = useState<number | null>(null);
   const lookup = useMemo(() => segmentAtTime(segments), [segments]);
   const names = useMemo(() => new Map(speakers.map(({ label, name }) => [label, name])), [speakers]);
+  const trackingFocus = focused && hover === null;
+  const focusedTime = useSyncExternalStore(
+    trackingFocus ? playbackClock.subscribe : NOOP_SUBSCRIBE,
+    () => (trackingFocus ? playbackClock.getTime() : 0),
+  );
 
   useEffect(() => {
     const element = track.current;
@@ -397,7 +475,7 @@ const ScrubPreview = memo(function ScrubPreview({ track, current, total, speaker
   }, [track]);
 
   if ((!focused && hover === null) || total <= 0) return null;
-  const time = hover === null ? current : hover * total;
+  const time = hover === null ? focusedTime : hover * total;
   const position = positionPercent(time, total);
   const preview = lookup(time);
   const name = preview && names.get(preview.speaker);

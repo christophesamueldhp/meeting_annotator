@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createMeetingSearch, filterMeetings, highlightSnippet, highlightTranscript, parseMeetingQuery, stepMatch, transcriptMatches, type MeetingSearchResult } from "./search.ts";
+import { createMeetingSearch, filterMeetings, highlightSnippet, highlightTranscript, parseMeetingQuery, searchableMeetingsKey, stepMatch, transcriptMatches, type MeetingSearchResult } from "./search.ts";
 import type { SearchHit } from "../api.ts";
 
 test("filters meetings by title or a renamed speaker in library order", () => {
@@ -95,4 +95,17 @@ test("highlights canonical equivalents while preserving the original transcript"
     { text: "ΟΣ", match: true },
   ]);
   assert.deepEqual(highlightTranscript("literal []", "."), [{ text: "literal []", match: false }]);
+});
+
+test("searchableMeetingsKey ignores unrelated metadata changes and reflects searchable edits", () => {
+  const base = [{
+    id: "m1", status: "ready" as const, title: "Sync", tags: ["ops"], created_at: 100,
+    speaker_names: { SPEAKER_00: "Dina" }, duration_s: 60,
+  }];
+  const sameKey = [{ ...base[0], duration_s: 120 }];
+  assert.equal(searchableMeetingsKey(base), searchableMeetingsKey(sameKey));
+  assert.notEqual(searchableMeetingsKey(base), searchableMeetingsKey([{ ...base[0], title: "Sync 2" }]));
+  assert.notEqual(searchableMeetingsKey(base), searchableMeetingsKey([{ ...base[0], status: "failed" as const }]));
+  assert.notEqual(searchableMeetingsKey(base), searchableMeetingsKey([{ ...base[0], tags: ["ops", "q4"] }]));
+  assert.notEqual(searchableMeetingsKey(base), searchableMeetingsKey([{ ...base[0], speaker_names: { SPEAKER_00: "Rafi" } }]));
 });

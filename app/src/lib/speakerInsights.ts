@@ -186,17 +186,19 @@ export function detectSpeakerNameHints(speakers: readonly Speaker[], segments: r
 
   segments.forEach((segment, index) => {
     if (segment.failed) return;
-    const text = segment.text.trim().replace(/\s+/gu, " ").normalize("NFC");
     const speaker = unnamed.get(segment.speaker);
-    const intro = speaker && selfIntroduction(text);
-    if (intro) collect(speaker, intro, "high", index, text);
-
     const next = segments[index + 1];
     const reply = next?.speaker === segment.speaker ? segments[index + 2] : next;
-    if (!reply || reply.speaker === segment.speaker || reply.failed || !reply.text.trim()) return;
-    const recipient = unnamed.get(reply.speaker);
-    const address = recipient && addressedName(text);
-    if (address) collect(recipient, address, "medium", index, text);
+    const recipient = reply && reply.speaker !== segment.speaker && !reply.failed ? unnamed.get(reply.speaker) : undefined;
+    const validRecipient = recipient && reply?.text.trim() ? recipient : undefined;
+    if (!speaker && !validRecipient) return;
+
+    const text = segment.text.trim().replace(/\s+/gu, " ").normalize("NFC");
+    if (!text) return;
+    const intro = speaker && selfIntroduction(text);
+    if (intro) collect(speaker, intro, "high", index, text);
+    const address = validRecipient && addressedName(text);
+    if (address) collect(validRecipient, address, "medium", index, text);
   });
 
   const byName = new Map<string, NameHint[]>();

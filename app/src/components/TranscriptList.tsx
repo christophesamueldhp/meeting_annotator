@@ -2,7 +2,7 @@ import {
   Fragment, memo, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref,
 } from "react";
 import type { Segment } from "../api";
-import { reconcileHeights, transcriptOffsets, transcriptWindow } from "../lib/transcriptWindow";
+import { reconcileHeights, segmentHeightKey, transcriptOffsets, transcriptWindow } from "../lib/transcriptWindow";
 
 interface Row {
   segment: Segment;
@@ -39,7 +39,7 @@ export const TranscriptList = memo(function TranscriptList({ rows, renderRow, re
 }) {
   const list = useRef<HTMLOListElement>(null);
   const [viewport, setViewport] = useState({ top: 0, height: 0 });
-  const [heightState, setHeightState] = useState<{ rows: readonly Row[]; heights: ReadonlyMap<number, number> }>(
+  const [heightState, setHeightState] = useState<{ rows: readonly Row[]; heights: ReadonlyMap<string, number> }>(
     () => ({ rows, heights: new Map() }),
   );
   const [request, setRequest] = useState<{ index: number } | null>(null);
@@ -54,6 +54,12 @@ export const TranscriptList = memo(function TranscriptList({ rows, renderRow, re
   }, [heightState.rows, heights, rows]);
 
   const positions = useMemo(() => new Map(rows.map(({ index }, position) => [index, position])), [rows]);
+  const rowsRef = useRef(rows);
+  const positionsRef = useRef(positions);
+  useLayoutEffect(() => {
+    rowsRef.current = rows;
+    positionsRef.current = positions;
+  }, [rows, positions]);
   const offsets = useMemo(() => virtual ? transcriptOffsets(rows, heights) : [], [rows, heights, virtual]);
   const range = virtual ? transcriptWindow(offsets, viewport.top, viewport.height) : { start: 0, end: rows.length };
   const indices = Array.from({ length: range.end - range.start }, (_, offset) => range.start + offset);
@@ -127,15 +133,11 @@ export const TranscriptList = memo(function TranscriptList({ rows, renderRow, re
     for (const event of ["wheel", "keydown", "pointerdown", "touchstart"]) {
       window.addEventListener(event, release, { capture: true, passive: true, signal: controller.signal });
     }
-    const onScroll = (event: Event) => {
-      const matchesScroller = scroller
-        ? event.target === scroller
-        : event.target === document || event.target === window;
-      if (!matchesScroller) return;
+    const onScroll = () => {
       const currentTop = scroller ? scroller.scrollTop : window.scrollY;
       if (expectedTop === null || Math.abs(currentTop - expectedTop) > 1) release();
     };
-    window.addEventListener("scroll", onScroll, { capture: true, passive: true, signal: controller.signal });
+    (scroller ?? window).addEventListener("scroll", onScroll, { passive: true, signal: controller.signal });
     return () => {
       clearTimeout(settleTimer);
       controller.abort();
@@ -163,16 +165,51 @@ export const TranscriptList = memo(function TranscriptList({ rows, renderRow, re
       }
       scheduleMeasure();
     });
+    const scroller = findScrollContainer(element);
+    const scrollTarget = scroller ?? window;
     observer.observe(element);
     if (element.parentElement) observer.observe(element.parentElement);
-    window.addEventListener("scroll", scheduleMeasure, { capture: true, passive: true });
+    scrollTarget.addEventListener("scroll", scheduleMeasure, { passive: true });
     window.addEventListener("resize", scheduleMeasure);
     measureViewport();
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
-      window.removeEventListener("scroll", scheduleMeasure, true);
+      scrollTarget.removeEventListener("scroll", scheduleMeasure);
       window.removeEventListener("resize", scheduleMeasure);
+    };
+  }, [virtual]);
+
+  const rowObserverRef = useRef<ResizeObserver | null>(null);
+  const observedRowsRef = useRef<Set<Element>>(new Set());
+  useLayoutEffect(() => {
+    if (!virtual) return;
+    const observer = new ResizeObserver((entries) => {
+      setHeightState((previous) => {
+        let next: Map<string, number> | undefined;
+        const currentRows = rowsRef.current;
+        const currentPositions = positionsRef.current;
+        for (const { target, borderBoxSize } of entries) {
+          if (!(target instanceof HTMLElement)) continue;
+          const index = Number(target.dataset.segmentIndex);
+          const position = currentPositions.get(index);
+          const row = position === undefined ? undefined : currentRows[position];
+          if (!row) continue;
+          const key = segmentHeightKey(row.segment);
+          const height = borderBoxSize[0]?.blockSize ?? target.getBoundingClientRect().height;
+          if (height <= 0 || previous.heights.get(key) === height) continue;
+          next ??= new Map(previous.heights);
+          next.set(key, height);
+        }
+        return next ? { rows: previous.rows, heights: next } : previous;
+      });
+    });
+    rowObserverRef.current = observer;
+    const observed = observedRowsRef.current;
+    return () => {
+      observer.disconnect();
+      observed.clear();
+      rowObserverRef.current = null;
     };
   }, [virtual]);
 
@@ -180,23 +217,22 @@ export const TranscriptList = memo(function TranscriptList({ rows, renderRow, re
   const last = indices.at(-1);
   useLayoutEffect(() => {
     const element = list.current;
-    if (!virtual || !element) return;
-    const observer = new ResizeObserver((entries) => {
-      setHeightState((previous) => {
-        let next: Map<number, number> | undefined;
-        for (const { target, borderBoxSize } of entries) {
-          if (!(target instanceof HTMLElement)) continue;
-          const index = Number(target.dataset.segmentIndex);
-          const height = borderBoxSize[0]?.blockSize ?? target.getBoundingClientRect().height;
-          if (height <= 0 || previous.heights.get(index) === height) continue;
-          next ??= new Map(previous.heights);
-          next.set(index, height);
-        }
-        return next ? { rows: previous.rows, heights: next } : previous;
-      });
-    });
-    for (const row of element.querySelectorAll(":scope > .segment")) observer.observe(row, { box: "border-box" });
-    return () => observer.disconnect();
+    const observer = rowObserverRef.current;
+    if (!virtual || !element || !observer) return;
+    const observed = observedRowsRef.current;
+    const mounted = new Set(element.querySelectorAll(":scope > .segment"));
+    for (const row of observed) {
+      if (!mounted.has(row)) {
+        observer.unobserve(row);
+        observed.delete(row);
+      }
+    }
+    for (const row of mounted) {
+      if (!observed.has(row)) {
+        observer.observe(row, { box: "border-box" });
+        observed.add(row);
+      }
+    }
   }, [virtual, first, last, focused, request, rows]);
 
   let nextPosition = 0;

@@ -1,5 +1,6 @@
 #[cfg(test)]
 use std::fs;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -7,8 +8,8 @@ use std::path::Path;
 use annotator_core::transcript::{Transcript, format_timestamp};
 use annotator_core::{audio, notes::Notes};
 use anyhow::{Context, Result, ensure};
-use docx_rs::{Docx, Paragraph, Run};
 use serde::Deserialize;
+use zip::write::SimpleFileOptions;
 
 use crate::inbox;
 use crate::library::{
@@ -296,9 +297,7 @@ pub fn export(
             serde_json::to_writer_pretty(file, &v)?;
             Ok(())
         }
-        Format::Docx => Ok(docx(&meta.title, t, notes, annotations)
-            .build()
-            .pack(file)?),
+        Format::Docx => write_docx(file, &meta.title, t, notes, annotations),
         Format::Html => html::write(file, meta, t, notes, annotations),
     })
     .with_context(|| format!("write {}", path.display()))
@@ -388,79 +387,162 @@ fn write_atomic(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Res
     atomic.commit()
 }
 
-fn xml_text(text: impl AsRef<str>) -> String {
-    text.as_ref().chars()
-        .filter(|c| matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'))
-        .collect()
+const DOCX_CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+</Types>"#;
+
+const DOCX_ROOT_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+
+const DOCX_DOCUMENT_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"#;
+
+const DOCX_STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+    <w:name w:val="Normal"/>
+    <w:rPr>
+      <w:sz w:val="22"/>
+      <w:szCs w:val="22"/>
+    </w:rPr>
+  </w:style>
+</w:styles>"#;
+
+fn write_xml_escaped(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        if !matches!(
+            ch,
+            '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'
+        ) {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
 }
 
-fn heading(text: &str) -> Paragraph {
-    Paragraph::new().add_run(Run::new().add_text(xml_text(text)).bold().size(26))
+struct DocxBody(String);
+
+impl DocxBody {
+    fn new() -> Self {
+        Self(String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        ))
+    }
+
+    fn paragraph(&mut self, runs: impl FnOnce(&mut Self)) {
+        self.0.push_str("<w:p>");
+        runs(self);
+        self.0.push_str("</w:p>");
+    }
+
+    fn run(&mut self, text: &str, bold: bool, half_pts: Option<u32>) {
+        self.0.push_str("<w:r>");
+        if bold || half_pts.is_some() {
+            self.0.push_str("<w:rPr>");
+            if bold {
+                self.0.push_str("<w:b/>");
+            }
+            if let Some(size) = half_pts {
+                let _ = write!(
+                    self.0,
+                    r#"<w:sz w:val="{size}"/><w:szCs w:val="{size}"/>"#
+                );
+            }
+            self.0.push_str("</w:rPr>");
+        }
+        self.0.push_str(r#"<w:t xml:space="preserve">"#);
+        write_xml_escaped(&mut self.0, text);
+        self.0.push_str("</w:t></w:r>");
+    }
+
+    fn heading(&mut self, text: &str) {
+        self.paragraph(|p| p.run(text, true, Some(26)));
+    }
+
+    fn bullet(&mut self, text: &str) {
+        self.paragraph(|p| p.run(&format!("• {text}"), false, None));
+    }
+
+    fn plain(&mut self, text: &str) {
+        self.paragraph(|p| p.run(text, false, None));
+    }
+
+    fn finish(mut self) -> String {
+        self.0.push_str("</w:body></w:document>");
+        self.0
+    }
 }
 
-fn bullet(text: &str) -> Paragraph {
-    Paragraph::new().add_run(Run::new().add_text(xml_text(format!("• {text}"))))
-}
-
-fn notes_paragraphs(mut doc: Docx, n: &Notes) -> Docx {
+fn write_notes_docx(doc: &mut DocxBody, n: &Notes) {
     let [summary, decisions, actions, topics] = n.headings();
-    doc = doc
-        .add_paragraph(heading(summary))
-        .add_paragraph(Paragraph::new().add_run(Run::new().add_text(xml_text(n.summary.trim()))));
+    doc.heading(summary);
+    doc.plain(n.summary.trim());
     if !n.decisions.is_empty() {
-        doc = doc.add_paragraph(heading(decisions));
+        doc.heading(decisions);
         for d in &n.decisions {
-            doc = doc.add_paragraph(bullet(d));
+            doc.bullet(d);
         }
     }
     if !n.action_items.is_empty() {
-        doc = doc.add_paragraph(heading(actions));
+        doc.heading(actions);
         for a in &n.action_items {
-            doc = doc.add_paragraph(bullet(&a.line()));
+            doc.bullet(&a.line());
         }
     }
     if !n.topics.is_empty() {
-        doc = doc.add_paragraph(heading(topics));
+        doc.heading(topics);
         for t in &n.topics {
-            doc = doc.add_paragraph(
-                Paragraph::new().add_run(Run::new().add_text(xml_text(&t.title)).bold()),
-            );
+            doc.paragraph(|p| p.run(&t.title, true, None));
             for p in &t.points {
-                doc = doc.add_paragraph(bullet(p));
+                doc.bullet(p);
             }
         }
     }
-    doc
 }
 
-fn docx(
+fn write_docx(
+    file: &mut File,
     title: &str,
     t: &Transcript,
     notes: Option<&Notes>,
     annotations: &MeetingAnnotations,
-) -> Docx {
-    let mut doc = Docx::new().add_paragraph(
-        Paragraph::new().add_run(Run::new().add_text(xml_text(title)).bold().size(32)),
-    );
+) -> Result<()> {
+    let mut doc = DocxBody::new();
+    doc.paragraph(|p| p.run(title, true, Some(32)));
     if let Some(n) = notes {
-        doc = notes_paragraphs(doc, n);
+        write_notes_docx(&mut doc, n);
     }
     let scratchpad = annotations.scratchpad.trim_end();
     if !scratchpad.is_empty() {
-        doc = doc.add_paragraph(heading("Scratchpad"));
+        doc.heading("Scratchpad");
         for line in scratchpad.lines() {
-            doc = doc.add_paragraph(Paragraph::new().add_run(Run::new().add_text(xml_text(line))));
+            doc.plain(line);
         }
     }
     let highlights = highlights(t, annotations);
     if !highlights.is_empty() {
-        doc = doc.add_paragraph(heading("Highlights & Markers"));
+        doc.heading("Highlights & Markers");
         for line in &highlights {
-            doc = doc.add_paragraph(bullet(line));
+            doc.bullet(line);
         }
     }
     if notes.is_some() || !scratchpad.is_empty() || !highlights.is_empty() {
-        doc = doc.add_paragraph(heading("Transcript"));
+        doc.heading("Transcript");
     }
     let mut i = 0;
     while i < t.segments.len() {
@@ -470,21 +552,28 @@ fn docx(
             texts.push(t.segments[i].text.trim());
             i += 1;
         }
-        doc = doc.add_paragraph(
-            Paragraph::new()
-                .add_run(
-                    Run::new()
-                        .add_text(xml_text(format!(
-                            "{} [{}]",
-                            first.speaker,
-                            format_timestamp(first.start)
-                        )))
-                        .bold(),
-                )
-                .add_run(Run::new().add_text(xml_text(format!(" {}", texts.join(" "))))),
-        );
+        let header = format!("{} [{}]", first.speaker, format_timestamp(first.start));
+        let body = format!(" {}", texts.join(" "));
+        doc.paragraph(|p| {
+            p.run(&header, true, None);
+            p.run(&body, false, None);
+        });
     }
-    doc
+    let document_xml = doc.finish();
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut zip = zip::ZipWriter::new(file);
+    for (name, content) in [
+        ("[Content_Types].xml", DOCX_CONTENT_TYPES),
+        ("_rels/.rels", DOCX_ROOT_RELS),
+        ("word/_rels/document.xml.rels", DOCX_DOCUMENT_RELS),
+        ("word/styles.xml", DOCX_STYLES),
+        ("word/document.xml", document_xml.as_str()),
+    ] {
+        zip.start_file(name, options)?;
+        zip.write_all(content.as_bytes())?;
+    }
+    zip.finish()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1233,6 +1322,59 @@ mod tests {
             read(&annotations)["annotations"]["completedActions"],
             serde_json::json!(["task"])
         );
+    }
+
+    #[test]
+    fn docx_escapes_xml_special_and_control_characters() {
+        let (dir, mut m, mut t) = setup();
+        m.title = "R&D <Review> \"Q1\" 'Notes'\0\x01\x08\x0B\x0C\x1F".into();
+        t.segments[0].text = "Check a < b && c > d \"quoted\" 'ok'\x00\x07\x1F".into();
+        let path = dir.path().join("special.docx");
+        export(
+            &m,
+            t,
+            None,
+            &MeetingAnnotations::default(),
+            Format::Docx,
+            &path,
+        )
+        .unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        for part in [
+            "[Content_Types].xml",
+            "_rels/.rels",
+            "word/_rels/document.xml.rels",
+            "word/styles.xml",
+            "word/document.xml",
+        ] {
+            let mut content = String::new();
+            zip.by_name(part).unwrap().read_to_string(&mut content).unwrap();
+            assert!(content.starts_with("<?xml"), "{part}");
+        }
+        let mut xml = String::new();
+        zip.by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert!(
+            xml.contains("R&amp;D &lt;Review&gt; &quot;Q1&quot; &apos;Notes&apos;"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("Check a &lt; b &amp;&amp; c &gt; d &quot;quoted&quot; &apos;ok&apos;"),
+            "{xml}"
+        );
+        assert!(
+            xml.chars().all(|c| matches!(
+                c,
+                '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'
+            )),
+            "document.xml contains invalid XML 1.0 control characters"
+        );
+        assert_eq!(xml.matches("<w:p>").count(), xml.matches("</w:p>").count());
+        assert_eq!(xml.matches("<w:r>").count(), xml.matches("</w:r>").count());
+        assert_eq!(xml.matches("<w:t ").count(), xml.matches("</w:t>").count());
+        assert!(xml.ends_with("</w:body></w:document>"));
     }
 
     #[test]

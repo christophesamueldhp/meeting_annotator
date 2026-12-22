@@ -1,5 +1,5 @@
 import { createPortal } from "react-dom";
-import { memo, useCallback, useDeferredValue, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   api,
   audioSource,
@@ -7,6 +7,7 @@ import {
   saveExportFile,
   type AnnotationTag,
   type ExportFormat,
+  type LiveMarker,
   type MeetingAnnotations,
   type MeetingDetail,
   type Meta,
@@ -20,13 +21,13 @@ import {
 import { formatLongDate, formatTimestamp } from "../format";
 import {
   allAnnotationTimes, filterSegments, nearestSegmentIndex, removeLiveMarker, setSegmentBookmarkNote,
-  setScratchpad, setSegmentBookmarkTag, toggleSegmentBookmark, type AnnotationTime,
+  setScratchpad, setSegmentBookmarkTag, toggleSegmentBookmark, type AnnotationStore, type AnnotationTime,
 } from "../lib/annotations";
 import { createLatestRequest } from "../lib/latestRequest";
 import "./review.css";
 import { copyMarkdown, notesToMarkdown, transcriptToMarkdown } from "../lib/markdown";
 import { addNoteItem, blankNotes, keyedActions, type ActionNotesSave, type NotesEdit, type NotesEditOptions } from "../lib/noteItems";
-import { annotatorShortcut, isEditingTarget, playbackRate, SEEK_STEP_S, shortcutLabel, shortcutTargetBlocked, transcriptShortcut, type PlaybackRate } from "../lib/playback";
+import { annotatorShortcut, createPlaybackStore, isEditingTarget, playbackRate, SEEK_STEP_S, shortcutLabel, shortcutTargetBlocked, transcriptShortcut, type PlaybackRate } from "../lib/playback";
 import { notesSaves } from "../lib/saveQueue";
 import { highlightTranscript, stepMatch, transcriptMatches, type SearchJump } from "../lib/search";
 import { currentIndex, meetingLength, speakerColor } from "../lib/timeline";
@@ -41,7 +42,7 @@ import { Icon } from "./Icon";
 import { InlineInput } from "./InlineInput";
 import { NotesPanel } from "./NotesPanel";
 import { PaneHeader } from "./PaneHeader";
-import { Scratchpad } from "./Scratchpad";
+import { BoundScratchpad } from "./Scratchpad";
 import { TranscriptList, type TranscriptListHandle } from "./TranscriptList";
 import { TagEditor } from "./TagEditor";
 import type { CarryOverSources } from "../lib/carryOver";
@@ -60,6 +61,8 @@ const NEW_SPEAKER = "__new__";
 const EMPTY_SEGMENTS: Segment[] = [];
 const EMPTY_SPEAKERS: Speaker[] = [];
 const EMPTY_BOOKMARKS: SegmentBookmark[] = [];
+const EMPTY_LIVE_MARKERS: LiveMarker[] = [];
+const EMPTY_COMPLETED_ACTIONS: string[] = [];
 const REVIEW_PANELS: readonly ["notes", "transcript", "personal"] = ["notes", "transcript", "personal"];
 const PANEL_LABELS = { notes: "Overview", transcript: S.transcript, personal: "My notes" };
 
@@ -85,7 +88,7 @@ interface Props {
   onTranscriptVisibility: (visible: boolean) => void;
   searchJump: SearchJump | null;
   settings: Settings | null;
-  annotations: MeetingAnnotations;
+  annotationStore: AnnotationStore;
   onAnnotationsLoaded: (id: string, data: MeetingAnnotations) => void;
   onAnnotationsStored: (id: string, data: MeetingAnnotations) => void;
   onAnnotationsChange: (edit: (data: MeetingAnnotations) => MeetingAnnotations) => void;
@@ -106,11 +109,27 @@ interface Props {
 }
 
 export function TranscriptPane({
-  insertedNote, onSettings, toolbar, onTranscriptVisibility, meta, tagSuggestions, onTagsChange, carryOver, searchJump, settings, automaticBusy, automaticError, onClearAutomaticError, annotations, onAnnotationsLoaded, onAnnotationsStored, onAnnotationsChange,
+  insertedNote, onSettings, toolbar, onTranscriptVisibility, meta, tagSuggestions, onTagsChange, carryOver, searchJump, settings, automaticBusy, automaticError, onClearAutomaticError, annotationStore, onAnnotationsLoaded, onAnnotationsStored, onAnnotationsChange,
   onActionToggle, isActionToggleDisabled, onNotesChanged,
   undoHistory, onUndoHistoryChange, pendingEdit, onTranscriptEdit, onFlushAnnotations, onSaveActionNotes,
   onError, onNotice, onTranscribe, onDelete, onMetaChanged,
 }: Props) {
+  const id = meta.id;
+  const subscribeAnnotations = useMemo(() => (listener: () => void) => annotationStore.subscribe(id, listener),
+    [annotationStore, id]);
+  const annotationBookmarks = useSyncExternalStore(
+    subscribeAnnotations,
+    () => annotationStore.get(id)?.bookmarks ?? EMPTY_BOOKMARKS,
+  );
+  const annotationLiveMarkers = useSyncExternalStore(
+    subscribeAnnotations,
+    () => annotationStore.get(id)?.liveMarkers ?? EMPTY_LIVE_MARKERS,
+  );
+  const annotationCompletedActions = useSyncExternalStore(
+    subscribeAnnotations,
+    () => annotationStore.get(id)?.completedActions ?? EMPTY_COMPLETED_ACTIONS,
+  );
+  const [playbackClock] = useState(createPlaybackStore);
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
   const [compactPanel, setCompactPanel] = useState<(typeof REVIEW_PANELS)[number]>("notes");
   useEffect(() => {
@@ -137,7 +156,6 @@ export function TranscriptPane({
   const [dialog, setDialog] = useState<"retranscribe" | "deleteAudio" | "delete" | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [speakers, setSpeakers] = useState<number | null>(meta.num_speakers);
-  const [current, setCurrent] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [rate, setRate] = useState<PlaybackRate>(1);
   const [query, setQuery] = useState("");
@@ -160,7 +178,6 @@ export function TranscriptPane({
   const reviewId = useId();
   const panelIds = { personal: reviewId + "-personal", transcript: `${reviewId}-transcript`, notes: `${reviewId}-notes` };
   const liveMarkersId = `${reviewId}-live-markers`;
-  const id = meta.id;
 
   const showDetail = useCallback((next: MeetingDetail, notesAtRequest: number) => {
     onAnnotationsLoaded(id, next.annotations);
@@ -211,17 +228,21 @@ export function TranscriptPane({
       setMatchPosition(0);
     }
   }, [speakerFilter, segments, transcript]);
-  const filterBookmarks = onlyBookmarked ? annotations.bookmarks : EMPTY_BOOKMARKS;
+  const filterBookmarks = onlyBookmarked ? annotationBookmarks : EMPTY_BOOKMARKS;
   const visible = useMemo(() => filterSegments(segments, { speaker: speakerFilter, onlyBookmarked, bookmarks: filterBookmarks }),
     [segments, speakerFilter, onlyBookmarked, filterBookmarks]);
-  const bookmarks = useMemo(() => new Map(annotations.bookmarks.map((item) => [item.segmentIndex, item])), [annotations.bookmarks]);
-  const marks = useMemo(() => allAnnotationTimes(annotations), [annotations.bookmarks, annotations.liveMarkers]);
+  const bookmarks = useMemo(() => new Map(annotationBookmarks.map((item) => [item.segmentIndex, item])), [annotationBookmarks]);
+  const marks = useMemo(
+    () => allAnnotationTimes({ bookmarks: annotationBookmarks, liveMarkers: annotationLiveMarkers, completedActions: annotationCompletedActions, scratchpad: "" }),
+    [annotationBookmarks, annotationLiveMarkers, annotationCompletedActions],
+  );
   const matches = useMemo(() => transcriptMatches(visible.map(({ segment }) => segment), deferredQuery)
     .map((index) => visible[index].index), [visible, deferredQuery]);
   const matchedSegments = useMemo(() => new Set(matches), [matches]);
   const position = Math.min(matchPosition, matches.length - 1);
   const activeMatch = matches[position];
-  const playingIndex = currentIndex(segments, current);
+  const hasStarted = useSyncExternalStore(playbackClock.subscribe, () => playbackClock.getTime() > 0);
+  const playingIndex = useSyncExternalStore(playbackClock.subscribe, () => currentIndex(segments, playbackClock.getTime()));
   const filtered = speakerFilter !== null || onlyBookmarked;
   const notesBusy = automaticBusy || generatingNotes || (detail?.notes_busy ?? false);
   const changingSegments = pendingEdit !== null && pendingEdit !== "text";
@@ -269,8 +290,8 @@ export function TranscriptPane({
       if (audio.current.readyState === 0) pendingSeek.current = t;
       else audio.current.currentTime = t;
     }
-    setCurrent(t);
-  }, [segments, transcript?.audio.duration_s]);
+    playbackClock.setTime(t);
+  }, [segments, transcript?.audio.duration_s, playbackClock]);
 
   const toggleBookmark = useCallback((index: number) => {
     const segment = segments[index];
@@ -308,7 +329,6 @@ export function TranscriptPane({
         if (operation.kind !== "retry") setJump(null);
       }
       apply(next);
-      onNotesChanged();
       return true;
     } catch (error) {
       onError(error);
@@ -316,7 +336,7 @@ export function TranscriptPane({
     } finally {
       onTranscriptEdit(id, null);
     }
-  }, [id, notesBusy, onAnnotationsStored, onError, onFlushAnnotations, onNotesChanged, onTranscriptEdit, onUndoHistoryChange, showDetail]);
+  }, [id, notesBusy, onAnnotationsStored, onError, onFlushAnnotations, onTranscriptEdit, onUndoHistoryChange, showDetail]);
 
   const moveSegment = useCallback((index: number, speaker: string | null) =>
     runEdit("text", () => api.moveSegment(id, index, speaker)), [id, runEdit]);
@@ -488,12 +508,14 @@ export function TranscriptPane({
   }, [notesRequested, notesVisible, panelIds.notes, searchJump]);
 
   const lastMark = jump?.kind === "annotation" ? jump.mark : undefined;
-  const markIndex = lastMark && Math.abs(lastMark.time - current) < 1
-    ? marks.findIndex((mark) => mark.kind === "live"
+  const markIndex = useSyncExternalStore(playbackClock.subscribe, () => {
+    if (!lastMark || Math.abs(lastMark.time - playbackClock.getTime()) >= 1) return -1;
+    return marks.findIndex((mark) => mark.kind === "live"
       ? lastMark.kind === "live" && mark.id === lastMark.id
-      : lastMark.kind === "bookmark" && mark.segmentIndex === lastMark.segmentIndex)
-    : -1;
-  const atCitation = jump?.kind === "citation" && Math.abs(jump.time - current) < 1;
+      : lastMark.kind === "bookmark" && mark.segmentIndex === lastMark.segmentIndex);
+  });
+  const atCitation = useSyncExternalStore(playbackClock.subscribe, () =>
+    Boolean(jump?.kind === "citation" && Math.abs(jump.time - playbackClock.getTime()) < 1));
   const atJump = markIndex >= 0 || atCitation;
   const highlightedIndex = !playing && atJump ? jump?.index : playingIndex;
 
@@ -526,7 +548,7 @@ export function TranscriptPane({
       case "skip-back":
       case "skip-forward":
         if (!audio.current) return;
-        seek(current + (action === "skip-back" ? -SEEK_STEP_S : SEEK_STEP_S));
+        seek(playbackClock.getTime() + (action === "skip-back" ? -SEEK_STEP_S : SEEK_STEP_S));
         break;
       case "bookmark": {
         const index = highlightedIndex ?? playingIndex;
@@ -567,9 +589,11 @@ export function TranscriptPane({
   }, [onNotice, shareNotes]);
 
   const tagEditor = <TagEditor tags={meta.tags} suggestions={tagSuggestions} onSave={onTagsChange} />;
-  const scratchpad = <Scratchpad meeting={meta} carryOver={carryOver} value={annotations.scratchpad} disabled={changingSegments}
-    reveal={transcript ? scratchReveal || undefined : searchJump?.hit.kind === "scratchpad" ? searchJump.sequence : undefined}
-    onUpdate={updateScratchpad} />;
+  const scratchpad = (
+    <BoundScratchpad store={annotationStore} meetingId={id} meeting={meta} carryOver={carryOver} disabled={changingSegments}
+      reveal={transcript ? scratchReveal || undefined : searchJump?.hit.kind === "scratchpad" ? searchJump.sequence : undefined}
+      onUpdate={updateScratchpad} />
+  );
   const notesPanel = detail && (
     <NotesPanel
       panelId={panelIds.notes}
@@ -586,7 +610,7 @@ export function TranscriptPane({
       draft={notesDraft ?? detail.notes?.notes ?? null}
       saving={notesDraft !== null}
       initialLang={settings?.asr_lang === "en" ? "en" : "id"}
-      completedActions={annotations.completedActions}
+      completedActions={annotationCompletedActions}
       onActionToggle={onActionToggle}
       isActionToggleDisabled={isActionToggleDisabled}
       onSave={saveNotes}
@@ -616,9 +640,9 @@ export function TranscriptPane({
   const failedClips = useMemo(() => segments.filter((segment) => segment.failed).length, [segments]);
   const actions = notesDraft?.action_items ?? detail?.notes?.notes.action_items;
   const hasOpenActions = useMemo(() => !detail?.notes?.outdated &&
-    keyedActions(actions ?? []).some(({ key }) => !annotations.completedActions.includes(key)),
-  [actions, detail?.notes?.outdated, annotations.completedActions]);
-  const activeHighlight = playing || current > 0 || atJump ? highlightedIndex : undefined;
+    keyedActions(actions ?? []).some(({ key }) => !annotationCompletedActions.includes(key)),
+  [actions, detail?.notes?.outdated, annotationCompletedActions]);
+  const activeHighlight = playing || hasStarted || atJump ? highlightedIndex : undefined;
   const activePlayingIndex = playing ? playingIndex : -1;
   const searchTarget = jump?.kind === "search" ? jump.index : -1;
   const renderRow = useCallback(({ segment: seg, index: i }: { segment: Segment; index: number }, position: number, rowCount: number) => (
@@ -740,7 +764,7 @@ export function TranscriptPane({
       pendingSeek.current = null;
       setPlaying(false);
       const updated = await api.deleteAudio(id);
-      setCurrent(0);
+      playbackClock.setTime(0);
       onMetaChanged(updated);
     } catch (e) {
       if (player && typeof source === "string") {
@@ -835,7 +859,7 @@ export function TranscriptPane({
             const next = playbackRate(e.currentTarget.playbackRate);
             if (next !== undefined) setRate(next);
           }}
-          onTimeUpdate={(e) => setCurrent(e.currentTarget.currentTime)}
+          onTimeUpdate={(e) => playbackClock.setTime(e.currentTarget.currentTime)}
           onPlay={() => setPlaying(true)}
           onPause={() => setPlaying(false)}
           onEnded={() => setPlaying(false)}
@@ -850,13 +874,13 @@ export function TranscriptPane({
         speakers={detail.speakers}
         segments={transcript.segments}
         duration={transcript.audio.duration_s}
-        current={current}
+        playbackClock={playbackClock}
         playing={playing}
         rate={rate}
-        markerControl={annotations.liveMarkers.length > 0 && (
+        markerControl={annotationLiveMarkers.length > 0 && (
           <button type="button" className="btn btn-mark compact" aria-expanded={liveMarkersOpen} aria-controls={liveMarkersId}
             onClick={() => setLiveMarkersOpen((open) => !open)}>
-            <Icon name="flag" size={14} />{S.liveMarkers}<span className="mono">{annotations.liveMarkers.length}</span>
+            <Icon name="flag" size={14} />{S.liveMarkers}<span className="mono">{annotationLiveMarkers.length}</span>
             <Icon name={liveMarkersOpen ? "up" : "down"} size={13} />
           </button>
         )}
@@ -889,10 +913,10 @@ export function TranscriptPane({
           ))}
         </div>
       </div>, toolbar)}
-      {annotations.liveMarkers.length > 0 && (
+      {annotationLiveMarkers.length > 0 && (
         <section className="live-marker-banner" id={liveMarkersId} aria-label={S.liveMarkers} data-compact-open={liveMarkersOpen || undefined}>
           <h2><Icon name="flag" size={15} />{S.liveMarkers}</h2>
-          <MarkerList markers={annotations.liveMarkers} onJump={(mark) => { setLiveMarkersOpen(false); jumpToMark({ ...mark, kind: "live" }); }}
+          <MarkerList markers={annotationLiveMarkers} onJump={(mark) => { setLiveMarkersOpen(false); jumpToMark({ ...mark, kind: "live" }); }}
             onRemove={changingSegments ? undefined : (id) => onAnnotationsChange((data) => removeLiveMarker(data, id))} />
         </section>
       )}
@@ -930,7 +954,7 @@ export function TranscriptPane({
               <button className="filter-btn" aria-pressed={onlyBookmarked} onClick={() => {
                 setOnlyBookmarked((active) => !active);
                 setMatchPosition(0);
-              }}><Icon name="mark" size={13} />{S.bookmarked(annotations.bookmarks.length)}</button>
+              }}><Icon name="mark" size={13} />{S.bookmarked(annotationBookmarks.length)}</button>
               {speakerFilter !== null && (
                 <button className="filter-btn speaker-filter" aria-label={S.clearSpeaker} onClick={() => { setSpeakerFilter(null); setMatchPosition(0); }}>
                   <span className="dot" style={{ background: colorOf.get(speakerFilter) }} />

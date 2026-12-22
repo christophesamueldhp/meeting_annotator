@@ -188,6 +188,15 @@ export interface MeetingDetail {
 
 export type Retention = "days7" | "days30" | "days90" | "never";
 export type AsrLang = NotesLang | "auto";
+export type AsrProvider = "auto" | "local" | "openai" | "openrouter" | "custom";
+export type NotesProviderChoice = "auto" | "openai" | "openrouter" | "custom";
+
+export interface EnvProviderStatus {
+  openai_key: boolean;
+  openrouter_key: boolean;
+  custom_key: boolean;
+  custom_base_url: string | null;
+}
 
 export interface Settings {
   retention: Retention;
@@ -199,6 +208,14 @@ export interface Settings {
   redaction_terms: string[];
   local_live_draft: boolean;
   automatic_notes: boolean;
+  asr_provider: AsrProvider;
+  asr_model: string | null;
+  notes_provider: NotesProviderChoice;
+  notes_model: string | null;
+  custom_base_url: string | null;
+  openai_api_key: string | null;
+  openrouter_api_key: string | null;
+  custom_api_key: string | null;
 }
 
 export interface AudioDeviceInfo {
@@ -291,6 +308,7 @@ const nativeApi = {
   cancelDownload: () => invoke<void>("cancel_download"),
   notesDestination: () => invoke<string | null>("notes_destination"),
   processingInfo: () => invoke<ProcessingInfo>("processing_info"),
+  envProviderStatus: () => invoke<EnvProviderStatus>("env_provider_status"),
   listMeetings: () => invoke<MeetingList>("list_meetings"),
   searchMeetings: (query: string, limit?: number) => invoke<SearchHit[]>("search_meetings", { query, limit }),
   listActionItems: () => invoke<InboxActionItem[]>("list_action_items"),
@@ -307,6 +325,7 @@ const nativeApi = {
   toggleMeetingAction: (id: string, actionKey: string) =>
     invoke<MeetingAnnotations>("toggle_meeting_action", { id, actionKey }),
   getMeeting: (id: string) => invoke<MeetingDetail>("get_meeting", { id }),
+  getAnnotations: (id: string) => invoke<MeetingAnnotations>("get_annotations", { id }),
   meetingStrips: () => invoke<Record<string, (number | null)[]>>("meeting_strips"),
   startRecording: (title: string, mode: RecordingMode, consentConfirmed: boolean) =>
     invoke<RecordingStarted>("start_recording", { title, mode, consentConfirmed }),
@@ -335,7 +354,6 @@ const nativeApi = {
   deleteMeeting: (id: string) => invoke<void>("delete_meeting", { id }),
   deleteAudio: (id: string) => invoke<Meta>("delete_audio", { id }),
   getSettings: () => invoke<Settings>("get_settings"),
-  setRetention: (retention: Retention) => invoke<Settings>("set_retention", { retention }),
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
   listAudioDevices: () => invoke<AudioDevices>("list_audio_devices"),
   retentionNoticeCounts: () => invoke<Record<Retention, number>>("retention_notice_counts"),
@@ -351,7 +369,7 @@ const nativeApi = {
   cancelNotes: (id: string) => invoke<void>("cancel_notes", { id }),
   saveNotes: (id: string, notes: Notes) => invoke<StoredNotes>("save_notes", { id, notes }),
   saveAnnotations: (id: string, annotations: MeetingAnnotations) =>
-    invoke<MeetingAnnotations>("save_annotations", { id, annotations }),
+    invoke<void>("save_annotations", { id, annotations }),
   openMicSettings: () => invoke<void>("open_mic_settings"),
   openSystemAudioSettings: () => invoke<void>("open_system_audio_settings"),
   openLogsFolder: () => invoke<void>("open_logs_folder"),

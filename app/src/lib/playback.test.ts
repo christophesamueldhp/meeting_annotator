@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  annotatorShortcut, isApplePlatform, PLAYBACK_RATES, playbackRate,
+  annotatorShortcut, createPlaybackStore, isApplePlatform, PLAYBACK_RATES, playbackRate,
   shortcutLabel, shortcutTargetBlocked, transcriptShortcut,
 } from "./playback.ts";
 
@@ -98,4 +98,22 @@ test("formats platform-aware shortcut labels", () => {
   assert.equal(shortcutLabel("F", { platform: "MacIntel" }), "⌘F");
   assert.equal(shortcutLabel("F", { platform: "Linux x86_64" }), "Ctrl+F");
   assert.equal(shortcutLabel("K", { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)" }), "⌘K");
+});
+
+test("playback store notifies subscribers only when time changes and supports unsubscribe", () => {
+  const store = createPlaybackStore();
+  let calls = 0;
+  const unsub = store.subscribe(() => { calls += 1; });
+  assert.equal(store.getTime(), 0);
+  store.setTime(0);
+  assert.equal(calls, 0);
+  store.setTime(12.5);
+  assert.equal(store.getTime(), 12.5);
+  assert.equal(calls, 1);
+  store.setTime(12.5);
+  assert.equal(calls, 1);
+  unsub();
+  store.setTime(20);
+  assert.equal(store.getTime(), 20);
+  assert.equal(calls, 1);
 });

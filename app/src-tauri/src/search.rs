@@ -1,11 +1,12 @@
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use annotator_core::notes::Notes;
 use annotator_core::transcript::Segment;
 use serde::Serialize;
 
-use crate::library::{AnnotationTag, Library, Meta, named};
+use crate::library::{AnnotationTag, Library, Meta, display_name};
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 100;
@@ -138,9 +139,9 @@ struct Evidence<'a> {
 }
 
 impl<'a> Evidence<'a> {
-    fn segment(index: usize, segment: &'a Segment) -> Self {
+    fn segment(index: usize, segment: &'a Segment, speaker: &'a str) -> Self {
         Self {
-            speaker: Some(&segment.speaker),
+            speaker: Some(speaker),
             timestamp_s: Some(segment.start),
             segment_index: Some(index),
             tag: None,
@@ -163,86 +164,207 @@ impl RankedHit {
     }
 }
 
-struct MeetingSearch<'a> {
-    meta: &'a Meta,
-    query: &'a Query,
-    hits: Vec<RankedHit>,
+struct SearchEntry {
+    kind: SearchKind,
+    text: String,
+    folded: String,
+    speaker: Option<String>,
+    folded_speaker: String,
+    timestamp_s: Option<f64>,
+    segment_index: Option<usize>,
+    filter_tag: Option<AnnotationTag>,
 }
 
-impl MeetingSearch<'_> {
-    fn add(&mut self, kind: SearchKind, text: &str, evidence: Evidence<'_>) {
-        if self.query.tags.iter().any(|&tag| evidence.tag != Some(tag)) {
-            return;
-        }
+impl SearchEntry {
+    fn new(kind: SearchKind, text: &str, evidence: Evidence<'_>) -> Self {
         let text = text.trim();
-        let folded = fold(text);
-        let speaker = evidence
+        let folded_speaker = evidence
             .speaker
             .filter(|_| kind != SearchKind::Notes)
             .map(fold)
             .unwrap_or_default();
-        let tag = evidence.tag.filter(|_| kind.is_mark());
-        let tag_name = tag.map(AnnotationTag::as_str).unwrap_or_default();
-        let mut first_match = None;
-        for token in &self.query.tokens {
-            if let Some(offset) = folded.find(token) {
-                first_match = Some(first_match.map_or(offset, |first: usize| first.min(offset)));
-            } else if !(speaker.contains(token)
-                || tag_name.contains(token)
-                || kind == SearchKind::Title
-                    && self.meta.tags.iter().any(|tag| fold(tag).contains(token)))
-            {
-                return;
+        Self {
+            kind,
+            folded: fold(text),
+            text: text.to_owned(),
+            speaker: evidence.speaker.map(str::to_owned),
+            folded_speaker,
+            timestamp_s: evidence.timestamp_s,
+            segment_index: evidence.segment_index,
+            filter_tag: evidence.tag,
+        }
+    }
+}
+
+pub(crate) struct SearchDoc {
+    meeting_id: String,
+    meeting_title: String,
+    created_at: u64,
+    folded_tags: Vec<String>,
+    title: SearchEntry,
+    speakers: Vec<SearchEntry>,
+    transcript: Vec<SearchEntry>,
+    other: Vec<SearchEntry>,
+}
+
+impl SearchDoc {
+    fn build(library: &Library, meta: &Meta) -> Self {
+        let id = &meta.id;
+        let folded_tags = meta.tags.iter().map(|tag| fold(tag)).collect();
+        let title = SearchEntry::new(SearchKind::Title, &meta.title, Evidence::default());
+        let speakers = meta
+            .speaker_names
+            .values()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|name| {
+                SearchEntry::new(
+                    SearchKind::Speaker,
+                    name,
+                    Evidence {
+                        speaker: Some(name),
+                        ..Evidence::default()
+                    },
+                )
+            })
+            .collect();
+
+        let loaded_transcript = library.load_transcript_cached(id).ok().flatten();
+        let segments = loaded_transcript
+            .as_deref()
+            .map_or(&[][..], |t| t.segments.as_slice());
+        let mut display_names: HashMap<&str, String> = HashMap::new();
+        for segment in segments {
+            display_names
+                .entry(segment.speaker.as_str())
+                .or_insert_with(|| display_name(meta, &segment.speaker));
+        }
+
+        let transcript = segments
+            .iter()
+            .enumerate()
+            .map(|(index, segment)| {
+                let speaker = display_names
+                    .get(segment.speaker.as_str())
+                    .map_or(segment.speaker.as_str(), String::as_str);
+                SearchEntry::new(
+                    SearchKind::Transcript,
+                    &segment.text,
+                    Evidence::segment(index, segment, speaker),
+                )
+            })
+            .collect();
+
+        let mut other = Vec::new();
+        if let Some(stored) = library
+            .load_notes_cached(id)
+            .ok()
+            .flatten()
+            .filter(|stored| !stored.outdated)
+        {
+            Self::push_notes(&mut other, &stored.notes, segments, &display_names);
+        }
+        if let Ok(annotations) = library.load_annotations_cached(id) {
+            for line in annotations.scratchpad.lines() {
+                other.push(SearchEntry::new(
+                    SearchKind::Scratchpad,
+                    line,
+                    Evidence::default(),
+                ));
+            }
+            for marker in &annotations.live_markers {
+                other.push(SearchEntry::new(
+                    SearchKind::Marker,
+                    &marker.label,
+                    Evidence {
+                        timestamp_s: Some(marker.time),
+                        tag: Some(marker.tag),
+                        ..Evidence::default()
+                    },
+                ));
+            }
+            for bookmark in &annotations.bookmarks {
+                let index = bookmark.segment_index;
+                let segment = segments.get(index);
+                let speaker = segment.map(|segment| {
+                    display_names
+                        .get(segment.speaker.as_str())
+                        .map_or(segment.speaker.as_str(), String::as_str)
+                });
+                let text = [
+                    bookmark.note.as_str(),
+                    segment.map_or("", |s| s.text.as_str()),
+                ]
+                .into_iter()
+                .filter(|text| !text.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+                other.push(SearchEntry::new(
+                    SearchKind::Bookmark,
+                    &text,
+                    Evidence {
+                        speaker,
+                        timestamp_s: Some(segment.map_or(bookmark.start, |s| s.start)),
+                        segment_index: Some(index),
+                        tag: Some(bookmark.tag),
+                    },
+                ));
             }
         }
-        let exact = !self.query.phrase.is_empty() && folded == self.query.phrase;
-        let excerpt = if text.is_empty() && tag.is_some() {
-            format!("#{tag_name}")
-        } else {
-            snippet(text, first_match)
-        };
-        self.hits.push(RankedHit {
-            exact,
-            hit: SearchHit {
-                meeting_id: self.meta.id.clone(),
-                meeting_title: self.meta.title.clone(),
-                created_at: self.meta.created_at,
-                kind,
-                snippet: excerpt,
-                speaker: evidence.speaker.map(str::to_owned),
-                timestamp_s: evidence.timestamp_s,
-                segment_index: evidence.segment_index,
-                tag,
-            },
-        });
+        Self {
+            meeting_id: meta.id.clone(),
+            meeting_title: meta.title.clone(),
+            created_at: meta.created_at,
+            folded_tags,
+            title,
+            speakers,
+            transcript,
+            other,
+        }
     }
 
-    fn notes(&mut self, notes: &Notes, segments: &[Segment]) {
-        fn citation<'a>(sources: &[usize], segments: &'a [Segment]) -> Evidence<'a> {
+    fn push_notes(
+        entries: &mut Vec<SearchEntry>,
+        notes: &Notes,
+        segments: &[Segment],
+        display_names: &HashMap<&str, String>,
+    ) {
+        fn citation<'a>(
+            sources: &[usize],
+            segments: &'a [Segment],
+            display_names: &'a HashMap<&'a str, String>,
+        ) -> Evidence<'a> {
             sources
                 .iter()
                 .find_map(|&index| {
-                    segments
-                        .get(index)
-                        .map(|segment| Evidence::segment(index, segment))
+                    segments.get(index).map(|segment| {
+                        let speaker = display_names
+                            .get(segment.speaker.as_str())
+                            .map_or(segment.speaker.as_str(), String::as_str);
+                        Evidence::segment(index, segment, speaker)
+                    })
                 })
                 .unwrap_or_default()
         }
 
-        self.add(SearchKind::Notes, &notes.summary, Evidence::default());
+        entries.push(SearchEntry::new(
+            SearchKind::Notes,
+            &notes.summary,
+            Evidence::default(),
+        ));
         for (index, decision) in notes.decisions.iter().enumerate() {
             let sources = notes
                 .decision_sources
                 .get(index)
                 .map_or(&[][..], Vec::as_slice);
-            self.add(
+            entries.push(SearchEntry::new(
                 SearchKind::Notes,
                 decision,
                 Evidence {
                     tag: Some(AnnotationTag::Decision),
-                    ..citation(sources, segments)
+                    ..citation(sources, segments, display_names)
                 },
-            );
+            ));
         }
         for action in &notes.action_items {
             let text = [
@@ -254,113 +376,99 @@ impl MeetingSearch<'_> {
             .flatten()
             .collect::<Vec<_>>()
             .join(" · ");
-            self.add(
+            entries.push(SearchEntry::new(
                 SearchKind::Notes,
                 &text,
                 Evidence {
                     tag: Some(AnnotationTag::Action),
-                    ..citation(&action.sources, segments)
+                    ..citation(&action.sources, segments, display_names)
                 },
-            );
+            ));
         }
         for topic in &notes.topics {
             let text = std::iter::once(topic.title.as_str())
                 .chain(topic.points.iter().map(String::as_str))
                 .collect::<Vec<_>>()
                 .join(" · ");
-            self.add(SearchKind::Notes, &text, citation(&topic.sources, segments));
+            entries.push(SearchEntry::new(
+                SearchKind::Notes,
+                &text,
+                citation(&topic.sources, segments, display_names),
+            ));
         }
     }
 
-    fn meeting(library: &Library, meta: &Meta, query: &Query) -> Vec<RankedHit> {
-        let mut search = MeetingSearch {
-            meta,
-            query,
-            hits: Vec::new(),
+    fn match_entry(
+        &self,
+        entry: &SearchEntry,
+        query: &Query,
+        match_meeting_tags: bool,
+    ) -> Option<RankedHit> {
+        if query.tags.iter().any(|&tag| entry.filter_tag != Some(tag)) {
+            return None;
+        }
+        let hit_tag = entry.filter_tag.filter(|_| entry.kind.is_mark());
+        let tag_name = hit_tag.map(AnnotationTag::as_str).unwrap_or_default();
+        let mut first_match = None;
+        for token in &query.tokens {
+            if let Some(offset) = entry.folded.find(token) {
+                first_match = Some(first_match.map_or(offset, |first: usize| first.min(offset)));
+            } else if !(entry.folded_speaker.contains(token)
+                || tag_name.contains(token)
+                || (match_meeting_tags
+                    && self.folded_tags.iter().any(|tag| tag.contains(token))))
+            {
+                return None;
+            }
+        }
+        let exact = !query.phrase.is_empty() && entry.folded == query.phrase;
+        let excerpt = if entry.text.is_empty() && hit_tag.is_some() {
+            format!("#{tag_name}")
+        } else {
+            snippet(&entry.text, first_match)
         };
-        let id = &meta.id;
-        search.add(SearchKind::Title, &meta.title, Evidence::default());
-        if query.tokens.is_empty() && query.tags.is_empty() {
-            return search.hits;
-        }
-        for name in meta.speaker_names.values().collect::<BTreeSet<_>>() {
-            search.add(
-                SearchKind::Speaker,
-                name,
-                Evidence {
-                    speaker: Some(name),
-                    ..Evidence::default()
-                },
-            );
-        }
+        Some(RankedHit {
+            exact,
+            hit: SearchHit {
+                meeting_id: self.meeting_id.clone(),
+                meeting_title: self.meeting_title.clone(),
+                created_at: self.created_at,
+                kind: entry.kind,
+                snippet: excerpt,
+                speaker: entry.speaker.clone(),
+                timestamp_s: entry.timestamp_s,
+                segment_index: entry.segment_index,
+                tag: hit_tag,
+            },
+        })
+    }
 
-        let transcript = library
-            .load_transcript(id)
-            .ok()
-            .flatten()
-            .map(|t| named(meta, t));
-        let segments = transcript
-            .as_ref()
-            .map_or(&[][..], |t| t.segments.as_slice());
+    fn search(&self, query: &Query) -> Vec<RankedHit> {
+        let mut hits = Vec::new();
+        if let Some(hit) = self.match_entry(&self.title, query, true) {
+            hits.push(hit);
+        }
+        for entry in &self.speakers {
+            if let Some(hit) = self.match_entry(entry, query, false) {
+                hits.push(hit);
+            }
+        }
         if query.tags.is_empty() {
-            let first = search.hits.len();
-            for (index, segment) in segments.iter().enumerate() {
-                search.add(
-                    SearchKind::Transcript,
-                    &segment.text,
-                    Evidence::segment(index, segment),
-                );
+            let first = hits.len();
+            for entry in &self.transcript {
+                if let Some(hit) = self.match_entry(entry, query, false) {
+                    hits.push(hit);
+                }
             }
-            search.hits[first..].sort_by_key(RankedHit::rank);
-            search.hits.truncate(first + TRANSCRIPT_LIMIT);
+            hits[first..].sort_by_key(RankedHit::rank);
+            hits.truncate(first + TRANSCRIPT_LIMIT);
         }
-        if let Some(stored) = library
-            .load_notes(id)
-            .ok()
-            .flatten()
-            .filter(|stored| !stored.outdated)
-        {
-            search.notes(&stored.notes, segments);
-        }
-        if let Ok(annotations) = library.load_annotations(id) {
-            for line in annotations.scratchpad.lines() {
-                search.add(SearchKind::Scratchpad, line, Evidence::default());
-            }
-            for marker in annotations.live_markers {
-                search.add(
-                    SearchKind::Marker,
-                    &marker.label,
-                    Evidence {
-                        timestamp_s: Some(marker.time),
-                        tag: Some(marker.tag),
-                        ..Evidence::default()
-                    },
-                );
-            }
-            for bookmark in annotations.bookmarks {
-                let index = bookmark.segment_index;
-                let segment = segments.get(index);
-                let text = [
-                    bookmark.note.as_str(),
-                    segment.map_or("", |s| s.text.as_str()),
-                ]
-                .into_iter()
-                .filter(|text| !text.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
-                search.add(
-                    SearchKind::Bookmark,
-                    &text,
-                    Evidence {
-                        speaker: segment.map(|s| s.speaker.as_str()),
-                        timestamp_s: Some(segment.map_or(bookmark.start, |s| s.start)),
-                        segment_index: Some(index),
-                        tag: Some(bookmark.tag),
-                    },
-                );
+        for entry in &self.other {
+            if let Some(hit) = self.match_entry(entry, query, false) {
+                hits.push(hit);
             }
         }
-        search.hits
+        hits
     }
 }
 
@@ -382,7 +490,25 @@ pub fn search(
         .into_iter()
         .filter(|meta| query.matches_meeting(meta))
     {
-        hits.extend(MeetingSearch::meeting(library, &meta, &query));
+        if query.tokens.is_empty() && query.tags.is_empty() {
+            hits.push(RankedHit {
+                exact: false,
+                hit: SearchHit {
+                    meeting_id: meta.id,
+                    meeting_title: meta.title.clone(),
+                    created_at: meta.created_at,
+                    kind: SearchKind::Title,
+                    snippet: snippet(meta.title.trim(), None),
+                    speaker: None,
+                    timestamp_s: None,
+                    segment_index: None,
+                    tag: None,
+                },
+            });
+            continue;
+        }
+        let doc = library.cached_search_doc(&meta.id, || Ok(Arc::new(SearchDoc::build(library, &meta))))?;
+        hits.extend(doc.search(&query));
     }
     hits.sort_by_key(RankedHit::rank);
     Ok(hits
@@ -741,5 +867,64 @@ mod tests {
             .unwrap();
         assert_eq!(search(&library, "pilot", None).unwrap().len(), 50);
         assert_eq!(search(&library, "pilot", Some(120)).unwrap().len(), 100);
+    }
+
+    #[test]
+    fn search_cache_hits_on_unchanged_files_and_invalidates_on_disk_edits_and_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::new(dir.path());
+        let meta = fixture(&library);
+
+        assert_eq!(search(&library, "jakarta", None).unwrap().len(), 2);
+        let cached = library
+            .cached_search_doc(&meta.id, || panic!("unchanged search doc was rebuilt"))
+            .unwrap();
+        assert_eq!(cached.meeting_id, meta.id);
+
+        let folder = dir.path().join(&meta.id);
+        let mut updated_transcript = library.load_transcript(&meta.id).unwrap().unwrap();
+        updated_transcript.segments[1].text = "Updated Surabaya roadmap.".into();
+        fs::write(
+            folder.join("transcript.json"),
+            serde_json::to_vec(&updated_transcript).unwrap(),
+        )
+        .unwrap();
+        assert!(search(&library, "jakarta", None).unwrap().is_empty());
+        assert_eq!(search(&library, "surabaya", None).unwrap().len(), 2);
+
+        let mut updated_notes = library.load_notes(&meta.id).unwrap().unwrap();
+        updated_notes.notes.summary = "Revised Bali expansion".into();
+        fs::write(
+            folder.join("notes.json"),
+            serde_json::to_vec(&updated_notes).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(search(&library, "bali", None).unwrap().len(), 1);
+
+        let mut updated_annotations = library.load_annotations(&meta.id).unwrap();
+        updated_annotations.scratchpad = "Check Medan logistics".into();
+        fs::write(
+            folder.join("annotations.json"),
+            serde_json::to_vec(&updated_annotations).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(search(&library, "medan", None).unwrap().len(), 1);
+
+        let mut updated_meta = library.load(&meta.id).unwrap();
+        updated_meta.tags = vec!["finance-q4".into()];
+        fs::write(
+            folder.join("meta.json"),
+            serde_json::to_vec(&updated_meta).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(search(&library, "pricing finance-q4", None).unwrap().len(), 1);
+
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(search(&library, "surabaya", None).unwrap().is_empty());
+        assert!(
+            library
+                .cached_search_doc(&meta.id, || Ok(Arc::new(SearchDoc::build(&library, &meta))))
+                .is_ok()
+        );
     }
 }

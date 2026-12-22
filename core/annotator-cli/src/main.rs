@@ -41,6 +41,7 @@ enum EngineKind {
     Local,
     Openai,
     Openrouter,
+    Custom,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -55,7 +56,7 @@ struct AsrArgs {
     /// Speech-recognition engine (defaults to local unless a provider/base URL is configured)
     #[arg(long, value_enum)]
     engine: Option<EngineKind>,
-    /// Local model key (see `annotator models list`) or allowlisted API model ID
+    /// Local model key (see `annotator models list`) or any model ID supported by the API provider
     #[arg(long)]
     model: Option<String>,
     /// Spoken language: id, en or auto
@@ -82,7 +83,7 @@ struct NotesArgs {
     /// Optional emphasis for the notes (up to 400 characters)
     #[arg(long, value_name = "TEXT")]
     focus: Option<String>,
-    /// API model ID (allowlisted model or an installed model on loopback)
+    /// Any model ID supported by the API provider
     #[arg(long)]
     model: Option<String>,
     /// OpenAI-compatible API base URL [env: ANNOTATOR_API_BASE_URL]
@@ -126,6 +127,7 @@ enum Command {
     },
     /// Stream a file through the live draft transcriber
     Live {
+        /// Recording to stream
         audio: PathBuf,
         #[command(flatten)]
         asr: AsrArgs,
@@ -274,9 +276,16 @@ fn default_cloud_endpoint_from(read_env: impl Fn(&str) -> Option<String>) -> Res
         match provider.to_ascii_lowercase().as_str() {
             "openai" => return Ok(ApiBaseUrl::openai()),
             "openrouter" => return Ok(ApiBaseUrl::default()),
+            "custom" => {
+                let url = nonblank_env_from(&read_env, API_BASE_URL_ENV)
+                    .with_context(|| format!("{PROVIDER_ENV}=custom requires {API_BASE_URL_ENV}"))?;
+                return Ok(ApiBaseUrl::parse(&url)?);
+            }
             "local" => {}
             other => {
-                anyhow::bail!("unknown {PROVIDER_ENV} '{other}' (use openai, openrouter, or local)")
+                anyhow::bail!(
+                    "unknown {PROVIDER_ENV} '{other}' (use openai, openrouter, custom, or local)"
+                )
             }
         }
     }
@@ -335,6 +344,19 @@ fn asr_endpoint_from(
             );
             return Ok(Some(ApiBaseUrl::default()));
         }
+        Some(EngineKind::Custom) => {
+            let url = args
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .or_else(|| nonblank_env_from(&read_env, API_BASE_URL_ENV))
+                .with_context(|| {
+                    format!("--engine custom requires --base-url or {API_BASE_URL_ENV}")
+                })?;
+            return Ok(Some(ApiBaseUrl::parse(&url)?));
+        }
         None => {}
     }
     if let Some(url) = args.base_url.as_deref() {
@@ -345,8 +367,15 @@ fn asr_endpoint_from(
             "local" => Ok(None),
             "openai" => Ok(Some(ApiBaseUrl::openai())),
             "openrouter" => Ok(Some(ApiBaseUrl::default())),
+            "custom" => {
+                let url = nonblank_env_from(&read_env, API_BASE_URL_ENV)
+                    .with_context(|| format!("{PROVIDER_ENV}=custom requires {API_BASE_URL_ENV}"))?;
+                Ok(Some(ApiBaseUrl::parse(&url)?))
+            }
             other => {
-                anyhow::bail!("unknown {PROVIDER_ENV} '{other}' (use openai, openrouter, or local)")
+                anyhow::bail!(
+                    "unknown {PROVIDER_ENV} '{other}' (use openai, openrouter, custom, or local)"
+                )
             }
         };
     }
@@ -394,6 +423,12 @@ fn asr_engine(
     )?))
 }
 
+fn ensure_input_file(path: &Path) -> Result<()> {
+    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    Ok(())
+}
+
 fn transcribe(
     store: &ModelStore,
     audio_path: &Path,
@@ -404,6 +439,10 @@ fn transcribe(
     out: &Path,
 ) -> Result<()> {
     let asr = asr_options(args)?;
+    ensure_input_file(audio_path)?;
+    if let Some(sys) = system.as_deref() {
+        ensure_input_file(sys)?;
+    }
     let engine = asr_engine(store, args, config::default_final_model(), false)?;
     let opts = Options {
         asr,
@@ -471,9 +510,11 @@ fn transcribe(
 }
 
 fn live(store: &ModelStore, audio_path: &Path, args: &AsrArgs, speed: f64) -> Result<()> {
+    let asr = asr_options(args)?;
+    ensure_input_file(audio_path)?;
     let engine = asr_engine(store, args, config::LIVE_MODEL, true)?;
     let vad = SileroStream::for_live_draft(&store.path(config::VAD_MODEL)?)?;
-    let session = LiveSession::new(engine.asr(), Box::new(vad), asr_options(args)?);
+    let session = LiveSession::new(engine.asr(), Box::new(vad), asr);
     let result = run_live(session, audio_path, speed);
     engine.report_usage();
     if result? {
@@ -872,5 +913,95 @@ mod tests {
                 "{engine}"
             );
         }
+
+        let custom_flag = parse_asr(&[
+            "annotator",
+            "transcribe",
+            "meeting.wav",
+            "--engine",
+            "custom",
+            "--base-url",
+            "http://localhost:8000/v1",
+            "--model",
+            "my-custom-whisper",
+        ]);
+        assert_eq!(custom_flag.model.as_deref(), Some("my-custom-whisper"));
+        assert_eq!(
+            asr_endpoint_from(&custom_flag, env(&[]))
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "http://localhost:8000/v1"
+        );
+
+        let custom_env = parse_asr(&[
+            "annotator",
+            "transcribe",
+            "meeting.wav",
+            "--engine",
+            "custom",
+        ]);
+        assert_eq!(
+            asr_endpoint_from(
+                &custom_env,
+                env(&[(API_BASE_URL_ENV, "https://models.internal/v1")])
+            )
+            .unwrap()
+            .unwrap()
+            .as_str(),
+            "https://models.internal/v1"
+        );
+        assert!(asr_endpoint_from(&custom_env, env(&[])).is_err());
+    }
+
+    #[test]
+    fn live_and_transcribe_validate_options_and_inputs_before_loading_models() {
+        let dir = std::env::temp_dir().join(format!(
+            "annotator-cli-validate-{}",
+            std::process::id()
+        ));
+        let store = ModelStore::new(dir.clone()).unwrap();
+        let missing = dir.join("missing.wav");
+
+        let bad_lang = AsrArgs {
+            engine: Some(EngineKind::Local),
+            model: None,
+            lang: "fr".into(),
+            base_url: None,
+            concurrency: 1,
+        };
+        let err = live(&store, &missing, &bad_lang, 0.0).unwrap_err();
+        assert!(err.to_string().contains("unknown language"), "{err}");
+
+        let valid_local = AsrArgs {
+            engine: Some(EngineKind::Local),
+            model: None,
+            lang: "id".into(),
+            base_url: None,
+            concurrency: 1,
+        };
+        let err = live(&store, &missing, &valid_local, 0.0).unwrap_err();
+        assert!(err.to_string().contains("reading"), "{err}");
+
+        let err = transcribe(&store, &missing, None, None, None, &valid_local, &dir).unwrap_err();
+        assert!(err.to_string().contains("reading"), "{err}");
+
+        assert!(!dir.exists());
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("mic.wav");
+        std::fs::write(&existing, b"not-audio").unwrap();
+        let err = transcribe(
+            &store,
+            &existing,
+            Some(missing),
+            None,
+            None,
+            &valid_local,
+            &dir,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("reading"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -72,12 +72,49 @@ pub fn clean_transcription(text: &str) -> Option<String> {
     (!is_hallucination(&text)).then(|| text.into_owned())
 }
 
+fn normalize_single_token(token: &str, buf: &mut String) -> Option<(usize, usize)> {
+    let start = buf.len();
+    let mut finished_word = false;
+    let mut in_word = false;
+    let mut trailing_hyphens = 0usize;
+    for c in token.chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            if finished_word {
+                buf.truncate(start);
+                return None;
+            }
+            if in_word {
+                for _ in 0..trailing_hyphens {
+                    buf.push('-');
+                }
+                trailing_hyphens = 0;
+            }
+            in_word = true;
+            buf.push(c);
+        } else if c == '-' {
+            if in_word {
+                trailing_hyphens += 1;
+            }
+        } else if !matches!(c, '\'' | '’' | 'ʼ' | '`') && in_word {
+            finished_word = true;
+            in_word = false;
+            trailing_hyphens = 0;
+        }
+    }
+    (buf.len() > start).then_some((start, buf.len()))
+}
+
 fn collapse_repetitions(text: &str) -> Cow<'_, str> {
     let tokens: Vec<_> = text.split_whitespace().collect();
     if tokens.len() < 5 {
         return Cow::Borrowed(text);
     }
-    let words: Vec<_> = tokens.iter().map(|token| normalize_words(token)).collect();
+    let mut buf = String::with_capacity(text.len());
+    let words: Vec<_> = tokens
+        .iter()
+        .map(|token| normalize_single_token(token, &mut buf))
+        .collect();
+    let word = |range: Option<(usize, usize)>| range.map(|(s, e)| &buf[s..e]);
     let mut output = None::<String>;
     let mut copied_until = 0;
     let base = text.as_ptr() as usize;
@@ -90,14 +127,18 @@ fn collapse_repetitions(text: &str) -> Cow<'_, str> {
                 return None;
             }
             let phrase = &rest[..width];
-            if phrase.iter().any(|word| word.len() != 1)
-                || width > 1 && phrase.iter().all(|word| word == &phrase[0])
+            if phrase.iter().any(Option::is_none)
+                || width > 1 && phrase.iter().all(|w| word(*w) == word(phrase[0]))
             {
                 return None;
             }
             let count = rest
                 .chunks_exact(width)
-                .take_while(|part| *part == phrase)
+                .take_while(|part| {
+                    part.iter()
+                        .zip(phrase)
+                        .all(|(a, b)| word(*a) == word(*b))
+                })
                 .count();
             (count >= minimum).then_some((width, count * width))
         });
@@ -145,8 +186,11 @@ fn bigrams(words: &[String]) -> impl ExactSizeIterator<Item = (&str, &str)> {
 /// Share of `a`'s word bigrams that also occur in `b` (multiset containment), i.e. an
 /// order-aware similarity; 0.0 when `a` has fewer than two words.
 pub fn bigram_containment(a: &str, b: &str) -> f64 {
-    let a_words = normalize_words(a);
-    let a = bigrams(&a_words);
+    bigram_containment_words(&normalize_words(a), b)
+}
+
+pub(crate) fn bigram_containment_words(a_words: &[String], b: &str) -> f64 {
+    let a = bigrams(a_words);
     let count = a.len();
     if count == 0 {
         return 0.0;
@@ -258,6 +302,29 @@ mod tests {
         }
         assert_eq!(clean_transcription(" thanks for watching "), None);
         assert_eq!(clean_transcription("  "), None);
+    }
+
+    #[test]
+    fn normalize_single_token_matches_normalize_words_for_single_word_tokens() {
+        for token in [
+            "Ya,",
+            "don't",
+            "Anak-anak!",
+            "--foo--",
+            "a---,---",
+            "a-'-b",
+            "a,b",
+            "a,-b",
+            "---",
+            "...",
+            "",
+        ] {
+            let mut buf = String::new();
+            let got = normalize_single_token(token, &mut buf).map(|(s, e)| buf[s..e].to_owned());
+            let words = normalize_words(token);
+            let expected = (words.len() == 1).then(|| words[0].clone());
+            assert_eq!(got, expected, "{token:?}");
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -166,8 +167,10 @@ struct WavSink {
     needs_align: bool,
     last_elapsed: Option<Duration>,
     has_sound: Arc<AtomicBool>,
+    has_sound_local: bool,
     resumed_at: Option<Instant>,
     live: Option<Sender<DraftAudio>>,
+    scratch: Vec<f32>,
 }
 
 impl WavSink {
@@ -189,8 +192,10 @@ impl WavSink {
             needs_align: true,
             last_elapsed: None,
             has_sound: Arc::new(AtomicBool::new(false)),
+            has_sound_local: false,
             resumed_at: None,
             live: None,
+            scratch: Vec::new(),
         })
     }
 
@@ -231,8 +236,19 @@ impl WavSink {
     }
 
     pub fn write(&mut self, mono: &[f32]) -> Result<()> {
-        let pcm = self.resampler.push(mono)?;
-        self.append_live(pcm)
+        if self.live.is_some() {
+            let pcm = self.resampler.push(mono)?;
+            return self.append_live(pcm);
+        }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
+        let res = self
+            .resampler
+            .push_into(mono, &mut scratch)
+            .map_err(Into::into)
+            .and_then(|()| self.append(&scratch));
+        self.scratch = scratch;
+        res
     }
 
     fn append_live(&mut self, pcm: Vec<f32>) -> Result<()> {
@@ -255,7 +271,8 @@ impl WavSink {
         for &s in pcm {
             let sample = to_i16(s);
             self.writer.write_sample(sample)?;
-            if sample != 0 && !self.has_sound.load(Ordering::Relaxed) {
+            if sample != 0 && !self.has_sound_local {
+                self.has_sound_local = true;
                 self.has_sound.store(true, Ordering::Relaxed);
             }
         }
@@ -329,14 +346,16 @@ pub fn recover(path: &Path) -> Result<f64> {
     Ok(f64::from(data_len) / 2.0 / f64::from(SAMPLE_RATE))
 }
 
-pub fn downmix(interleaved: &[f32], channels: usize) -> Vec<f32> {
+pub fn downmix(interleaved: &[f32], channels: usize) -> Cow<'_, [f32]> {
     if channels <= 1 {
-        return interleaved.to_vec();
+        return Cow::Borrowed(interleaved);
     }
-    interleaved
-        .chunks_exact(channels)
-        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-        .collect()
+    Cow::Owned(
+        interleaved
+            .chunks_exact(channels)
+            .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+            .collect(),
+    )
 }
 
 pub fn rms(pcm: &[f32]) -> f32 {
@@ -421,6 +440,42 @@ impl Problem {
 const LEVEL_INTERVAL: Duration = Duration::from_millis(100);
 const MIC_SILENCE_CHECK: Duration = Duration::from_secs(2);
 const CAPTURE_QUEUE_CAPACITY: usize = 512;
+const RECYCLE_POOL_CAPACITY: usize = 32;
+const RECYCLE_BUFFER_CAPACITY: usize = 4_096;
+const MAX_RECYCLED_CAPACITY: usize = 65_536;
+
+struct BufferPool {
+    tx: SyncSender<Vec<f32>>,
+    rx: Mutex<mpsc::Receiver<Vec<f32>>>,
+}
+
+impl BufferPool {
+    fn new() -> Arc<Self> {
+        let (tx, rx) = mpsc::sync_channel(RECYCLE_POOL_CAPACITY);
+        for _ in 0..RECYCLE_POOL_CAPACITY {
+            let _ = tx.try_send(Vec::with_capacity(RECYCLE_BUFFER_CAPACITY));
+        }
+        Arc::new(Self {
+            tx,
+            rx: Mutex::new(rx),
+        })
+    }
+
+    fn take(&self) -> Vec<f32> {
+        self.rx
+            .try_lock()
+            .ok()
+            .and_then(|rx| rx.try_recv().ok())
+            .unwrap_or_default()
+    }
+
+    fn recycle(&self, mut buf: Vec<f32>) {
+        if buf.capacity() > 0 && buf.capacity() <= MAX_RECYCLED_CAPACITY {
+            buf.clear();
+            let _ = self.tx.try_send(buf);
+        }
+    }
+}
 
 enum Msg {
     Audio {
@@ -436,30 +491,36 @@ pub(crate) struct AudioInput {
     tx: SyncSender<Msg>,
     clock: Arc<ActiveClock>,
     dropped: Arc<AtomicU64>,
+    pool: Arc<BufferPool>,
 }
 
 impl AudioInput {
-    pub fn send(&self, sample_rate: u32, read: impl FnOnce() -> Vec<f32>) {
-        self.send_at(sample_rate, Instant::now, read);
+    pub fn send(&self, sample_rate: u32, fill: impl FnOnce(&mut Vec<f32>)) {
+        self.send_at(sample_rate, Instant::now, fill);
     }
 
     fn send_at(
         &self,
         sample_rate: u32,
         now: impl FnOnce() -> Instant,
-        read: impl FnOnce() -> Vec<f32>,
+        fill: impl FnOnce(&mut Vec<f32>),
     ) {
         if let Some(mut position) = self.clock.position_at(now) {
-            let samples = read();
+            let mut samples = self.pool.take();
+            samples.clear();
+            fill(&mut samples);
             position.dropped = self.dropped.load(Ordering::Relaxed);
-            if !samples.is_empty()
-                && let Err(TrySendError::Full(_)) = self.tx.try_send(Msg::Audio {
+            if samples.is_empty() {
+                self.pool.recycle(samples);
+            } else if let Err(TrySendError::Full(Msg::Audio { samples, .. })) =
+                self.tx.try_send(Msg::Audio {
                     position,
                     sample_rate,
                     samples,
                 })
             {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
+                self.pool.recycle(samples);
             }
         }
     }
@@ -601,10 +662,12 @@ impl Recorder {
             .flatten();
         let (tx, rx) = mpsc::sync_channel(CAPTURE_QUEUE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
+        let pool = BufferPool::new();
         let audio = AudioInput {
             tx,
             clock,
             dropped: dropped.clone(),
+            pool: Arc::clone(&pool),
         };
         #[cfg(target_os = "macos")]
         let native = if track == Track::System {
@@ -683,6 +746,7 @@ impl Recorder {
                 channels,
                 track,
                 system_sound.as_deref(),
+                Some(&pool),
                 callbacks,
             );
             let count = dropped.load(Ordering::Relaxed);
@@ -749,7 +813,7 @@ fn start_cpal(
         cpal::SampleFormat::F32 => device.build_input_stream(
             config.config(),
             move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                audio.send(sample_rate, || data.to_vec());
+                audio.send(sample_rate, |buf| buf.extend_from_slice(data));
             },
             on_stream_error,
             None,
@@ -796,8 +860,8 @@ where
     device.build_input_stream(
         config,
         move |data: &[T], _| {
-            audio.send(sample_rate, || {
-                data.iter().map(|sample| sample.to_sample()).collect()
+            audio.send(sample_rate, |buf| {
+                buf.extend(data.iter().map(|sample| sample.to_sample::<f32>()));
             });
         },
         on_error,
@@ -846,6 +910,7 @@ fn write_loop(
         channels,
         track,
         system_sound,
+        None,
         WriteCallbacks {
             on_level,
             on_error,
@@ -860,6 +925,7 @@ fn write_loop_with_callbacks(
     channels: usize,
     track: Track,
     system_sound: Option<&AtomicBool>,
+    pool: Option<&BufferPool>,
     callbacks: WriteCallbacks<'_>,
 ) -> Result<f64> {
     let WriteCallbacks {
@@ -883,80 +949,84 @@ fn write_loop_with_callbacks(
                 sample_rate,
                 samples,
             } => {
-                if failed {
-                    continue;
-                }
-                if dropped != position.dropped {
-                    sink.needs_align = true;
-                    dropped = position.dropped;
-                }
-                let mut data = samples.as_slice();
-                if sink.resumed_at != position.resumed_at {
-                    let active_frames = (position.since_resume.as_secs_f64()
-                        * f64::from(sample_rate))
-                    .round() as usize;
-                    let trim = (data.len() / channels).saturating_sub(active_frames) * channels;
-                    data = &data[trim..];
-                    if data.is_empty() {
-                        continue;
+                if !failed {
+                    if dropped != position.dropped {
+                        sink.needs_align = true;
+                        dropped = position.dropped;
                     }
-                    last_level = None;
-                    sum_sq = 0.0;
-                    count = 0;
-                }
-                let mono = downmix(data, channels);
-                if let (Track::System, Some(sound)) = (track, system_sound)
-                    && !sound.load(Ordering::Relaxed)
-                    && mono.iter().any(|&s| s != 0.0)
-                {
-                    sound.store(true, Ordering::Relaxed);
-                }
-                if checking_mic {
-                    if mono.iter().any(|&s| s != 0.0) {
-                        checking_mic = false;
-                    } else {
-                        silent_frames += mono.len() as u64;
-                        if silent_frames >= mic_silence_frames {
-                            if mic_muted() {
-                                on_error(MIC_SILENT.into());
+                    let mut data = samples.as_slice();
+                    if sink.resumed_at != position.resumed_at {
+                        let active_frames = (position.since_resume.as_secs_f64()
+                            * f64::from(sample_rate))
+                        .round() as usize;
+                        let trim =
+                            (data.len() / channels).saturating_sub(active_frames) * channels;
+                        data = &data[trim..];
+                        if !data.is_empty() {
+                            last_level = None;
+                            sum_sq = 0.0;
+                            count = 0;
+                        }
+                    }
+                    if !data.is_empty() {
+                        let mono = downmix(data, channels);
+                        if let (Track::System, Some(sound)) = (track, system_sound)
+                            && !sound.load(Ordering::Relaxed)
+                            && mono.iter().any(|&s| s != 0.0)
+                        {
+                            sound.store(true, Ordering::Relaxed);
+                        }
+                        if checking_mic {
+                            if mono.iter().any(|&s| s != 0.0) {
                                 checking_mic = false;
                             } else {
-                                match system_sound {
-                                    None => {
-                                        on_error(PERMISSION_DENIED.into());
-                                        checking_mic = false;
-                                    }
-                                    Some(sound) if sound.load(Ordering::Relaxed) => {
+                                silent_frames += mono.len() as u64;
+                                if silent_frames >= mic_silence_frames {
+                                    if mic_muted() {
                                         on_error(MIC_SILENT.into());
                                         checking_mic = false;
+                                    } else {
+                                        match system_sound {
+                                            None => {
+                                                on_error(PERMISSION_DENIED.into());
+                                                checking_mic = false;
+                                            }
+                                            Some(sound) if sound.load(Ordering::Relaxed) => {
+                                                on_error(MIC_SILENT.into());
+                                                checking_mic = false;
+                                            }
+                                            Some(_) => {}
+                                        }
                                     }
-                                    Some(_) => {}
                                 }
                             }
                         }
-                    }
-                }
-                for &s in &mono {
-                    if s.is_finite() {
-                        let sq = s * s;
-                        if sq.is_finite() {
-                            sum_sq += sq;
+                        for &s in mono.as_ref() {
+                            if s.is_finite() {
+                                let sq = s * s;
+                                if sq.is_finite() {
+                                    sum_sq += sq;
+                                }
+                            }
+                        }
+                        count += mono.len();
+                        if last_level.is_none_or(|t| t.elapsed() >= LEVEL_INTERVAL) {
+                            on_level((sum_sq / count.max(1) as f32).sqrt());
+                            last_level = Some(Instant::now());
+                            sum_sq = 0.0;
+                            count = 0;
+                        }
+                        if let Err(e) = sink
+                            .align(position, mono.len(), sample_rate)
+                            .and_then(|()| sink.write(&mono))
+                        {
+                            failed = true;
+                            on_error(format!("Recording stopped: could not write audio ({e})"));
                         }
                     }
                 }
-                count += mono.len();
-                if last_level.is_none_or(|t| t.elapsed() >= LEVEL_INTERVAL) {
-                    on_level((sum_sq / count.max(1) as f32).sqrt());
-                    last_level = Some(Instant::now());
-                    sum_sq = 0.0;
-                    count = 0;
-                }
-                if let Err(e) = sink
-                    .align(position, mono.len(), sample_rate)
-                    .and_then(|()| sink.write(&mono))
-                {
-                    failed = true;
-                    on_error(format!("Recording stopped: could not write audio ({e})"));
+                if let Some(pool) = pool {
+                    pool.recycle(samples);
                 }
             }
             Msg::Error(e) => on_error(e),
@@ -994,6 +1064,7 @@ mod tests {
                 tx,
                 clock: Arc::clone(clock),
                 dropped: Arc::default(),
+                pool: BufferPool::new(),
             },
             rx,
         )
@@ -1070,8 +1141,11 @@ mod tests {
 
     #[test]
     fn downmix_averages_channels() {
-        assert_eq!(downmix(&[1.0, 3.0, 2.0, 4.0], 2), vec![2.0, 3.0]);
-        assert_eq!(downmix(&[0.5, 0.25], 1), vec![0.5, 0.25]);
+        assert_eq!(downmix(&[1.0, 3.0, 2.0, 4.0], 2).as_ref(), &[2.0, 3.0]);
+        assert!(matches!(
+            downmix(&[0.5, 0.25], 1),
+            Cow::Borrowed(&[0.5, 0.25])
+        ));
     }
 
     #[test]
@@ -1228,12 +1302,13 @@ mod tests {
             tx,
             clock: Arc::new(ActiveClock::new(t0)),
             dropped: Arc::default(),
+            pool: BufferPool::new(),
         };
         let send = |ms| {
             input.send_at(
                 SAMPLE_RATE,
                 || t0 + Duration::from_millis(ms),
-                || vec![0.5; 160],
+                |buf| buf.extend_from_slice(&[0.5; 160]),
             )
         };
         send(10);
@@ -1269,16 +1344,17 @@ mod tests {
         let at = |ms| t0 + Duration::from_millis(ms);
         let clock = Arc::new(ActiveClock::new(t0));
         let (input, messages) = test_input(&clock);
-        input.send_at(48_000, || at(20), || vec![0.25; 960]);
+        input.send_at(48_000, || at(20), |buf| buf.extend_from_slice(&[0.25; 960]));
         clock.pause_at(|| at(20));
         clock.resume_at(|| at(1_020));
-        input.send_at(
-            SAMPLE_RATE,
-            || at(1_030),
-            || [&[0.8; 160][..], &[-0.5; 160][..]].concat(),
-        );
-        input.send_at(SAMPLE_RATE, || at(1_050), || vec![-0.5; 320]);
-        input.send_at(48_000, || at(1_080), || vec![0.75; 960]);
+        input.send_at(SAMPLE_RATE, || at(1_030), |buf| {
+            buf.extend_from_slice(&[0.8; 160]);
+            buf.extend_from_slice(&[-0.5; 160]);
+        });
+        input.send_at(SAMPLE_RATE, || at(1_050), |buf| {
+            buf.extend_from_slice(&[-0.5; 320]);
+        });
+        input.send_at(48_000, || at(1_080), |buf| buf.extend_from_slice(&[0.75; 960]));
         drop(input);
 
         let (live, captured) = mpsc::channel();
@@ -1362,25 +1438,34 @@ mod tests {
         let clock = Arc::new(ActiveClock::new(t0));
         let (mic, mic_rx) = test_input(&clock);
         let (system, system_rx) = test_input(&clock);
-        mic.send_at(SAMPLE_RATE, || at(100), || vec![0.25; 1_600]);
-        system.send_at(48_000, || at(100), || vec![0.25; 4_800]);
+        mic.send_at(SAMPLE_RATE, || at(100), |buf| {
+            buf.extend_from_slice(&[0.25; 1_600]);
+        });
+        system.send_at(48_000, || at(100), |buf| {
+            buf.extend_from_slice(&[0.25; 4_800]);
+        });
         clock.pause_at(|| at(100));
         for input in [&mic, &system] {
             input.send_at(
                 SAMPLE_RATE,
                 || at(3_100),
-                || panic!("paused capture was read"),
+                |_| panic!("paused capture was read"),
             );
         }
         clock.resume_at(|| at(5_100));
-        mic.send_at(
-            SAMPLE_RATE,
-            || at(5_120),
-            || [&[-0.8; 1_280][..], &[0.25; 320][..]].concat(),
-        );
-        mic.send_at(SAMPLE_RATE, || at(5_250), || vec![0.25; 2_080]);
-        mic.send_at(SAMPLE_RATE, || at(5_270), || vec![0.8; 320]);
-        system.send_at(48_000, || at(5_270), || vec![0.8; 960]);
+        mic.send_at(SAMPLE_RATE, || at(5_120), |buf| {
+            buf.extend_from_slice(&[-0.8; 1_280]);
+            buf.extend_from_slice(&[0.25; 320]);
+        });
+        mic.send_at(SAMPLE_RATE, || at(5_250), |buf| {
+            buf.extend_from_slice(&[0.25; 2_080]);
+        });
+        mic.send_at(SAMPLE_RATE, || at(5_270), |buf| {
+            buf.extend_from_slice(&[0.8; 320]);
+        });
+        system.send_at(48_000, || at(5_270), |buf| {
+            buf.extend_from_slice(&[0.8; 960]);
+        });
         drop((mic, system));
 
         let (tx, rx) = mpsc::channel();
@@ -1429,13 +1514,23 @@ mod tests {
         let clock = Arc::new(ActiveClock::new(t0));
         let (mic, mic_rx) = test_input(&clock);
         let (system, system_rx) = test_input(&clock);
-        mic.send_at(SAMPLE_RATE, || at(750), || vec![0.0; 12_000]);
+        mic.send_at(SAMPLE_RATE, || at(750), |buf| {
+            buf.resize(12_000, 0.0);
+        });
         clock.pause_at(|| at(750));
-        mic.send_at(SAMPLE_RATE, || at(4_750), || vec![0.0; 64_000]);
-        system.send_at(SAMPLE_RATE, || at(4_750), || vec![0.5; 64_000]);
+        mic.send_at(SAMPLE_RATE, || at(4_750), |buf| {
+            buf.resize(64_000, 0.0);
+        });
+        system.send_at(SAMPLE_RATE, || at(4_750), |buf| {
+            buf.resize(64_000, 0.5);
+        });
         clock.resume_at(|| at(4_750));
-        mic.send_at(SAMPLE_RATE, || at(5_750), || vec![0.0; 16_000]);
-        mic.send_at(SAMPLE_RATE, || at(6_000), || vec![0.5; 4_000]);
+        mic.send_at(SAMPLE_RATE, || at(5_750), |buf| {
+            buf.resize(16_000, 0.0);
+        });
+        mic.send_at(SAMPLE_RATE, || at(6_000), |buf| {
+            buf.resize(4_000, 0.5);
+        });
         drop((mic, system));
 
         let system_sound = AtomicBool::new(false);
@@ -1773,6 +1868,7 @@ mod tests {
                 1,
                 Track::Mic,
                 system_sound.as_ref(),
+                None,
                 WriteCallbacks {
                     on_level: &|_| {},
                     on_error: &|e| errors.lock().unwrap().push(e),
@@ -1782,6 +1878,52 @@ mod tests {
             .unwrap();
             assert_eq!(errors.into_inner().unwrap(), vec![MIC_SILENT.to_string()]);
         }
+    }
+
+    #[test]
+    fn buffer_pool_recycles_allocations_across_write_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recycled.wav");
+        let t0 = Instant::now();
+        let clock = Arc::new(ActiveClock::new(t0));
+        let (tx, rx) = mpsc::sync_channel(CAPTURE_QUEUE_CAPACITY);
+        let pool = BufferPool::new();
+        let input = AudioInput {
+            tx,
+            clock,
+            dropped: Arc::default(),
+            pool: Arc::clone(&pool),
+        };
+        let mut seen_ptrs = std::collections::HashSet::new();
+        for i in 0..RECYCLE_POOL_CAPACITY {
+            input.send_at(
+                SAMPLE_RATE,
+                || t0 + Duration::from_millis((i as u64 + 1) * 10),
+                |buf| {
+                    seen_ptrs.insert(buf.as_ptr() as usize);
+                    buf.extend_from_slice(&[0.25; 160]);
+                },
+            );
+        }
+        drop(input);
+        let sink = WavSink::create(&path, SAMPLE_RATE).unwrap();
+        write_loop_with_callbacks(
+            rx,
+            sink,
+            1,
+            Track::Mic,
+            None,
+            Some(&pool),
+            WriteCallbacks {
+                on_level: &|_| {},
+                on_error: &|e| panic!("unexpected error: {e}"),
+                mic_muted: &|| false,
+            },
+        )
+        .unwrap();
+        let recycled = pool.take();
+        assert!(recycled.capacity() >= RECYCLE_BUFFER_CAPACITY);
+        assert!(seen_ptrs.contains(&(recycled.as_ptr() as usize)));
     }
 
     #[test]
@@ -1805,6 +1947,7 @@ mod tests {
             sink,
             1,
             Track::Mic,
+            None,
             None,
             WriteCallbacks {
                 on_level: &|level| levels.lock().unwrap().push(level),

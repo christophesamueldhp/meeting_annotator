@@ -1,6 +1,6 @@
 import type {
-  DraftLine, DownloadProgress, InboxActionItem, JobProgress, Level, MeetingDetail, Meta, Notes, NoteTemplate,
-  OpenFileOptions, PreviewAPI, PreviewEvents, QaAnswer, QaCitation, RecordingError, RecordingPause, SearchHit, SearchKind, Segment, Settings, Speaker, StoredNotes,
+  DraftLine, DownloadProgress, EnvProviderStatus, InboxActionItem, JobProgress, Level, MeetingDetail, Meta, Notes, NoteTemplate,
+  OpenFileOptions, PreviewAPI, PreviewEvents, ProcessingInfo, QaAnswer, QaCitation, RecordingError, RecordingPause, SearchHit, SearchKind, Segment, Settings, Speaker, StoredNotes,
 } from "../api";
 import { S } from "../strings.ts";
 import {
@@ -10,7 +10,7 @@ import {
 import { keyedActions } from "./noteItems.ts";
 import { activeElapsed, recordingClock, type RecordingClock } from "./recordingClock.ts";
 import { parseMeetingQuery } from "./search.ts";
-import { cleanRedactionTerms } from "./settings.ts";
+import { cleanRedactionTerms, normalizeOptionalText, normalizeProviderSettings } from "./settings.ts";
 import { foldSearchText, matchesMeetingTags, normalizeTags } from "./tags.ts";
 import { FAILED_CLIP_TEXT } from "./transcriptEdits.ts";
 
@@ -192,15 +192,83 @@ function savedPrivacyPreferences() {
   }
 }
 
+const previewEnvStatus: EnvProviderStatus = {
+  openai_key: true,
+  openrouter_key: false,
+  custom_key: false,
+  custom_base_url: null,
+};
+
 function settingsDefaults(): Settings {
   return {
     retention: "days30", retention_notice_answered: view !== "retention", asr_lang: "en",
     mic_device: null, system_device: null, local_live_draft: true, automatic_notes: true,
+    asr_provider: "auto", asr_model: null, notes_provider: "auto", notes_model: null,
+    custom_base_url: null, openai_api_key: null, openrouter_api_key: null, custom_api_key: null,
     ...savedPrivacyPreferences(),
   };
 }
 
 let settings = settingsDefaults();
+
+function hostFromUrl(raw: string): string {
+  try {
+    return new URL(raw).host || raw;
+  } catch {
+    return raw;
+  }
+}
+
+function effectiveCustomBaseUrl(): string | null {
+  return normalizeOptionalText(settings.custom_base_url) ?? previewEnvStatus.custom_base_url;
+}
+
+function hasOpenAiKey(): boolean {
+  return normalizeOptionalText(settings.openai_api_key) !== null || previewEnvStatus.openai_key;
+}
+
+function hasOpenRouterKey(): boolean {
+  return normalizeOptionalText(settings.openrouter_api_key) !== null || previewEnvStatus.openrouter_key;
+}
+
+function resolveProcessingInfo(): ProcessingInfo {
+  const customUrl = effectiveCustomBaseUrl();
+  switch (settings.asr_provider) {
+    case "local":
+      return { provider: "Local" };
+    case "openai":
+      return { provider: "OpenAI" };
+    case "openrouter":
+      return { provider: "OpenRouter" };
+    case "custom":
+      return { provider: "Self-hosted", host: customUrl ? hostFromUrl(customUrl) : "custom server" };
+    case "auto":
+      if (customUrl) return { provider: "Self-hosted", host: hostFromUrl(customUrl) };
+      if (hasOpenAiKey()) return { provider: "OpenAI" };
+      if (hasOpenRouterKey()) return { provider: "OpenRouter" };
+      return { provider: "Local" };
+  }
+}
+
+function resolveNotesDestination(): string | null {
+  const customUrl = effectiveCustomBaseUrl();
+  switch (settings.notes_provider) {
+    case "openai":
+      return hasOpenAiKey() ? "OpenAI" : null;
+    case "openrouter":
+      return hasOpenRouterKey() ? "OpenRouter" : null;
+    case "custom":
+      return customUrl ? hostFromUrl(customUrl) : null;
+    case "auto":
+      if (settings.asr_provider === "openai" && hasOpenAiKey()) return "OpenAI";
+      if (settings.asr_provider === "openrouter" && hasOpenRouterKey()) return "OpenRouter";
+      if (settings.asr_provider === "custom" && customUrl) return hostFromUrl(customUrl);
+      if (customUrl) return hostFromUrl(customUrl);
+      if (hasOpenAiKey()) return "OpenAI";
+      if (hasOpenRouterKey()) return "OpenRouter";
+      return null;
+  }
+}
 
 function storedNotes(notes: Notes, edited: boolean, redacted_items = 0, focus: string | null = null): StoredNotes {
   return { notes: structuredClone(notes), created_at: epoch(), model: "Preview", edited, outdated: false, redacted_items, focus };
@@ -754,8 +822,9 @@ export const demoApi: PreviewAPI = {
     });
   },
   cancelAsk: async () => stopAsk?.(),
-  notesDestination: async () => "OpenAI",
-  processingInfo: async () => ({ provider: "OpenAI" }),
+  notesDestination: async () => resolveNotesDestination(),
+  processingInfo: async () => resolveProcessingInfo(),
+  envProviderStatus: async () => structuredClone(previewEnvStatus),
   listMeetings: async () => ({
     meetings: Array.from(meetings.values(), ({ meta }) => structuredClone(meta)),
     annotation_counts: Object.fromEntries(Array.from(meetings.values()).filter(({ annotations }) => hasAnnotations(annotations)).map(({ meta, annotations }) =>
@@ -769,6 +838,7 @@ export const demoApi: PreviewAPI = {
     return structuredClone(meeting.annotations);
   },
   getMeeting: async (id) => withPreviewAudio(get(id)),
+  getAnnotations: async (id) => structuredClone(get(id).annotations),
   meetingStrips: async () => Object.fromEntries(Array.from(meetings.values()).flatMap(({ meta }) => meta.speaker_strip ? [[meta.id, meta.speaker_strip]] : [])),
   startRecording: async (title, mode, consentConfirmed) => {
     if (!consentConfirmed || activeRecording) throw new Error("Recording requires participant consent and an available recorder.");
@@ -897,9 +967,11 @@ export const demoApi: PreviewAPI = {
     return put({ ...meeting, meta: { ...meeting.meta, audio_deleted_at: epoch(), can_transcribe: false } });
   },
   getSettings: async () => structuredClone(settings),
-  setRetention: async (retention) => { settings = { ...settings, retention }; return structuredClone(settings); },
   saveSettings: async (next) => {
-    settings = { ...structuredClone(next), redaction_terms: cleanRedactionTerms(next.redaction_terms) };
+    settings = {
+      ...normalizeProviderSettings(structuredClone(next)),
+      redaction_terms: cleanRedactionTerms(next.redaction_terms),
+    };
     try {
       globalThis.sessionStorage?.setItem(REDACT_PII_KEY, String(settings.redact_pii_for_cloud));
       globalThis.sessionStorage?.setItem(REDACTION_TERMS_KEY, settings.redaction_terms.join("\n"));
@@ -944,7 +1016,8 @@ export const demoApi: PreviewAPI = {
   },
   generateNotes: (id, lang, template, focus, generation, consent) => {
     const meeting = get(id);
-    if (consent !== "OpenAI" || meeting.notes_busy || (generation !== "replace" && meeting.notes)) {
+    const destination = resolveNotesDestination();
+    if (!destination || consent !== destination || meeting.notes_busy || (generation !== "replace" && meeting.notes)) {
       return Promise.reject(new Error("Cannot start notes generation."));
     }
     const content = template === "general" ? sampleNotes : previewTemplates[template];
@@ -957,7 +1030,11 @@ export const demoApi: PreviewAPI = {
       notesCancels.set(id, () => reject("cancelled"));
       notesJobs.set(id, setTimeout(() => {
         meeting.notes_busy = false;
-        meeting.notes = storedNotes({ ...sampleNotes, ...content, summary, lang, template }, false, redactedItems, normalizedFocus);
+        const model = normalizeOptionalText(settings.notes_model) ?? "Preview";
+        meeting.notes = {
+          ...storedNotes({ ...sampleNotes, ...content, summary, lang, template }, false, redactedItems, normalizedFocus),
+          model,
+        };
         notesJobs.delete(id);
         notesCancels.delete(id);
         resolve(structuredClone(meeting.notes));
@@ -983,7 +1060,6 @@ export const demoApi: PreviewAPI = {
   saveAnnotations: async (id, annotations) => {
     const meeting = get(id);
     meeting.annotations = structuredClone(annotations);
-    return structuredClone(meeting.annotations);
   },
   openMicSettings: async () => {},
   openSystemAudioSettings: async () => {},

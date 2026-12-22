@@ -130,10 +130,56 @@ test("preview reports OpenAI as default developer provider and saves privacy set
   const before = await demoApi.getSettings();
   try {
     assert.equal((await demoApi.processingInfo()).provider, "OpenAI");
+    assert.equal(await demoApi.notesDestination(), "OpenAI");
+    assert.deepEqual(await demoApi.envProviderStatus(), {
+      openai_key: true,
+      openrouter_key: false,
+      custom_key: false,
+      custom_base_url: null,
+    });
     await demoApi.saveSettings({ ...before, redact_pii_for_cloud: true, redaction_terms: [" Pilot A ", "pilot a"] });
     assert.deepEqual(await demoApi.getSettings(), {
       ...before, redact_pii_for_cloud: true, redaction_terms: ["Pilot A"],
     });
+  } finally {
+    await demoApi.saveSettings(before);
+  }
+});
+
+test("preview switches transcription and notes providers live and normalizes blank fields", async () => {
+  const before = await demoApi.getSettings();
+  try {
+    await demoApi.saveSettings({
+      ...before,
+      asr_provider: "local",
+      notes_provider: "openrouter",
+      openrouter_api_key: "  sk-or-demo  ",
+      notes_model: "  anthropic/claude-sonnet-4  ",
+    });
+    assert.deepEqual(await demoApi.processingInfo(), { provider: "Local" });
+    assert.equal(await demoApi.notesDestination(), "OpenRouter");
+    const saved = await demoApi.getSettings();
+    assert.equal(saved.openrouter_api_key, "sk-or-demo");
+    assert.equal(saved.notes_model, "anthropic/claude-sonnet-4");
+
+    await demoApi.saveSettings({
+      ...saved,
+      asr_provider: "custom",
+      notes_provider: "custom",
+      custom_base_url: "  http://127.0.0.1:11434/v1  ",
+      asr_model: "   ",
+    });
+    assert.deepEqual(await demoApi.processingInfo(), { provider: "Self-hosted", host: "127.0.0.1:11434" });
+    assert.equal(await demoApi.notesDestination(), "127.0.0.1:11434");
+    assert.equal((await demoApi.getSettings()).asr_model, null);
+
+    await demoApi.saveSettings({
+      ...before,
+      asr_provider: "local",
+      notes_provider: "openrouter",
+      openrouter_api_key: "   ",
+    });
+    assert.equal(await demoApi.notesDestination(), null);
   } finally {
     await demoApi.saveSettings(before);
   }
@@ -154,6 +200,7 @@ test("preview inbox lists cited open and completed actions and shares the meetin
     assert.deepEqual(saved.bookmarks, before.annotations.bookmarks);
     assert.deepEqual(saved.liveMarkers, before.annotations.liveMarkers);
     assert.ok(saved.completedActions.includes(first.action_key));
+    assert.deepEqual(await demoApi.getAnnotations(first.meeting_id), saved);
     assert.deepEqual((await demoApi.getMeeting(first.meeting_id)).annotations, saved);
     const updated = (await demoApi.listActionItems()).find(({ meeting_id, action_key }) =>
       meeting_id === first.meeting_id && action_key === first.action_key);

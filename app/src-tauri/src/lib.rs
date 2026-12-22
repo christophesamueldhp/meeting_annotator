@@ -15,7 +15,8 @@ pub mod session;
 pub mod settings;
 pub mod setup;
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,7 +25,7 @@ use tauri::{Emitter, Manager, RunEvent};
 
 use commands::{AppState, JOB_PROGRESS, MEETING_UPDATED, RecordingSlot};
 use jobs::{JobEvent, Jobs};
-use library::{Library, MeetingView};
+use library::{FileStamp, Library, MeetingView};
 use settings::Settings;
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -32,6 +33,80 @@ const DAY: Duration = Duration::from_secs(24 * 3600);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
+
+struct CachedSettings {
+    stamp: FileStamp,
+    value: Settings,
+}
+
+pub(crate) struct SettingsCache {
+    path: PathBuf,
+    cached: RwLock<Option<CachedSettings>>,
+}
+
+impl SettingsCache {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            cached: RwLock::new(None),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Settings {
+        let stamp = FileStamp::read(&self.path).ok();
+        {
+            let guard = read_lock(&self.cached);
+            if let Some(cached) = guard.as_ref()
+                && stamp.as_ref() == Some(&cached.stamp)
+            {
+                return cached.value.clone();
+            }
+        }
+        let value = Settings::load(&self.path);
+        let after = FileStamp::read(&self.path).ok();
+        let mut guard = write_lock(&self.cached);
+        if let Some(stamp) = stamp
+            && after.as_ref() == Some(&stamp)
+        {
+            *guard = Some(CachedSettings {
+                stamp,
+                value: value.clone(),
+            });
+        } else {
+            *guard = None;
+        }
+        value
+    }
+
+    pub(crate) fn update(&self, edit: impl FnOnce(&mut Settings)) -> anyhow::Result<Settings> {
+        let updated = Settings::update(&self.path, edit)?;
+        self.store(&updated);
+        Ok(updated)
+    }
+
+    pub(crate) fn save_preferences(&self, settings: Settings) -> anyhow::Result<Settings> {
+        let saved = settings.save_preferences(&self.path)?;
+        self.store(&saved);
+        Ok(saved)
+    }
+
+    fn store(&self, value: &Settings) {
+        let stamp = FileStamp::read(&self.path).ok();
+        let mut guard = write_lock(&self.cached);
+        *guard = stamp.map(|stamp| CachedSettings {
+            stamp,
+            value: value.clone(),
+        });
+    }
 }
 
 fn load_dotenv(
@@ -93,11 +168,12 @@ pub fn run() {
                     progress @ JobEvent::Progress { .. } => handle.emit(JOB_PROGRESS, progress),
                 };
             });
-            let asr = Arc::new(Mutex::new(setup::Asr::from_env()));
+            let settings = Arc::new(SettingsCache::new(Settings::default_path()));
+            let asr = Arc::new(Mutex::new(setup::Asr::from_settings(&settings.get())));
             let engines = Arc::new(engine_cache::EngineCache::new(engine_cache::IDLE_TIMEOUT));
             let jobs = Arc::new(Jobs::start_cached(
                 library.clone(),
-                Settings::default_path(),
+                settings.clone(),
                 store.clone(),
                 asr.clone(),
                 engines.clone(),
@@ -105,13 +181,14 @@ pub fn run() {
             ));
             let retention_app = app.handle().clone();
             let retention_jobs = jobs.clone();
+            let retention_settings = settings.clone();
             thread::spawn(move || {
                 let mut last_run: Option<SystemTime> = None;
                 loop {
                     let now = SystemTime::now();
                     if last_run.is_none_or(|t| !now.duration_since(t).is_ok_and(|d| d < DAY)) {
                         last_run = Some(now);
-                        let settings = Settings::load(&Settings::default_path());
+                        let settings = retention_settings.get();
                         let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
                         for meta in retention_jobs.delete_due_audio(&settings, now) {
                             let _ = retention_app.emit(MEETING_UPDATED, MeetingView::from(meta));
@@ -124,6 +201,7 @@ pub fn run() {
                 jobs,
                 engines,
                 library,
+                settings,
                 store,
                 asr,
                 recording: Arc::new(Mutex::new(RecordingSlot::Idle)),
@@ -146,6 +224,7 @@ pub fn run() {
             commands::list_action_items,
             commands::toggle_meeting_action,
             commands::get_meeting,
+            commands::get_annotations,
             commands::meeting_strips,
             commands::start_recording,
             commands::pause_recording,
@@ -167,7 +246,7 @@ pub fn run() {
             commands::delete_meeting,
             commands::delete_audio,
             commands::get_settings,
-            commands::set_retention,
+            commands::env_provider_status,
             commands::save_settings,
             commands::list_audio_devices,
             commands::retention_notice_counts,
@@ -267,5 +346,39 @@ mod tests {
             .is_err()
         );
         assert_eq!(*loaded.borrow(), ["cwd"]);
+    }
+
+    #[test]
+    fn settings_cache_hits_on_unchanged_file_and_invalidates_on_updates_and_disk_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let cache = SettingsCache::new(path.clone());
+
+        assert_eq!(cache.get(), Settings::default());
+        assert!(read_lock(&cache.cached).is_some());
+
+        let updated = cache
+            .update(|s| {
+                s.retention = settings::Retention::Days7;
+                s.retention_notice_answered = true;
+            })
+            .unwrap();
+        assert_eq!(cache.get(), updated);
+
+        let saved = cache
+            .save_preferences(Settings {
+                asr_lang: "en".into(),
+                automatic_notes: false,
+                ..updated.clone()
+            })
+            .unwrap();
+        assert!(saved.retention_notice_answered);
+        assert_eq!(cache.get(), saved);
+
+        Settings::update(&path, |s| s.retention = settings::Retention::Never).unwrap();
+        assert_eq!(cache.get().retention, settings::Retention::Never);
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(cache.get(), Settings::default());
     }
 }

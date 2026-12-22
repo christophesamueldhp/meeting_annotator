@@ -1,13 +1,15 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use annotator_core::asr::{AsrOptions, Lang};
+use annotator_core::openrouter::ApiBaseUrl;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::library::{Library, write_atomic};
+use crate::library::{Library, write_atomic_private};
 
 /// How long a meeting's audio is kept, counted from the meeting's creation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
@@ -31,7 +33,28 @@ impl Retention {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsrProvider {
+    #[default]
+    Auto,
+    Local,
+    Openai,
+    Openrouter,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotesProviderChoice {
+    #[default]
+    Auto,
+    Openai,
+    Openrouter,
+    Custom,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub retention: Retention,
@@ -47,6 +70,47 @@ pub struct Settings {
     #[serde(default)]
     pub local_live_draft: bool,
     pub automatic_notes: bool,
+    #[serde(default)]
+    pub asr_provider: AsrProvider,
+    #[serde(default)]
+    pub asr_model: Option<String>,
+    #[serde(default)]
+    pub notes_provider: NotesProviderChoice,
+    #[serde(default)]
+    pub notes_model: Option<String>,
+    #[serde(default)]
+    pub custom_base_url: Option<String>,
+    #[serde(default)]
+    pub openai_api_key: Option<String>,
+    #[serde(default)]
+    pub openrouter_api_key: Option<String>,
+    #[serde(default)]
+    pub custom_api_key: Option<String>,
+}
+
+impl fmt::Debug for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redact = |key: &Option<String>| key.as_ref().map(|_| "[redacted]");
+        f.debug_struct("Settings")
+            .field("retention", &self.retention)
+            .field("retention_notice_answered", &self.retention_notice_answered)
+            .field("asr_lang", &self.asr_lang)
+            .field("mic_device", &self.mic_device)
+            .field("system_device", &self.system_device)
+            .field("redact_pii_for_cloud", &self.redact_pii_for_cloud)
+            .field("redaction_terms", &self.redaction_terms)
+            .field("local_live_draft", &self.local_live_draft)
+            .field("automatic_notes", &self.automatic_notes)
+            .field("asr_provider", &self.asr_provider)
+            .field("asr_model", &self.asr_model)
+            .field("notes_provider", &self.notes_provider)
+            .field("notes_model", &self.notes_model)
+            .field("custom_base_url", &self.custom_base_url)
+            .field("openai_api_key", &redact(&self.openai_api_key))
+            .field("openrouter_api_key", &redact(&self.openrouter_api_key))
+            .field("custom_api_key", &redact(&self.custom_api_key))
+            .finish()
+    }
 }
 
 impl Default for Settings {
@@ -61,8 +125,24 @@ impl Default for Settings {
             redaction_terms: Vec::new(),
             local_live_draft: false,
             automatic_notes: true,
+            asr_provider: AsrProvider::default(),
+            asr_model: None,
+            notes_provider: NotesProviderChoice::default(),
+            notes_model: None,
+            custom_base_url: None,
+            openai_api_key: None,
+            openrouter_api_key: None,
+            custom_api_key: None,
         }
     }
+}
+
+fn clean_opt(value: &mut Option<String>) {
+    *value = value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 }
 
 impl Settings {
@@ -79,6 +159,7 @@ impl Settings {
             settings.asr_lang = Self::default().asr_lang;
         }
         settings.clean_terms();
+        settings.clean_provider_fields();
         settings
     }
 
@@ -105,12 +186,26 @@ impl Settings {
             .collect();
     }
 
+    fn clean_provider_fields(&mut self) {
+        clean_opt(&mut self.asr_model);
+        clean_opt(&mut self.notes_model);
+        clean_opt(&mut self.custom_base_url);
+        clean_opt(&mut self.openai_api_key);
+        clean_opt(&mut self.openrouter_api_key);
+        clean_opt(&mut self.custom_api_key);
+    }
+
     pub fn save_preferences(mut self, path: &Path) -> Result<Self> {
         ensure!(
             Lang::parse(&self.asr_lang).is_some(),
             "Transcription language must be id, en, or auto."
         );
         self.clean_terms();
+        self.clean_provider_fields();
+        if let Some(url) = &self.custom_base_url {
+            let parsed = ApiBaseUrl::parse(url)?;
+            self.custom_base_url = Some(parsed.as_str().to_owned());
+        }
         Self::update(path, |current| {
             self.retention_notice_answered = current.retention_notice_answered;
             *current = self;
@@ -130,7 +225,7 @@ impl Settings {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        write_atomic(path, serde_json::to_string_pretty(self)?.as_bytes())
+        write_atomic_private(path, serde_json::to_string_pretty(self)?.as_bytes())
     }
 }
 
@@ -152,6 +247,14 @@ mod tests {
             redaction_terms: Vec::new(),
             local_live_draft: false,
             automatic_notes: true,
+            asr_provider: AsrProvider::Auto,
+            asr_model: None,
+            notes_provider: NotesProviderChoice::Auto,
+            notes_model: None,
+            custom_base_url: None,
+            openai_api_key: None,
+            openrouter_api_key: None,
+            custom_api_key: None,
         };
         assert_eq!(Settings::load(&path), defaults);
         for broken in [
@@ -182,6 +285,10 @@ mod tests {
         assert!(!loaded.redact_pii_for_cloud);
         assert!(loaded.redaction_terms.is_empty());
         assert!(!loaded.local_live_draft);
+        assert_eq!(loaded.asr_provider, AsrProvider::Auto);
+        assert_eq!(loaded.notes_provider, NotesProviderChoice::Auto);
+        assert_eq!(loaded.custom_base_url, None);
+        assert_eq!(loaded.openai_api_key, None);
     }
 
     #[test]
@@ -247,6 +354,84 @@ mod tests {
                 ..previous
             }
         );
+    }
+
+    #[test]
+    fn provider_fields_are_trimmed_validated_and_redacted_in_debug() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let saved = Settings {
+            asr_provider: AsrProvider::Custom,
+            asr_model: Some("  whisper-large-v3  ".into()),
+            notes_provider: NotesProviderChoice::Openrouter,
+            notes_model: Some("   ".into()),
+            custom_base_url: Some("  http://localhost:11434/v1/  ".into()),
+            openai_api_key: Some("  sk-openai-secret  ".into()),
+            openrouter_api_key: Some("  sk-or-secret ".into()),
+            custom_api_key: Some("  ".into()),
+            ..Settings::default()
+        }
+        .save_preferences(&path)
+        .unwrap();
+
+        assert_eq!(saved.asr_provider, AsrProvider::Custom);
+        assert_eq!(saved.asr_model.as_deref(), Some("whisper-large-v3"));
+        assert_eq!(saved.notes_provider, NotesProviderChoice::Openrouter);
+        assert_eq!(saved.notes_model, None);
+        assert_eq!(
+            saved.custom_base_url.as_deref(),
+            Some("http://localhost:11434/v1")
+        );
+        assert_eq!(saved.openai_api_key.as_deref(), Some("sk-openai-secret"));
+        assert_eq!(saved.openrouter_api_key.as_deref(), Some("sk-or-secret"));
+        assert_eq!(saved.custom_api_key, None);
+        assert_eq!(Settings::load(&path), saved);
+
+        let debug = format!("{saved:?}");
+        assert!(!debug.contains("sk-openai-secret"));
+        assert!(!debug.contains("sk-or-secret"));
+
+        for invalid_url in [
+            "http://example.com/v1",
+            "https://user:pass@example.com/v1",
+            "https://example.com/v1?x=1",
+            "https://example.com/v1#frag",
+            "not-a-url",
+        ] {
+            let err = Settings {
+                custom_base_url: Some(invalid_url.into()),
+                ..saved.clone()
+            }
+            .save_preferences(&path)
+            .unwrap_err();
+            assert!(
+                !err.to_string().contains("pass"),
+                "error leaked credentials for {invalid_url}: {err}"
+            );
+        }
+        assert_eq!(Settings::load(&path), saved);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_file_is_saved_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        Settings {
+            openai_api_key: Some("sk-owner-only".into()),
+            ..Settings::default()
+        }
+        .save_preferences(&path)
+        .unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

@@ -27,13 +27,21 @@ impl Kind {
 
 /// Keeps one set of reversible placeholders for a notes generation session.
 pub struct RedactionVault<'a> {
-    terms: Vec<&'a str>,
+    terms_by_first: HashMap<char, Vec<&'a str>>,
     by_value: HashMap<String, String>,
     by_placeholder: HashMap<String, String>,
     reserved: HashSet<String>,
     labeled: HashMap<Vec<u8>, Kind>,
     counters: HashMap<Kind, usize>,
     replacements: usize,
+}
+
+fn first_lower(ch: char) -> char {
+    if ch.is_ascii() {
+        ch.to_ascii_lowercase()
+    } else {
+        ch.to_lowercase().next().unwrap_or(ch)
+    }
 }
 
 impl<'a> RedactionVault<'a> {
@@ -44,8 +52,17 @@ impl<'a> RedactionVault<'a> {
             .filter(|term| !term.is_empty())
             .collect();
         terms.sort_by_cached_key(|term| std::cmp::Reverse(term.chars().count()));
+        let mut terms_by_first: HashMap<char, Vec<&'a str>> = HashMap::new();
+        for term in terms {
+            if let Some(first) = term.chars().next() {
+                terms_by_first
+                    .entry(first_lower(first))
+                    .or_default()
+                    .push(term);
+            }
+        }
         Self {
-            terms,
+            terms_by_first,
             by_value: HashMap::new(),
             by_placeholder: HashMap::new(),
             reserved: HashSet::new(),
@@ -93,10 +110,11 @@ impl<'a> RedactionVault<'a> {
             let before = &text[..start];
             let ch = tail.chars().next().unwrap();
             let previous = before.chars().next_back();
-            let label = number_label(before);
+            let mut label = None;
             let builtin = if ch.is_ascii_digit() || matches!(ch, '+' | '(') {
                 number_start(before)
                     .then(|| {
+                        label = number_label(before);
                         npwp(tail)
                             .map(|len| (len, Kind::Npwp))
                             .or_else(|| number(tail, label, &self.labeled))
@@ -111,7 +129,11 @@ impl<'a> RedactionVault<'a> {
                 builtin
             };
             let sensitive = sensitive.or_else(|| {
-                self.terms
+                if self.terms_by_first.is_empty() {
+                    return None;
+                }
+                self.terms_by_first
+                    .get(&first_lower(ch))?
                     .iter()
                     .find_map(|term| custom_term(tail, previous, term))
                     .map(|end| (end, Kind::Term))

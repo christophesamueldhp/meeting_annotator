@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use annotator_app::commands::{
-    FileFilter, Level, MeetingList, ProcessingInfo, RecordingError, RecordingStarted, detail,
+    EnvProviderStatus, FileFilter, Level, MeetingList, ProcessingInfo, RecordingError,
+    RecordingStarted, detail,
 };
 use annotator_app::inbox::InboxActionItem;
 use annotator_app::jobs::{JobEvent, Jobs};
@@ -13,7 +14,7 @@ use annotator_app::live::DraftLine;
 use annotator_app::recorder::{AudioDeviceInfo, AudioDevices, Problem, Track};
 use annotator_app::search::{SearchHit, SearchKind};
 use annotator_app::session::RecordingPause;
-use annotator_app::settings::Settings;
+use annotator_app::settings::{AsrProvider, NotesProviderChoice, Settings};
 use annotator_app::setup::{DownloadProgress, MissingModel};
 use annotator_core::notes::{ActionItem, NoteTemplate, Notes, NotesLang, Topic};
 use annotator_core::qa::{QaAnswer, QaCitation};
@@ -315,6 +316,30 @@ fn serialized_payloads_match_typescript_fields() {
     );
     assert_interface("Settings", Settings::default());
     assert_interface(
+        "Settings",
+        Settings {
+            asr_provider: AsrProvider::Custom,
+            asr_model: Some("whisper-large-v3".into()),
+            notes_provider: NotesProviderChoice::Openrouter,
+            notes_model: Some("anthropic/claude-sonnet-4".into()),
+            custom_base_url: Some("http://localhost:11434/v1".into()),
+            openai_api_key: Some("sk-test".into()),
+            openrouter_api_key: Some("or-test".into()),
+            custom_api_key: Some("custom-test".into()),
+            ..Settings::default()
+        },
+    );
+    assert_interface("EnvProviderStatus", EnvProviderStatus::default());
+    assert_interface(
+        "EnvProviderStatus",
+        EnvProviderStatus {
+            openai_key: true,
+            openrouter_key: true,
+            custom_key: false,
+            custom_base_url: Some("http://localhost:11434/v1".into()),
+        },
+    );
+    assert_interface(
         "JobProgress",
         JobEvent::Progress {
             id: "1".into(),
@@ -428,6 +453,8 @@ fn note_options_and_generation_match_typescript() {
 
 #[test]
 fn annotation_payloads_match_typescript_fields() {
+    assert!(API.contains(r#"invoke<MeetingAnnotations>("get_annotations", { id })"#));
+    assert!(API.contains(r#"invoke<void>("save_annotations", { id, annotations })"#));
     let annotations = MeetingAnnotations {
         bookmarks: vec![SegmentBookmark {
             segment_index: 0,
@@ -673,6 +700,60 @@ fn serialized_variants_match_typescript_discriminants_and_fields() {
                 host: "models.internal".into(),
             },
         ],
+    );
+}
+
+#[test]
+fn provider_enums_match_typescript_literals() {
+    let asr_providers = API
+        .split_once("export type AsrProvider =")
+        .unwrap()
+        .1
+        .split_once(';')
+        .unwrap()
+        .0
+        .split('|')
+        .map(quoted_literal)
+        .collect::<BTreeSet<_>>();
+    let serialized_asr = [
+        AsrProvider::Auto,
+        AsrProvider::Local,
+        AsrProvider::Openai,
+        AsrProvider::Openrouter,
+        AsrProvider::Custom,
+    ]
+    .map(|provider| to_value(provider).unwrap());
+    assert_eq!(
+        asr_providers,
+        serialized_asr
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect()
+    );
+
+    let notes_providers = API
+        .split_once("export type NotesProviderChoice =")
+        .unwrap()
+        .1
+        .split_once(';')
+        .unwrap()
+        .0
+        .split('|')
+        .map(quoted_literal)
+        .collect::<BTreeSet<_>>();
+    let serialized_notes = [
+        NotesProviderChoice::Auto,
+        NotesProviderChoice::Openai,
+        NotesProviderChoice::Openrouter,
+        NotesProviderChoice::Custom,
+    ]
+    .map(|provider| to_value(provider).unwrap());
+    assert_eq!(
+        notes_providers,
+        serialized_notes
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect()
     );
 }
 

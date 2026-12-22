@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use annotator_core::pipeline::CancelToken;
 use annotator_core::qa::QaSource;
@@ -7,7 +7,7 @@ use annotator_core::transcript::Segment;
 use anyhow::Result;
 
 use crate::inbox::keyed_actions;
-use crate::library::{Library, Meta, Status, named};
+use crate::library::{Library, MeetingAnnotations, Meta, Status, display_name};
 
 const MAX_PASSAGES: usize = 24;
 const MAX_MEETINGS: usize = 8;
@@ -24,24 +24,31 @@ enum Kind {
 
 #[derive(Default)]
 struct Anchor<'a> {
-    segment: Option<(usize, &'a Segment)>,
+    segment: Option<(usize, &'a Segment, &'a str)>,
     time: Option<f64>,
 }
 
 impl<'a> Anchor<'a> {
-    fn at_segment(index: usize, segment: &'a Segment) -> Self {
+    fn at_segment(index: usize, segment: &'a Segment, speaker: &'a str) -> Self {
         Self {
-            segment: Some((index, segment)),
+            segment: Some((index, segment, speaker)),
             time: Some(segment.start),
         }
     }
 
-    fn from_sources(sources: &[usize], segments: &'a [Segment]) -> Self {
+    fn from_sources(
+        sources: &[usize],
+        segments: &'a [Segment],
+        speakers: &'a HashMap<&'a str, String>,
+    ) -> Self {
         sources
             .iter()
             .find_map(|&index| {
                 let segment = segments.get(index).filter(|segment| !segment.failed)?;
-                Some(Self::at_segment(index, segment))
+                let speaker = speakers
+                    .get(segment.speaker.as_str())
+                    .map_or(segment.speaker.as_str(), String::as_str);
+                Some(Self::at_segment(index, segment, speaker))
             })
             .unwrap_or_default()
     }
@@ -66,16 +73,16 @@ impl Passage {
 
 struct Evidence<'a> {
     meta: &'a Meta,
-    terms: &'a HashSet<String>,
+    terms: &'a QuestionTerms,
+    word_buf: &'a mut String,
     passages: Vec<Passage>,
 }
 
 impl Evidence<'_> {
     fn add(&mut self, kind: Kind, excerpt: String, anchor: Anchor<'_>, context_score: usize) {
-        let speaker = anchor
-            .segment
-            .map_or("", |(_, segment)| segment.speaker.as_str());
-        let score = (2 * overlap(self.terms, [&excerpt, speaker])).max(context_score);
+        let speaker = anchor.segment.map_or("", |(_, _, speaker)| speaker);
+        let score =
+            (2 * self.terms.overlap([excerpt.as_str(), speaker], self.word_buf)).max(context_score);
         self.add_scored(kind, excerpt, anchor, score);
     }
 
@@ -87,7 +94,7 @@ impl Evidence<'_> {
         if text.len() != excerpt.len() {
             excerpt = text.to_owned();
         }
-        let speaker = anchor.segment.map(|(_, segment)| segment.speaker.as_str());
+        let speaker = anchor.segment.map(|(_, _, speaker)| speaker);
         let cost = 100
             + json_text_len(&excerpt)
             + json_text_len(&self.meta.title)
@@ -106,7 +113,7 @@ impl Evidence<'_> {
                 created_at: self.meta.created_at,
                 speaker: speaker.map(str::to_owned),
                 timestamp_s: anchor.time,
-                segment_index: anchor.segment.map(|(index, _)| index),
+                segment_index: anchor.segment.map(|(index, _, _)| index),
                 excerpt,
             },
         });
@@ -123,119 +130,181 @@ fn json_text_len(text: &str) -> usize {
         .sum()
 }
 
-fn words(text: &str) -> impl Iterator<Item = String> {
-    text.split(|ch: char| !ch.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(|word| match word.to_lowercase().as_str() {
-            "decision" | "decisions" | "keputusan" => "decision".into(),
-            "action" | "actions" | "tindakan" => "action".into(),
-            "items" => "item".into(),
-            "blocked" | "blocker" | "blockers" | "hambatan" | "kendala" => "blocked".into(),
-            "client" | "clients" | "klien" => "client".into(),
-            word => word.to_owned(),
-        })
+fn normalize_word<'a>(raw: &str, buf: &'a mut String) -> &'a str {
+    buf.clear();
+    for ch in raw.chars() {
+        for lower in ch.to_lowercase() {
+            buf.push(lower);
+        }
+    }
+    match buf.as_str() {
+        "decision" | "decisions" | "keputusan" => "decision",
+        "action" | "actions" | "tindakan" => "action",
+        "items" => "item",
+        "blocked" | "blocker" | "blockers" | "hambatan" | "kendala" => "blocked",
+        "client" | "clients" | "klien" => "client",
+        other => other,
+    }
 }
 
-fn question_terms(question: &str) -> HashSet<String> {
-    const STOP: &[&str] = &[
-        "a",
-        "an",
-        "and",
-        "are",
-        "about",
-        "across",
-        "all",
-        "at",
-        "be",
-        "can",
-        "could",
-        "did",
-        "do",
-        "for",
-        "from",
-        "give",
-        "happened",
-        "how",
-        "in",
-        "is",
-        "it",
-        "last",
-        "me",
-        "meeting",
-        "meetings",
-        "my",
-        "of",
-        "on",
-        "or",
-        "our",
-        "recent",
-        "recently",
-        "still",
-        "summarize",
-        "summarise",
-        "summary",
-        "tell",
-        "the",
-        "this",
-        "to",
-        "was",
-        "were",
-        "what",
-        "when",
-        "where",
-        "which",
-        "who",
-        "with",
-        "would",
-        "you",
-        "ada",
-        "apa",
-        "apakah",
-        "atau",
-        "bagaimana",
-        "baru",
-        "bisa",
-        "dalam",
-        "dan",
-        "dari",
-        "dengan",
-        "di",
-        "ini",
-        "itu",
-        "kapan",
-        "ke",
-        "kemarin",
-        "kita",
-        "mana",
-        "masih",
-        "minta",
-        "pada",
-        "rapat",
-        "ringkas",
-        "ringkasan",
-        "saja",
-        "saya",
-        "semua",
-        "siapa",
-        "soal",
-        "tentang",
-        "terakhir",
-        "tolong",
-        "untuk",
-        "yang",
-    ];
-    words(question)
-        .filter(|word| !STOP.contains(&word.as_str()))
-        .collect()
+const STOP: &[&str] = &[
+    "a",
+    "an",
+    "and",
+    "are",
+    "about",
+    "across",
+    "all",
+    "at",
+    "be",
+    "can",
+    "could",
+    "did",
+    "do",
+    "for",
+    "from",
+    "give",
+    "happened",
+    "how",
+    "in",
+    "is",
+    "it",
+    "last",
+    "me",
+    "meeting",
+    "meetings",
+    "my",
+    "of",
+    "on",
+    "or",
+    "our",
+    "recent",
+    "recently",
+    "still",
+    "summarize",
+    "summarise",
+    "summary",
+    "tell",
+    "the",
+    "this",
+    "to",
+    "was",
+    "were",
+    "what",
+    "when",
+    "where",
+    "which",
+    "who",
+    "with",
+    "would",
+    "you",
+    "ada",
+    "apa",
+    "apakah",
+    "atau",
+    "bagaimana",
+    "baru",
+    "bisa",
+    "dalam",
+    "dan",
+    "dari",
+    "dengan",
+    "di",
+    "ini",
+    "itu",
+    "kapan",
+    "ke",
+    "kemarin",
+    "kita",
+    "mana",
+    "masih",
+    "minta",
+    "pada",
+    "rapat",
+    "ringkas",
+    "ringkasan",
+    "saja",
+    "saya",
+    "semua",
+    "siapa",
+    "soal",
+    "tentang",
+    "terakhir",
+    "tolong",
+    "untuk",
+    "yang",
+];
+
+struct QuestionTerms {
+    index: HashMap<String, usize>,
 }
 
-fn overlap<'a>(terms: &HashSet<String>, texts: impl IntoIterator<Item = &'a str>) -> usize {
-    texts
-        .into_iter()
-        .flat_map(words)
-        .filter(|word| terms.contains(word))
-        .collect::<HashSet<_>>()
-        .len()
+impl QuestionTerms {
+    fn parse(question: &str, buf: &mut String) -> Self {
+        let mut index = HashMap::new();
+        for raw in question.split(|ch: char| !ch.is_alphanumeric()) {
+            if raw.is_empty() {
+                continue;
+            }
+            let word = normalize_word(raw, buf);
+            if !STOP.contains(&word) && !index.contains_key(word) {
+                let next = index.len();
+                index.insert(word.to_owned(), next);
+            }
+        }
+        Self { index }
+    }
+
+    fn overlap<'a>(&self, texts: impl IntoIterator<Item = &'a str>, buf: &mut String) -> usize {
+        let total = self.index.len();
+        if total == 0 {
+            return 0;
+        }
+        if total <= 64 {
+            let mut seen = 0u64;
+            let all = if total == 64 {
+                u64::MAX
+            } else {
+                (1u64 << total) - 1
+            };
+            for text in texts {
+                for raw in text.split(|ch: char| !ch.is_alphanumeric()) {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let word = normalize_word(raw, buf);
+                    if let Some(&bit) = self.index.get(word) {
+                        seen |= 1u64 << bit;
+                        if seen == all {
+                            return total;
+                        }
+                    }
+                }
+            }
+            seen.count_ones() as usize
+        } else {
+            let mut seen = vec![false; total];
+            let mut count = 0;
+            for text in texts {
+                for raw in text.split(|ch: char| !ch.is_alphanumeric()) {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let word = normalize_word(raw, buf);
+                    if let Some(&idx) = self.index.get(word)
+                        && !seen[idx]
+                    {
+                        seen[idx] = true;
+                        count += 1;
+                        if count == total {
+                            return total;
+                        }
+                    }
+                }
+            }
+            count
+        }
+    }
 }
 
 fn segment_text(segment: &Segment) -> Option<&str> {
@@ -257,34 +326,49 @@ fn scratchpad_time(line: &str) -> Option<f64> {
     Some(60.0 * minutes + f64::from(seconds))
 }
 
-fn passages(lib: &Library, meta: &Meta, terms: &HashSet<String>, single: bool) -> Vec<Passage> {
+fn passages(
+    lib: &Library,
+    meta: &Meta,
+    terms: &QuestionTerms,
+    single: bool,
+    word_buf: &mut String,
+) -> Vec<Passage> {
     let id = &meta.id;
-    let annotations = lib.load_annotations(id).unwrap_or_default();
-    if !single && meta.status != Status::Ready && annotations.is_empty() {
+    let annotations = lib.load_annotations_cached(id).ok();
+    let annotations_empty = annotations
+        .as_deref()
+        .is_none_or(MeetingAnnotations::is_empty);
+    if !single && meta.status != Status::Ready && annotations_empty {
         return Vec::new();
     }
-    let transcript = lib
-        .load_transcript(id)
-        .ok()
-        .flatten()
-        .map(|t| named(meta, t));
+    let transcript = lib.load_transcript_cached(id).ok().flatten();
     let segments = transcript
-        .as_ref()
+        .as_deref()
         .map_or(&[][..], |t| t.segments.as_slice());
+    let mut speakers: HashMap<&str, String> = HashMap::new();
+    for segment in segments {
+        speakers
+            .entry(segment.speaker.as_str())
+            .or_insert_with(|| display_name(meta, &segment.speaker));
+    }
+    let completed_actions = annotations
+        .as_deref()
+        .map_or(&[][..], |a| a.completed_actions.as_slice());
     let mut evidence = Evidence {
         meta,
         terms,
+        word_buf,
         passages: Vec::new(),
     };
     if let Some(stored) = lib
-        .load_notes(id)
+        .load_notes_cached(id)
         .ok()
         .flatten()
         .filter(|stored| !stored.outdated)
     {
-        let notes = stored.notes;
-        evidence.add(Kind::Summary, notes.summary, Anchor::default(), 0);
-        for (index, text) in notes.decisions.into_iter().enumerate() {
+        let notes = &stored.notes;
+        evidence.add(Kind::Summary, notes.summary.clone(), Anchor::default(), 0);
+        for (index, text) in notes.decisions.iter().enumerate() {
             if text.trim().is_empty() {
                 continue;
             }
@@ -295,7 +379,7 @@ fn passages(lib: &Library, meta: &Meta, terms: &HashSet<String>, single: bool) -
             evidence.add(
                 Kind::Note,
                 format!("Decision: {text}"),
-                Anchor::from_sources(sources, segments),
+                Anchor::from_sources(sources, segments, &speakers),
                 0,
             );
         }
@@ -303,7 +387,7 @@ fn passages(lib: &Library, meta: &Meta, terms: &HashSet<String>, single: bool) -
             if item.task.trim().is_empty() {
                 continue;
             }
-            let status = if annotations.completed_actions.contains(&key) {
+            let status = if completed_actions.contains(&key) {
                 "Completed"
             } else {
                 "Open"
@@ -321,73 +405,78 @@ fn passages(lib: &Library, meta: &Meta, terms: &HashSet<String>, single: bool) -
             evidence.add(
                 Kind::Note,
                 format!("{status} action item: {}{owner}{due}", item.task),
-                Anchor::from_sources(&item.sources, segments),
+                Anchor::from_sources(&item.sources, segments, &speakers),
                 0,
             );
         }
-        for topic in notes.topics {
-            let text = std::iter::once(topic.title)
-                .chain(topic.points)
+        for topic in &notes.topics {
+            let text = std::iter::once(topic.title.as_str())
+                .chain(topic.points.iter().map(String::as_str))
                 .filter(|text| !text.trim().is_empty())
                 .collect::<Vec<_>>()
                 .join(" · ");
             evidence.add(
                 Kind::Note,
                 text,
-                Anchor::from_sources(&topic.sources, segments),
+                Anchor::from_sources(&topic.sources, segments, &speakers),
                 0,
             );
         }
     }
-    for line in annotations
-        .scratchpad
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-    {
-        evidence.add(
-            Kind::Annotation,
-            format!("Scratchpad: {line}"),
-            Anchor {
-                time: scratchpad_time(line),
-                ..Anchor::default()
-            },
-            0,
-        );
-    }
-    for marker in annotations.live_markers {
-        evidence.add(
-            Kind::Annotation,
-            format!("Live {} marker: {}", marker.tag.as_str(), marker.label),
-            Anchor {
-                time: Some(marker.time),
-                ..Anchor::default()
-            },
-            0,
-        );
-    }
-    for bookmark in annotations.bookmarks {
-        let mut anchor = Anchor::from_sources(&[bookmark.segment_index], segments);
-        let text = anchor
-            .segment
-            .and_then(|(_, segment)| segment_text(segment))
-            .unwrap_or_default();
-        anchor.time = anchor.time.or(Some(bookmark.start));
-        evidence.add(
-            Kind::Annotation,
-            format!(
-                "{} bookmark: {} {text}",
-                bookmark.tag.as_str(),
-                bookmark.note
-            ),
-            anchor,
-            0,
-        );
+    if let Some(annotations) = annotations.as_deref() {
+        for line in annotations
+            .scratchpad
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            evidence.add(
+                Kind::Annotation,
+                format!("Scratchpad: {line}"),
+                Anchor {
+                    time: scratchpad_time(line),
+                    ..Anchor::default()
+                },
+                0,
+            );
+        }
+        for marker in &annotations.live_markers {
+            evidence.add(
+                Kind::Annotation,
+                format!("Live {} marker: {}", marker.tag.as_str(), marker.label),
+                Anchor {
+                    time: Some(marker.time),
+                    ..Anchor::default()
+                },
+                0,
+            );
+        }
+        for bookmark in &annotations.bookmarks {
+            let mut anchor = Anchor::from_sources(&[bookmark.segment_index], segments, &speakers);
+            let text = anchor
+                .segment
+                .and_then(|(_, segment, _)| segment_text(segment))
+                .unwrap_or_default();
+            anchor.time = anchor.time.or(Some(bookmark.start));
+            evidence.add(
+                Kind::Annotation,
+                format!(
+                    "{} bookmark: {} {text}",
+                    bookmark.tag.as_str(),
+                    bookmark.note
+                ),
+                anchor,
+                0,
+            );
+        }
     }
     let scores = segments
         .iter()
         .map(|segment| {
-            segment_text(segment).map_or(0, |text| overlap(terms, [text, &segment.speaker]))
+            segment_text(segment).map_or(0, |text| {
+                let speaker = speakers[segment.speaker.as_str()].as_str();
+                terms.overlap([text, speaker], evidence.word_buf)
+            })
         })
         .collect::<Vec<_>>();
     let mut opening = true;
@@ -407,10 +496,11 @@ fn passages(lib: &Library, meta: &Meta, terms: &HashSet<String>, single: bool) -
                 Kind::Transcript
             };
             let previous_count = evidence.passages.len();
+            let speaker = speakers[segment.speaker.as_str()].as_str();
             evidence.add_scored(
                 kind,
                 text.into(),
-                Anchor::at_segment(index, segment),
+                Anchor::at_segment(index, segment, speaker),
                 (2 * scores[index]).max((2 * adjacent).saturating_sub(1)),
             );
             opening = opening && previous_count == evidence.passages.len();
@@ -434,11 +524,12 @@ pub(crate) fn collect(
     meeting_id: Option<&str>,
     cancel: &CancelToken,
 ) -> Result<(Vec<QaSource>, usize)> {
-    let terms = question_terms(question);
+    let mut word_buf = String::with_capacity(64);
+    let terms = QuestionTerms::parse(question, &mut word_buf);
     let mut primary = Vec::new();
     let mut secondary = Vec::new();
     if let Some(id) = meeting_id {
-        secondary = passages(lib, &lib.load(id)?, &terms, true);
+        secondary = passages(lib, &lib.load(id)?, &terms, true, &mut word_buf);
         if secondary.len() > MAX_PASSAGES
             || secondary.iter().map(|item| item.cost).sum::<usize>() > EVIDENCE_BUDGET
         {
@@ -458,9 +549,9 @@ pub(crate) fn collect(
             if cancel.is_cancelled() {
                 return Err(annotator_core::Error::Cancelled.into());
             }
-            let mut items = passages(lib, &meta, &terms, false);
+            let mut items = passages(lib, &meta, &terms, false, &mut word_buf);
             let Some(best) = items.first() else { continue };
-            let score = best.score + 2 * overlap(&terms, [meta.title.as_str()]);
+            let score = best.score + 2 * terms.overlap([meta.title.as_str()], &mut word_buf);
             if score == 0 {
                 items.sort_by_key(|item| item.kind);
                 items.truncate(2);
@@ -469,9 +560,9 @@ pub(crate) fn collect(
             }
             items.truncate(MAX_PASSAGES);
             meetings.push((Reverse(score), Reverse(meta.created_at), items));
-            meetings.sort_by_key(|(score, date, _)| (*score, *date));
-            meetings.truncate(MAX_MEETINGS);
         }
+        meetings.sort_by_key(|(score, date, _)| (*score, *date));
+        meetings.truncate(MAX_MEETINGS);
         let best_score = meetings.first().map(|(score, ..)| score.0).unwrap_or(0);
         for (Reverse(score), _, items) in meetings {
             if score == 0 && best_score > 0 {
@@ -744,5 +835,26 @@ mod tests {
             })
             .sum::<usize>();
         assert!(cost <= EVIDENCE_BUDGET);
+    }
+
+    #[test]
+    fn question_terms_overlap_handles_synonyms_unicode_and_over_64_terms() {
+        let mut buf = String::new();
+        let terms = QuestionTerms::parse("Keputusan soal hambatan klien Équipe", &mut buf);
+        assert_eq!(
+            terms.overlap(["Decisions on client blockers for équipe"], &mut buf),
+            4
+        );
+        assert_eq!(terms.overlap(["decisions decisions"], &mut buf), 1);
+
+        let empty = QuestionTerms::parse("What is the summary?", &mut buf);
+        assert_eq!(empty.overlap(["Anything here"], &mut buf), 0);
+
+        let many_question = (0..80)
+            .map(|i| format!("term{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let many = QuestionTerms::parse(&many_question, &mut buf);
+        assert_eq!(many.overlap(["term0 term63 term64 term79 term0"], &mut buf), 4);
     }
 }

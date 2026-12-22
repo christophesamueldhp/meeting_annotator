@@ -40,11 +40,17 @@ Imported transcripts have no attached audio. Search results, bookmarks, and note
 
 ## Transcription and notes processing
 
-Desktop provider endpoints, API keys, and model overrides come from `.env` or environment variables rather than desktop Settings. When `ANNOTATOR_PROVIDER` is unset, the desktop app uses `ANNOTATOR_API_BASE_URL` if configured, then `OPENAI_API_KEY`, then `OPENROUTER_API_KEY`, and otherwise local Whisper. Set `ANNOTATOR_PROVIDER` to `openai`, `openrouter`, or `local` to select a provider explicitly, and use `ANNOTATOR_API_KEY` for a self-hosted server that requires a bearer token. Self-hosted servers can accept unauthenticated requests. If local transcription requires speech models, download them on the setup screen or under **Transcription** in Settings.
+Configure transcription and notes providers directly in desktop **Settings**. Changes apply immediately when you save, with no restart required:
 
-For the CLI, `annotator transcribe`, `annotator live`, and `annotator notes` accept `--base-url`. The flag takes precedence over `ANNOTATOR_API_BASE_URL`. For transcription, a configured base URL selects the API engine. Use `--engine local` to keep transcription on the device when the environment variable is set.
+- **Transcription provider**: choose **Auto (environment / Local)**, **Local (Whisper on this device)**, **OpenAI**, **OpenRouter**, or **Custom (OpenAI-compatible server)**. When a non-local provider is active, enter any **Transcription model** ID supported by that server (or leave it empty to use the provider default).
+- **Notes & Ask provider**: choose **Auto (match transcription / environment)**, **OpenAI**, **OpenRouter**, or **Custom (OpenAI-compatible server)**, plus an optional **Notes model** override.
+- **API credentials & custom endpoint**: enter API keys for OpenAI or OpenRouter, and a **Custom API base URL** (for example `http://127.0.0.1:11434/v1` for Ollama or `https://api.example.com/v1`) with an optional bearer token. API keys are saved locally in `settings.json` (`0600` on Unix) and sent only to the provider you select.
 
-Whisper requests to OpenAI and self-hosted servers use `/audio/transcriptions` with a FLAC upload when smaller than WAV, falling back to WAV for short clips. OpenRouter transcription requests send base64-encoded FLAC or WAV JSON to `/audio/transcriptions`. Notes use `/chat/completions`. Remote servers must accept the allowlisted model IDs. The recording consent notice names the configured processing destinations.
+If a field is blank in Settings, the app falls back to `.env` or environment variables. When `ANNOTATOR_PROVIDER` is unset, **Auto** uses `ANNOTATOR_API_BASE_URL` if configured, then `OPENAI_API_KEY`, then `OPENROUTER_API_KEY`, and otherwise local Whisper. If local transcription requires speech models, download them on the setup screen or under **Transcription** in Settings.
+
+For the CLI, `annotator transcribe`, `annotator live`, and `annotator notes` accept `--base-url` and `--model`, and `transcribe`/`live` also accept `--engine local|openai|openrouter|custom`. Flags take precedence over `ANNOTATOR_API_BASE_URL` and model environment variables. Use `--engine local` to keep transcription on the device when an API environment variable is set.
+
+Whisper requests to OpenAI and custom servers use `/audio/transcriptions` with a FLAC upload when smaller than WAV, falling back to WAV for short clips. OpenRouter transcription requests send base64-encoded FLAC or WAV JSON to `/audio/transcriptions`. Notes use `/chat/completions`. The recording consent notice names the configured processing destinations.
 
 ### Automatic Unified Notes
 
@@ -58,7 +64,7 @@ The app skips imports, earlier recordings and retries. If the provider changes, 
 
 Before going offline, download the app's speech models and install a chat model on a local OpenAI-compatible server such as Ollama (`http://localhost:11434/v1`) or LM Studio (`http://localhost:1234/v1`).
 
-For offline transcription in the desktop app, set `ANNOTATOR_PROVIDER=local` or leave cloud keys and `ANNOTATOR_API_BASE_URL` unset. Because Ollama and LM Studio do not implement `/audio/transcriptions`, combine local Whisper transcription with loopback notes in the CLI (`annotator transcribe --engine local` and `annotator notes transcript.json --base-url http://localhost:11434/v1 --model <model-id>`). Loopback servers accept installed model IDs outside the remote allowlist. In the desktop app, `ANNOTATOR_API_BASE_URL` routes both transcription and notes to the same server, so that server must support both `/audio/transcriptions` and `/chat/completions`.
+For offline transcription in the desktop app, choose **Local (Whisper on this device)** under **Transcription provider** in Settings (or leave cloud keys and `ANNOTATOR_API_BASE_URL` unset with **Auto**). Because Ollama and LM Studio do not implement `/audio/transcriptions`, you can pair **Local** transcription with **Custom** notes pointing at `http://localhost:11434/v1` (or `http://localhost:1234/v1`) and your installed chat model ID. The same combination works in the CLI (`annotator transcribe --engine local` and `annotator notes transcript.json --base-url http://localhost:11434/v1 --model <model-id>`). Any model ID installed on the server is accepted.
 
 ### Privacy shield for cloud notes
 

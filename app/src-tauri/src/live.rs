@@ -46,6 +46,7 @@ enum Backend {
     Remote {
         base_url: ApiBaseUrl,
         api_key: String,
+        model_override: Option<String>,
     },
     Local(LocalModel),
 }
@@ -60,10 +61,13 @@ impl Backend {
     fn select(asr: &Asr, store: &ModelStore, local_live_draft: bool) -> Option<Self> {
         match asr {
             Asr::Remote {
-                base_url, api_key, ..
+                base_url,
+                api_key,
+                model_override,
             } => Some(Self::Remote {
                 base_url: base_url.clone(),
                 api_key: api_key.clone(),
+                model_override: model_override.clone(),
             }),
             Asr::Local if local_live_draft => [config::LIVE_MODEL, config::default_final_model()]
                 .into_iter()
@@ -75,8 +79,13 @@ impl Backend {
 
     fn engine(&self, lease: &EngineLease) -> Result<Arc<dyn AsrEngine>, String> {
         match self {
-            Self::Remote { base_url, api_key } => {
-                let model = crate::setup::remote_asr_model(base_url, true);
+            Self::Remote {
+                base_url,
+                api_key,
+                model_override,
+            } => {
+                let model =
+                    crate::setup::remote_asr_model(base_url, model_override.as_deref(), true);
                 let asr = OpenRouterEngine::for_endpoint(&model, base_url, api_key)
                     .map_err(|e| e.to_string())?;
                 Ok(Arc::new(asr.with_backoff(Duration::ZERO)))
@@ -606,6 +615,7 @@ mod tests {
             let head = String::from_utf8_lossy(&request);
             assert!(head.starts_with("POST /v1/audio/transcriptions HTTP/1.1"));
             assert!(head.contains("multipart/form-data; boundary="));
+            assert!(head.contains("name=\"model\"\r\n\r\ncustom-live-stt"));
             let body = r#"{"text":"hello live draft"}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -618,6 +628,7 @@ mod tests {
         let backend = Backend::Remote {
             base_url,
             api_key: "test-key".into(),
+            model_override: Some("custom-live-stt".into()),
         };
         let cache = Arc::new(EngineCache::new(Duration::ZERO));
         let lease = cache.acquire();
@@ -736,6 +747,7 @@ mod tests {
             backend: Backend::Remote {
                 base_url: ApiBaseUrl::parse(&format!("http://{addr}/v1")).unwrap(),
                 api_key: "test-key".into(),
+                model_override: None,
             },
             vad_model,
             options: AsrOptions::default(),

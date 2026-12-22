@@ -80,6 +80,14 @@ export type MeetingSearchResult =
   | { kind: "matches"; hits: SearchHit[] }
   | { kind: "failed" };
 
+export function searchableMeetingsKey(
+  meetings: readonly Pick<Meta, "id" | "status" | "title" | "tags" | "created_at" | "speaker_names">[],
+): string {
+  return meetings
+    .map((m) => `${m.id}\0${m.status}\0${m.created_at}\0${m.title}\0${m.tags.join("\x1f")}\0${Object.values(m.speaker_names).join("\x1f")}`)
+    .join("\x1e");
+}
+
 export function createMeetingSearch(search: (query: string) => Promise<SearchHit[]>) {
   const latest = createLatestRequest();
   return {

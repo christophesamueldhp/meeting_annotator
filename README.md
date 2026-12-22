@@ -25,19 +25,21 @@ git config core.hooksPath .githooks
 
 ## Configuration
 
-Copy [`.env.example`](.env.example) to `.env` in the repository root for development. An installed desktop app can load `.env` from its user data directory under `meeting-annotator/` if the file is absent from its working directory and parents. Provider and model selection are configured by the developer via `.env`, not exposed in user Settings.
+Switch providers, models, endpoints, and API keys directly in desktop **Settings** without restarting the app. Choose **Local** Whisper, **OpenAI**, **OpenRouter**, or any **Custom** OpenAI-compatible server (Ollama, LM Studio, Groq, vLLM, and similar), and enter any model ID supported by that provider. API keys entered in Settings are stored locally in `settings.json` (`0600` on Unix) and sent only to the selected provider.
+
+For the CLI, automation, or fallback defaults in the desktop app, copy [`.env.example`](.env.example) to `.env` in the repository root. An installed desktop app can also load `.env` from its user data directory under `meeting-annotator/`.
 
 | Variable | Use |
 | --- | --- |
-| `OPENAI_API_KEY` | Default cloud provider when set: uses OpenAI Whisper (`whisper-1`) for transcription and GPT Luna (`gpt-6-luna`) for notes and Ask meetings. |
-| `ANNOTATOR_PROVIDER` | Optional developer switch: `openai`, `openrouter`, or `local`. When omitted, uses `ANNOTATOR_API_BASE_URL` if set, then `OPENAI_API_KEY`, then `OPENROUTER_API_KEY`, otherwise local Whisper. |
-| `OPENROUTER_API_KEY` | Enables OpenRouter transcription (`openai/whisper-large-v3`) and notes (`deepseek/deepseek-v3.2`) when selected by the developer. |
-| `ANNOTATOR_ASR_MODEL` / `ANNOTATOR_NOTES_MODEL` | Optional developer model overrides for the active provider. |
-| `ANNOTATOR_API_BASE_URL` | Optional OpenAI-compatible server for self-hosted transcription and notes. |
-| `ANNOTATOR_API_KEY` | Optional bearer token for a self-hosted server. |
+| `OPENAI_API_KEY` | Enables OpenAI as a default cloud provider (`whisper-1` for transcription, `gpt-6-luna` for notes and Ask meetings). |
+| `ANNOTATOR_PROVIDER` | Optional selector: `openai`, `openrouter`, `custom`, or `local`. When omitted, uses `ANNOTATOR_API_BASE_URL` if set, then `OPENAI_API_KEY`, then `OPENROUTER_API_KEY`, otherwise local Whisper. |
+| `OPENROUTER_API_KEY` | Enables OpenRouter (`openai/whisper-large-v3` for transcription, `deepseek/deepseek-v3.2` for notes by default). |
+| `ANNOTATOR_ASR_MODEL` / `ANNOTATOR_NOTES_MODEL` | Optional model overrides for the active provider. Any model ID supported by that server is accepted. |
+| `ANNOTATOR_API_BASE_URL` | Optional OpenAI-compatible server URL for transcription and notes. |
+| `ANNOTATOR_API_KEY` | Optional bearer token for a custom server. |
 | `ANNOTATOR_MODELS_DIR` | Overrides the local model directory, which defaults to `meeting-annotator/models` under the user data directory. |
 
-Use desktop Settings to choose audio devices, transcription language, UU PDP privacy redaction, and audio retention. Notes and Ask meetings require `OPENAI_API_KEY` or `OPENROUTER_API_KEY` (or a configured server) in `.env`.
+Desktop **Settings** also configures audio devices, transcription language, UU PDP privacy redaction, and audio retention.
 
 ## Desktop app
 
@@ -62,7 +64,7 @@ cargo run -p annotator-cli -- live meeting.wav
 cargo run -p annotator-cli -- notes output/meeting.json --out output
 ```
 
-`transcribe` and `live` default to local Whisper unless `--engine openai`, `--engine openrouter`, `--base-url`, or `ANNOTATOR_API_BASE_URL` selects an API endpoint. `notes` uses `--base-url` or `ANNOTATOR_API_BASE_URL` if set, then `ANNOTATOR_PROVIDER`, then OpenAI (`OPENAI_API_KEY`), then OpenRouter (`OPENROUTER_API_KEY`). Run any subcommand with `--help` for its options.
+`transcribe` and `live` default to local Whisper unless `--engine openai`, `--engine openrouter`, `--engine custom`, `--base-url`, or `ANNOTATOR_API_BASE_URL` selects an API endpoint. `notes` uses `--base-url` or `ANNOTATOR_API_BASE_URL` if set, then `ANNOTATOR_PROVIDER`, then OpenAI (`OPENAI_API_KEY`), then OpenRouter (`OPENROUTER_API_KEY`). Run any subcommand with `--help` for its options.
 
 ## Checks and evaluation
 
@@ -81,3 +83,7 @@ From `eval/`, run `uv run --locked -m meeting_eval.run --help` for the benchmark
 - [Desktop usage](docs/usage.md)
 - [Architecture decisions](docs/adr/)
 - [Model evaluation results](eval/results/REPORT.md)
+
+## License
+
+Licensed under the [MIT License](LICENSE).

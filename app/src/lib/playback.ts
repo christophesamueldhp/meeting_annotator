@@ -15,6 +15,29 @@ export function transcriptShortcut(event: PlaybackKeys, blocked: boolean): "sear
 
 export const SEEK_STEP_S = 5;
 
+export interface PlaybackStore {
+  getTime: () => number;
+  setTime: (time: number) => void;
+  subscribe: (listener: () => void) => () => void;
+}
+
+export function createPlaybackStore(initial = 0): PlaybackStore {
+  let time = initial;
+  const listeners = new Set<() => void>();
+  return {
+    getTime: () => time,
+    setTime(next: number) {
+      if (Object.is(time, next)) return;
+      time = next;
+      for (const listener of listeners) listener();
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+}
+
 export function isApplePlatform(
   nav: { platform?: string; userAgent?: string } | undefined = typeof navigator === "undefined" ? undefined : navigator,
 ): boolean {

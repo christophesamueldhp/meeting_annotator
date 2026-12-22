@@ -100,7 +100,7 @@ impl Jobs {
     pub fn start(library: Library, settings_path: PathBuf, loader: Loader, notify: Notify) -> Self {
         Self::start_with_loader(
             library,
-            settings_path,
+            Arc::new(crate::SettingsCache::new(settings_path)),
             Box::new(move || Ok((None, loader()?))),
             notify,
         )
@@ -108,7 +108,7 @@ impl Jobs {
 
     pub(crate) fn start_cached(
         library: Library,
-        settings_path: PathBuf,
+        settings: Arc<crate::SettingsCache>,
         store: Arc<ModelStore>,
         asr: Arc<Mutex<Asr>>,
         cache: Arc<EngineCache>,
@@ -116,7 +116,7 @@ impl Jobs {
     ) -> Self {
         Self::start_with_loader(
             library,
-            settings_path,
+            settings,
             Box::new(move || {
                 let lease = cache.acquire();
                 let asr = crate::lock(&asr).clone();
@@ -129,7 +129,7 @@ impl Jobs {
 
     fn start_with_loader(
         library: Library,
-        settings_path: PathBuf,
+        settings: Arc<crate::SettingsCache>,
         loader: PassLoader,
         notify: Notify,
     ) -> Self {
@@ -137,7 +137,7 @@ impl Jobs {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let worker = Worker {
             library: library.clone(),
-            settings_path,
+            settings,
             loader,
             shared: shared.clone(),
             notify: notify.clone(),
@@ -357,7 +357,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
 
 struct Worker {
     library: Library,
-    settings_path: PathBuf,
+    settings: Arc<crate::SettingsCache>,
     loader: PassLoader,
     shared: Arc<Mutex<Shared>>,
     notify: Notify,
@@ -427,7 +427,7 @@ impl Worker {
             &Options {
                 num_speakers: meta.num_speakers,
                 concurrency: engines.concurrency,
-                asr: Settings::load(&self.settings_path).asr_options(),
+                asr: self.settings.get().asr_options(),
                 ..Options::default()
             },
             token,
