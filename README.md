@@ -1,4 +1,8 @@
-# Meeting Annotator
+<p align="center">
+  <img src="docs/logo.svg" alt="Meeting Annotator logo" width="96" height="96" />
+</p>
+
+<h1 align="center">Meeting Annotator</h1>
 
 Meeting Annotator records or imports meeting audio, transcribes it by speaker, and generates editable notes from the transcript. The desktop app stores meetings on the computer. Voice detection and speaker separation run locally. Transcription can use local Whisper, OpenAI, OpenRouter, or a self-hosted server.
 
